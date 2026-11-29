@@ -137,3 +137,26 @@ class TestGpuLabel:
                    for label in labels)
         assert all(label.endswith("(CPU)") for label in labels
                    if "whisper:" in label)
+
+
+class TestDeviceIndicator:
+    """The status line shows where the loaded model runs (MCC-206)."""
+
+    def test_status_line_follows_set_device(self):
+        from verbal_code.tray import _model_label
+
+        assert _model_label("whisper", "large-v3-turbo") == \
+            "Engine: whisper · large-v3-turbo"
+        assert _model_label("whisper", "large-v3-turbo", "GPU").endswith("· on GPU")
+        assert _model_label("parakeet", "x", "CPU").endswith("· on CPU")
+        assert _model_label("whisper", "x", "none").endswith("· not loaded")
+
+    def test_set_device_updates_the_model_item(self):
+        tray = _tray(("whisper", "large-v3-turbo"), [])
+        tray._model_item = _FakeMenuItem(label="")
+        tray.set_device("GPU")
+        assert tray._model_item.label == "Engine: whisper · large-v3-turbo · on GPU"
+        tray.set_device("CPU")
+        assert tray._model_item.label.endswith("· on CPU")
+        tray.set_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+        assert tray._model_item.label.endswith("tdt-0.6b-v2 · on CPU")

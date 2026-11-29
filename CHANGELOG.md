@@ -12,6 +12,20 @@ below as MCC-NN).
 
 ### Added
 
+- No silent CPU fallback (MCC-206):
+  - The tray's status line shows where the loaded model runs ("on GPU" or
+    "on CPU") and updates after every load, model switch and fallback.
+  - Any fallback from a usable GPU to the CPU, including under
+    `device: auto`, shows one notification naming the cause. A machine
+    with no GPU stays silent.
+  - When the cause was too little free VRAM (for example Ollama holding
+    it), Whisper re-checks after each dictation and moves back to the GPU
+    without a restart. If that move fails even with the VRAM free, it
+    stays on the CPU until the model next reloads.
+  - New `stt.whisper.gpu_required` (default `false`). When `true`, a GPU
+    problem never loads a CPU model. The tray shows the error with the
+    reason, and the next dictation tries the GPU again.
+
 - GPU-first defaults (MCC-210). On a machine where the installer sets up a
   working GPU backend (ROCm or CUDA), a fresh install now defaults to
   Whisper on the GPU (model menu option 7). It picks `large-v3-turbo` with

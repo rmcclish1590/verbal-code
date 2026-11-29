@@ -176,3 +176,34 @@ class TestFindApp:
 
     def test_missing_proc_is_empty(self, tmp_path):
         assert memstats.find_app_pids(str(tmp_path / "nope")) == []
+
+
+class TestTrimHeap:
+    def test_returns_a_bool_and_never_raises(self):
+        assert isinstance(memstats.trim_heap(), bool)
+
+    def test_missing_libc_is_false(self, monkeypatch):
+        import ctypes
+
+        def no_libc(name):
+            raise OSError(name)
+
+        monkeypatch.setattr(ctypes, "CDLL", no_libc)
+        assert memstats.trim_heap() is False
+
+
+class TestPinMmapThreshold:
+    def test_runs_without_error(self):
+        assert isinstance(memstats.pin_mmap_threshold(env={}), bool)
+
+    def test_exported_value_wins(self):
+        assert memstats.pin_mmap_threshold(env={"MALLOC_MMAP_THRESHOLD_": "1"}) is False
+
+    def test_missing_libc_is_false(self, monkeypatch):
+        import ctypes
+
+        def no_libc(name):
+            raise OSError(name)
+
+        monkeypatch.setattr(ctypes, "CDLL", no_libc)
+        assert memstats.pin_mmap_threshold(env={}) is False

@@ -19,6 +19,9 @@ class _FakeTray:
     def notify(self, title, msg):
         self.notifications.append(msg)
 
+    def set_device(self, device):
+        self.device = device
+
     def set_model(self, engine, model):
         self.model = (engine, model)
 
@@ -62,7 +65,7 @@ def _make_app(tmp_path, fail_load=False, recording=False, monkeypatch=None):
     app._live_injection = False
     app._model_switch_lock = threading.Lock()
     app._dictation_lock = threading.Lock()
-    app._gpu_fallback_notified = False
+    app._gpu_retry_lock = threading.Lock()
     app.transcriber = _FakeTranscriber()
     if monkeypatch is not None:
         import verbal_code.transcriber as transcriber_module

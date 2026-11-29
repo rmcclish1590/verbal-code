@@ -294,6 +294,16 @@ def _assert_whisper_device(config: dict) -> None:
                 " (use 'cuda' for AMD ROCm GPUs too)" if key == "device" else "",
             )
             sys.exit(1)
+    if "gpu_required" in whisper_cfg:
+        required = whisper_cfg["gpu_required"]
+        if not isinstance(required, bool):
+            logger.error("stt.whisper.gpu_required must be true or false, got %r",
+                         required)
+            sys.exit(1)
+        if required and whisper_cfg.get("device") == "cpu":
+            logger.error("stt.whisper.gpu_required is true but stt.whisper.device "
+                         "is 'cpu'; use 'auto' or 'cuda'")
+            sys.exit(1)
     allocator = whisper_cfg.get("ct2_allocator")
     if allocator is not None and allocator not in CT2_ALLOCATORS:
         logger.error(
@@ -486,6 +496,12 @@ def _unload_quietly(
         log_memory("after unload", selection, transcriber)
 
 
+def device_label(transcriber: object) -> str:
+    """"GPU" or "CPU": where the loaded model runs. Only Whisper (MCC-197)
+    reports a device; every other engine is CPU-only."""
+    return "GPU" if getattr(transcriber, "device", None) == "cuda" else "CPU"
+
+
 def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> None:
     """One INFO line with this process's host PSS and VRAM after a model
     load or unload (MCC-205). Metadata only, never transcript content."""
@@ -627,9 +643,9 @@ class VerbalCode:
         )
         self._model_switch_lock = threading.Lock()
         self._dictation_lock = threading.Lock()
-        # One tray notification per session when Whisper can't use the GPU
-        # it was meant to (MCC-197); the log has the details every time.
-        self._gpu_fallback_notified = False
+        # A GPU retry after a low-VRAM fallback runs on its own thread
+        # after a dictation; this keeps it to one at a time (MCC-206).
+        self._gpu_retry_lock = threading.Lock()
         self._recording = False
         # True from hotkey release until the dictation's text is injected:
         # the transcriber is still in use even though recording has stopped.
@@ -661,14 +677,24 @@ class VerbalCode:
 
     def start(self) -> None:
         """Load the model, start subsystems, and print the ready banner."""
-        from verbal_code.transcriber import current_selection
+        from verbal_code.transcriber import GpuRequiredError, current_selection
 
         logger.info("Loading transcription model...")
-        self.transcriber.load_model()
+        gpu_required_error: GpuRequiredError | None = None
+        try:
+            self.transcriber.load_model()
+        except GpuRequiredError as exc:
+            # No CPU model on purpose; the first dictation tries the GPU
+            # again. Keep running so the tray can say why (MCC-206).
+            gpu_required_error = exc
         log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
             suggest_gpu_engine(self.config, self.tray, _gpu_engines(self.config))
+        if gpu_required_error is not None:
+            self._report_gpu_required(gpu_required_error)
+        else:
+            self._refresh_device()
         self._report_gpu_fallback()
         self.hotkey.start()
         logger.info("Starting Verbal Code v%s", __version__)
@@ -820,6 +846,7 @@ class VerbalCode:
             _unload_quietly(previous, previous_selection)
             self._save_stt_selection(engine, model)
             self.tray.set_model(engine, model)
+            self._refresh_device()
             self.tray.set_state(self._TrayState.IDLE)
             self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
             self._report_gpu_fallback()
@@ -951,6 +978,7 @@ class VerbalCode:
         finally:
             with self._dictation_lock:
                 self._processing = False
+        self._schedule_gpu_retry()
 
     def _process_dictation(
         self, audio: object, duration: float, released_at: float
@@ -1065,8 +1093,13 @@ class VerbalCode:
 
     def _run_transcription(self, audio: object) -> str | None:
         """Run batch transcription; return the processed text or None on failure."""
+        from verbal_code.transcriber import GpuRequiredError
+
         try:
             raw = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
+        except GpuRequiredError as exc:
+            self._report_gpu_required(exc)
+            return None
         except Exception as exc:
             logger.error("Transcription failed: %s", exc)
             self.tray.set_state(self._TrayState.ERROR)
@@ -1075,6 +1108,7 @@ class VerbalCode:
             )
             return None
 
+        self._refresh_device()
         self._report_gpu_fallback()
         if not raw.strip():
             logger.info("No speech detected")
@@ -1088,21 +1122,67 @@ class VerbalCode:
             logger.info("Transcribed %d chars", len(text))
         return text
 
+    def _refresh_device(self) -> None:
+        """Show the device the loaded model actually runs on (MCC-206)."""
+        self.tray.set_device(device_label(self.transcriber))
+
     def _report_gpu_fallback(self) -> None:
-        """Tell the user once per session that Whisper fell back to the CPU
-        when that is news: an explicit ``device: cuda`` that couldn't be
-        honoured, or a GPU failure mid-session. Other engines, and Whisper
-        on a machine without a GPU, never notify."""
-        if self._gpu_fallback_notified:
+        """One tray notification, with the cause, each time Whisper moves
+        off a GPU it should have been able to use: under ``device: auto``
+        too (MCC-206). A machine without a GPU never notifies; the log has
+        the details every time."""
+        transcriber = self.transcriber
+        if not getattr(transcriber, "fallback_notify", False):
             return
-        if not getattr(self.transcriber, "fallback_notify", False):
-            return
-        self._gpu_fallback_notified = True
+        transcriber.fallback_notify = False  # type: ignore[attr-defined]
+        reason = getattr(transcriber, "fallback_reason", None) or "unknown cause"
         self.tray.notify(
             "Verbal Code",
-            "GPU unavailable \u2014 Whisper is running on the CPU "
-            "(run verbal-code --doctor)",
+            f"Whisper is running on the CPU: {reason} (run verbal-code --doctor)",
         )
+
+    def _report_gpu_required(self, exc: Exception) -> None:
+        """gpu_required and no GPU: error state with the reason, no CPU
+        model; the next dictation tries the GPU again (MCC-206)."""
+        self.tray.set_device("none")
+        self.tray.set_state(self._TrayState.ERROR)
+        self.tray.notify(
+            "Verbal Code",
+            f"GPU required but unavailable: {exc}. The next dictation tries "
+            "the GPU again (run verbal-code --doctor)",
+        )
+
+    def _schedule_gpu_retry(self) -> None:
+        """After a dictation, try the GPU again in the background when the
+        transcriber fell back for low free VRAM (MCC-206). Never while a
+        dictation is in flight: it starts only once ``_processing`` is clear,
+        and the transcriber swaps models under its own lock."""
+        if not getattr(self.transcriber, "gpu_retry_pending", False):
+            return
+        threading.Thread(target=self._retry_gpu, daemon=True).start()
+
+    def _retry_gpu(self) -> None:
+        from verbal_code.transcriber import current_selection
+
+        if not self._gpu_retry_lock.acquire(blocking=False):
+            return
+        try:
+            with self._dictation_lock:
+                if self._recording or self._processing:
+                    return
+                transcriber = self.transcriber
+            if not transcriber.retry_gpu():  # type: ignore[attr-defined]
+                return
+            if transcriber is not self.transcriber:
+                return  # a model switch committed meanwhile
+            self._refresh_device()
+            log_memory("after GPU retry", current_selection(self.config),
+                       transcriber)
+            self.tray.notify("Verbal Code", "Whisper is back on the GPU")
+        except Exception as exc:  # noqa: BLE001 — a retry must never break the app
+            logger.warning("GPU retry failed: %s", exc)
+        finally:
+            self._gpu_retry_lock.release()
 
     def _postprocess(self, text: str) -> str:
         """Raw transcript -> text to type. The order matters: the dictionary
