@@ -105,6 +105,14 @@ def _make_switch_app(tmp_path, engine="whisper", streaming=True):
     app._model_switch_lock = threading.Lock()
     app._dictation_lock = threading.Lock()
     app._gpu_retry_lock = threading.Lock()
+    app._idle_release_seconds = 0
+    app._idle_timer = None
+    app._lifecycle_lock = threading.Lock()
+    app._model_ready = threading.Event()
+    app._model_ready.set()
+    app._released = False
+    app._reload_thread = None
+    app._dictation_reloaded = False
     app.transcriber = create_transcriber(app.config)
     app.transcriber.load_model()
     app._live_injection = streaming and app.transcriber.supports_live_streaming
@@ -298,11 +306,20 @@ def _make_dictation_app(engine, audio):
     app._TrayState = _TrayState
     app._dictation_lock = threading.Lock()
     app._gpu_retry_lock = threading.Lock()
+    app._idle_release_seconds = 0
+    app._idle_timer = None
+    app._lifecycle_lock = threading.Lock()
+    app._model_ready = threading.Event()
+    app._model_ready.set()
+    app._released = False
+    app._reload_thread = None
+    app._dictation_reloaded = False
     app._recording = False
     app._processing = False
     app._record_start = 0.0
     app._stream_thread = None
     app._stream_stop = threading.Event()
+    app._stream_failure = None
     app._streaming_enabled = True
     app._live_injection = app.transcriber.supports_live_streaming
     app._trim_silence_enabled = True

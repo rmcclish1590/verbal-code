@@ -224,6 +224,28 @@ keeps its engine across `./update.sh`.
 `stt.cpu_threads` (1–256) sets the inference threads for parakeet, sherpa, and
 whisper; leave it unset to use one thread per physical CPU core.
 
+**Idle release.** `stt.release_after_idle_seconds` (default `null`, never)
+unloads the model after that many seconds without a dictation, for every
+engine. The memory goes back to the system and, on the GPU, to other apps
+such as Ollama. The tray's status line then says "released (reloads when you
+dictate)". The next hotkey press starts the reload at once, while you speak,
+and no audio is lost: a live-streaming engine buffers it until the
+recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
+
+| Engine / model | In use | Released | Reload to first text |
+|---|---|---|---|
+| Whisper `large-v3-turbo` (GPU) | 1017 MB RAM, 2751 MiB VRAM | 942 MB RAM, 537 MiB VRAM | 1.6 s |
+| Whisper `distil-small.en` (GPU) | 1028 MB RAM, 1272 MiB VRAM | 966 MB RAM, 534 MiB VRAM | 0.5 s |
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
+| sherpa Kroko (CPU) | 181 MB RAM | 52 MB RAM | 2.1 s |
+
+On the GPU a release mostly frees VRAM. The GPU runtime keeps its host
+memory and about 340–540 MiB of VRAM until the app exits. Most of the reload
+is hidden behind your speech, because it starts when you press the hotkey.
+`600` (10 minutes) suits dictating in bursts. Every unload (idle release or
+model switch) also hands freed heap back to the system with glibc's
+`malloc_trim`.
+
 **Whisper models** (accuracy vs speed). For English the `.en` / `distil` variants
 are more accurate than the multilingual models at the same size:
 
@@ -574,7 +596,9 @@ dictionary, address and punctuation processing, and typing or pasting the text. 
 live-streaming engine (sherpa or vosk and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
-inject logs no latency line.
+inject logs no latency line. A dictation that had to reload a released model
+(see idle release under [STT Engine](#stt-engine)) ends with ` model_reload=1`,
+for example `dictation_latency_ms=1840 model_reload=1`.
 
 Startup, every model load and every unload also log one memory line: the
 engine, model and device, and the process's host PSS, RSS and VRAM. Use it

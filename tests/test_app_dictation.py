@@ -44,6 +44,9 @@ class _FakeTray:
     def set_device(self, device):
         self.device = device
 
+    def set_model(self, engine, model):
+        self.model = (engine, model)
+
 
 class _FakeCapture:
     def __init__(self, audio):
@@ -106,11 +109,20 @@ def _make_app(audio, transcriber, live=False):
     app._TrayState = _TrayState
     app._dictation_lock = threading.Lock()
     app._gpu_retry_lock = threading.Lock()
+    app._idle_release_seconds = 0
+    app._idle_timer = None
+    app._lifecycle_lock = threading.Lock()
+    app._model_ready = threading.Event()
+    app._model_ready.set()
+    app._released = False
+    app._reload_thread = None
+    app._dictation_reloaded = False
     app._recording = True
     app._processing = False
     app._record_start = 0.0
     app._stream_thread = None
     app._stream_stop = threading.Event()
+    app._stream_failure = None
     app._live_injection = live
     app._streaming_enabled = live
     app._trim_silence_enabled = True

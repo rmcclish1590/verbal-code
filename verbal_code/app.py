@@ -227,6 +227,8 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("audio",), "chunk_size", int, 64, 65536),
     (("audio",), "max_seconds", (int, float), 0, 86400),
     (("stt",), "cpu_threads", int, 1, 256),
+    # null or 0 = never release (MCC-208).
+    (("stt",), "release_after_idle_seconds", (int, float), 0, 7 * 86400),
     (("stt", "whisper"), "beam_size", int, 1, 20),
     (("stt", "whisper"), "batch_size", int, 1, 64),
     (("stt", "whisper"), "device_index", int, 0, 63),
@@ -235,6 +237,10 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("vad",), "trim_threshold_db", (int, float), -120, 0),
     (("dictionary",), "fuzzy_threshold", (int, float), 0, 1),
 ]
+
+
+# Numeric options where null means "off".
+_NULLABLE_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
 
 
 def _assert_numeric_values(config: dict) -> None:
@@ -248,6 +254,8 @@ def _assert_numeric_values(config: dict) -> None:
 
         value = section[key]
         dotted = ".".join((*path, key))
+        if value is None and dotted in _NULLABLE_NUMERIC:
+            continue
         kind = "an integer" if expected is int else "a number"
         if isinstance(value, bool) or not isinstance(value, expected):
             logger.error("%s must be %s, got %r", dotted, kind, value)
@@ -488,10 +496,15 @@ def _unload_quietly(
 ) -> None:
     """Release a transcriber's model; a failure here must not fail a switch.
     With ``selection`` (engine, model), log the memory left afterwards."""
+    from verbal_code.memstats import trim_heap
+
     try:
         transcriber.unload_model()  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 — best-effort memory release
         logger.warning("Could not unload transcriber: %s", exc)
+    # Freed model memory stays in the allocator, so RSS sits near its peak
+    # until it is handed back (MCC-208; ~810 MB for large-v3-turbo int8).
+    trim_heap()
     if selection is not None:
         log_memory("after unload", selection, transcriber)
 
@@ -658,8 +671,30 @@ class VerbalCode:
         )
         self._max_record_timer: threading.Timer | None = None
 
+        # Idle release (MCC-208): unload the model after this many seconds
+        # without a dictation; the next hotkey press reloads it while the
+        # user speaks. None/0 = never.
+        self._idle_release_seconds: float = stt_cfg.get(
+            "release_after_idle_seconds") or 0
+        self._idle_timer: threading.Timer | None = None
+        # Serializes every load/unload the app does outside a model switch
+        # (idle release, reload), and a switch's unload of the old model.
+        self._lifecycle_lock = threading.Lock()
+        # Clear while the model is released or reloading; transcription and
+        # the streaming loop wait on it.
+        self._model_ready = threading.Event()
+        self._model_ready.set()
+        self._released = False
+        self._reload_thread: threading.Thread | None = None
+        # This dictation had to wait for (or start) a reload: logged with
+        # its latency.
+        self._dictation_reloaded = False
+
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
+        # Set by the streaming thread when the engine raised; reported by
+        # _finish_live_dictation.
+        self._stream_failure: Exception | None = None
         # Live injection needs stream text the engine will never revise;
         # engines with revisable partials (Whisper) keep streaming log-only
         # and rely on batch transcription at release.
@@ -705,9 +740,11 @@ class VerbalCode:
         else:
             action = f"hold {mods}+{key} to dictate"
         print(f"Verbal Code v{__version__} ready \u2014 {action}")
+        self._arm_idle_timer()
 
     def stop(self) -> None:
         """Gracefully shut down all subsystems."""
+        self._cancel_idle_timer()
         self.hotkey.stop()
         self._join_stream_thread()
         if self._recording:
@@ -790,6 +827,10 @@ class VerbalCode:
             )
             return
         if not self._model_switch_lock.acquire(blocking=False):
+            # Another switch, or an idle release (MCC-208), holds the lock.
+            self.tray.notify(
+                "Verbal Code", "The model is busy changing; try again in a moment"
+            )
             return
         try:
             self.tray.set_state(self._TrayState.PROCESSING)
@@ -843,7 +884,13 @@ class VerbalCode:
                 return
             # The outgoing model stayed loaded until now as the fallback for
             # a failed or cancelled switch; nothing can be using it anymore.
-            _unload_quietly(previous, previous_selection)
+            # The new one is loaded, so a released state ends here too.
+            with self._lifecycle_lock:
+                _unload_quietly(previous, previous_selection)
+            with self._dictation_lock:
+                self._released = False
+            self._model_ready.set()
+            self._arm_idle_timer()
             self._save_stt_selection(engine, model)
             self.tray.set_model(engine, model)
             self._refresh_device()
@@ -894,6 +941,11 @@ class VerbalCode:
                 return
             self._recording = True
             self._record_start = time.monotonic()
+            self._cancel_idle_timer()
+            self._dictation_reloaded = False
+            # A released model starts reloading now, while the user speaks
+            # (MCC-208); the audio buffers meanwhile.
+            self._start_reload_if_released()
             self.text_processor.reset()
             self.transcriber.reset()
             self.capture.start()
@@ -903,6 +955,7 @@ class VerbalCode:
             # nothing but debug logs, so the batch pass on release covers
             # them instead (MCC-42).
             if self._live_injection:
+                self._stream_failure = None
                 self._stream_stop.clear()
                 self._stream_thread = threading.Thread(
                     target=self._streaming_loop, daemon=True
@@ -936,15 +989,27 @@ class VerbalCode:
         self._on_dictation_stop()
 
     def _streaming_loop(self) -> None:
-        while not self._stream_stop.is_set():
-            chunk = self.capture.get_chunk(timeout=0.1)
-            if chunk is None:
-                continue
-            self._emit_stream_text(chunk)
-        # Chunks captured before the stop request may still be queued; feed
-        # them through so the end of the dictation isn't lost.
-        for chunk in self.capture.get_all_chunks():
-            self._emit_stream_text(chunk)
+        # A live engine needs its recognizer before the first chunk; until a
+        # reload finishes, chunks stay queued in the capture buffer.
+        while not self._model_ready.wait(timeout=0.1):
+            if self._stream_stop.is_set():
+                break
+        self._model_ready.wait()
+        try:
+            while not self._stream_stop.is_set():
+                chunk = self.capture.get_chunk(timeout=0.1)
+                if chunk is None:
+                    continue
+                self._emit_stream_text(chunk)
+            # Chunks captured before the stop request may still be queued;
+            # feed them through so the end of the dictation isn't lost.
+            for chunk in self.capture.get_all_chunks():
+                self._emit_stream_text(chunk)
+        except Exception as exc:  # noqa: BLE001 — reported on release
+            # An engine that can't load or decode (a failed reload after an
+            # idle release, MCC-208) must fail the dictation visibly rather
+            # than kill this thread and leave an empty "success" (MCC-39).
+            self._stream_failure = exc
 
     def _emit_stream_text(self, chunk: object) -> None:
         for text in self.transcriber.transcribe_stream(chunk):  # type: ignore[arg-type]
@@ -979,11 +1044,15 @@ class VerbalCode:
             with self._dictation_lock:
                 self._processing = False
         self._schedule_gpu_retry()
+        self._arm_idle_timer()
 
     def _process_dictation(
         self, audio: object, duration: float, released_at: float
     ) -> None:
         """Transcribe and inject a stopped recording (batch or live tail)."""
+        # A reload started at the hotkey press must finish before the live
+        # stream can drain (and before batch transcription).
+        self._wait_for_model()
         self._join_stream_thread()
 
         if self._live_injection:
@@ -1010,7 +1079,10 @@ class VerbalCode:
     def _log_dictation_latency(self, released_at: float) -> None:
         """Log the hotkey-release→injection-complete latency for this cycle."""
         elapsed_ms = int((time.monotonic() - released_at) * 1000)
-        logger.info("dictation_latency_ms=%d", elapsed_ms)
+        if self._dictation_reloaded:
+            logger.info("dictation_latency_ms=%d model_reload=1", elapsed_ms)
+        else:
+            logger.info("dictation_latency_ms=%d", elapsed_ms)
 
     def _join_stream_thread(self) -> None:
         """Stop the per-session streaming thread and wait for it to drain."""
@@ -1028,6 +1100,12 @@ class VerbalCode:
         Returns True when the cycle completed (with or without a tail to
         inject), False on failure — the caller uses this for the latency log.
         """
+        if self._stream_failure is not None:
+            logger.error("Live transcription failed: %s", self._stream_failure)
+            self._stream_failure = None
+            self.tray.set_state(self._TrayState.ERROR)
+            self.tray.notify("Verbal Code", "Live transcription failed — check logs")
+            return False
         try:
             tail = self.transcriber.stream_finalize()
         except Exception as exc:
@@ -1095,6 +1173,7 @@ class VerbalCode:
         """Run batch transcription; return the processed text or None on failure."""
         from verbal_code.transcriber import GpuRequiredError
 
+        self._wait_for_model()
         try:
             raw = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
         except GpuRequiredError as exc:
@@ -1121,6 +1200,101 @@ class VerbalCode:
         else:
             logger.info("Transcribed %d chars", len(text))
         return text
+
+    # ── Idle release (MCC-208) ──
+
+    def _arm_idle_timer(self) -> None:
+        """(Re)start the countdown to releasing the model; a no-op when
+        stt.release_after_idle_seconds is unset or the model is released."""
+        self._cancel_idle_timer()
+        if self._idle_release_seconds <= 0 or self._released:
+            return
+        timer = threading.Timer(self._idle_release_seconds, self._on_idle_timeout)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _cancel_idle_timer(self) -> None:
+        timer, self._idle_timer = self._idle_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _on_idle_timeout(self) -> None:
+        """Release the model from RAM and VRAM. Never during a dictation or
+        a model switch: a busy app re-arms instead."""
+        from verbal_code.transcriber import current_selection
+
+        if not self._model_switch_lock.acquire(blocking=False):
+            self._arm_idle_timer()  # a switch is running; it re-arms anyway
+            return
+        try:
+            # _lifecycle_lock before _dictation_lock (the switch's order), and
+            # held through the unload: a hotkey press right after the check
+            # starts a reload that waits here, so it can't load first and
+            # then have its fresh model unloaded under it.
+            with self._lifecycle_lock:
+                with self._dictation_lock:
+                    if self._recording or self._processing or self._released:
+                        return
+                    self._released = True
+                    self._model_ready.clear()
+                    transcriber = self.transcriber
+                logger.info("No dictation for %.0fs; releasing the model",
+                            self._idle_release_seconds)
+                _unload_quietly(transcriber, current_selection(self.config))
+                self.tray.set_device("released")
+        finally:
+            self._model_switch_lock.release()
+
+    def _start_reload_if_released(self) -> None:
+        """Called under _dictation_lock at the hotkey press: begin loading a
+        released model on a background thread while audio records."""
+        if not self._released or self._reload_thread is not None:
+            return
+        self._dictation_reloaded = True
+        thread = threading.Thread(target=self._reload_model, daemon=True)
+        self._reload_thread = thread
+        thread.start()
+
+    def _reload_model(self) -> None:
+        from verbal_code.transcriber import GpuRequiredError, current_selection
+
+        transcriber = self.transcriber
+        t0 = time.monotonic()
+        failure: Exception | None = None
+        with self._lifecycle_lock:
+            try:
+                transcriber.load_model()
+            except Exception as exc:  # noqa: BLE001 — reported below
+                failure = exc
+        with self._dictation_lock:
+            self._released = False
+            self._reload_thread = None
+        # Ready either way: a failed load surfaces through transcription,
+        # which reloads lazily and reports the error as usual.
+        self._model_ready.set()
+        if isinstance(failure, GpuRequiredError):
+            self._report_gpu_required(failure)
+            return
+        if failure is not None:
+            # The dictation in progress fails on its own path (a batch
+            # engine's lazy load, or the live stream); this says why.
+            logger.error("Reloading the model failed: %s", failure)
+            self.tray.set_device("none")
+            self.tray.notify("Verbal Code",
+                             f"Reloading the model failed: {failure} — check logs")
+            return
+        logger.info("Model reloaded in %.2fs", time.monotonic() - t0)
+        log_memory("after reload", current_selection(self.config), transcriber)
+        self._refresh_device()
+        self._report_gpu_fallback()
+
+    def _wait_for_model(self) -> None:
+        """Block until a reload in flight finishes (no-op when loaded)."""
+        if not self._model_ready.is_set():
+            self._dictation_reloaded = True
+            logger.info("Waiting for the model to finish reloading")
+            self._model_ready.wait()
 
     def _refresh_device(self) -> None:
         """Show the device the loaded model actually runs on (MCC-206)."""
