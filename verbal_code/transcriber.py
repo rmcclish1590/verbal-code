@@ -513,19 +513,22 @@ class WhisperTranscriber(TranscriberBase):
         thread, and while it runs the app's ``_processing`` flag keeps a tray
         model switch from committing (MCC-44, MCC-125).
         """
+        # Held for the whole call (an RLock, so load_model may re-enter it):
+        # a GPU retry or an unload must not swap the model out between the
+        # "loaded?" check and the inference.
         with self._load_lock:
             if self._model is None:
                 self.load_model()
-        try:
-            return self._transcribe_batch(audio)
-        except Exception as exc:
-            if self.device != "cuda":
-                raise
-            reason = _Fallback(f"GPU transcription failed ({type(exc).__name__}: "
-                               f"{_first_line(exc)})", warn=True)
-            self._release()
-            self._fall_back_to_cpu(reason, mid_session=True)
-            return self._transcribe_batch(audio)
+            try:
+                return self._transcribe_batch(audio)
+            except Exception as exc:
+                if self.device != "cuda":
+                    raise
+                reason = _Fallback(f"GPU transcription failed ({type(exc).__name__}: "
+                                   f"{_first_line(exc)})", warn=True)
+                self._release()
+                self._fall_back_to_cpu(reason, mid_session=True)
+                return self._transcribe_batch(audio)
 
     def retry_gpu(self) -> bool:
         """After a low-VRAM fallback, move back to the GPU once enough VRAM
@@ -538,7 +541,8 @@ class WhisperTranscriber(TranscriberBase):
         large-v3-turbo: 1890 instead of 315 MiB PSS). The
         swap holds ``_load_lock``, so a dictation that arrives meanwhile
         waits for it (one or two seconds) and an unload (a committed model
-        switch) happens after it. A GPU failure here reloads the CPU model.
+        switch) happens after it. A GPU failure here reloads the CPU model
+        and ends the retries until the next model load.
         """
         from verbal_code import gpu
         from verbal_code.memstats import pin_mmap_threshold, trim_heap
@@ -570,8 +574,16 @@ class WhisperTranscriber(TranscriberBase):
             except Exception as exc:  # noqa: BLE001 — back to a working CPU model
                 model = batched = None
                 gc.collect()
-                logger.warning("GPU retry failed (%s: %s); reloading on CPU",
-                               type(exc).__name__, _first_line(exc))
+                # Stop retrying: enough VRAM was free, so the GPU itself is
+                # failing, and each retry costs a CPU rebuild. The next model
+                # load (a model switch, or a restart) checks
+                # again from scratch.
+                self.gpu_retry_pending = False
+                self.fallback_reason = (f"GPU retry failed ({type(exc).__name__}: "
+                                        f"{_first_line(exc)})")
+                logger.warning("%s; reloading on CPU and staying there until the "
+                               "model reloads. %s", self.fallback_reason,
+                               _DOCTOR_HINT)
                 self._construct("cpu", self._compute_type_for("cpu"))
                 self._warmup()
                 return False
