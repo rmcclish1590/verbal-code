@@ -98,9 +98,11 @@ class TestRelease:
         engine = _Engine()
         app = _app(engine, seconds=0.05)
         app._arm_idle_timer()
-        deadline = time.monotonic() + 3
-        while not app._released and time.monotonic() < deadline:
-            time.sleep(0.01)
+        timer = app._idle_timer
+        # _released flips under the lock before the unload runs, so wait for
+        # the timer thread itself rather than polling the flag.
+        timer.join(3)
+        assert not timer.is_alive()
         assert app._released and engine.unloads == 1
         assert app._idle_timer is not None  # cleared only by cancel/re-arm
         app._arm_idle_timer()  # released: no new timer
