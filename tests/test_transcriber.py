@@ -780,4 +780,16 @@ class TestVramPrecheck:
         small = whisper_vram_estimate("distil-small.en", "float16")
         assert whisper_vram_estimate("large-v3-turbo", "float16") > small
         assert whisper_vram_estimate("distil-small.en", "int8") < small
-        assert 0.5 * 1024**3 < small < 1024**3
+
+    @pytest.mark.parametrize(("model", "measured_mib"), [
+        ("distil-small.en", 1326),
+        ("distil-large-v3.5", 2675),
+        ("large-v3-turbo", 2845),
+    ])
+    def test_estimates_match_measured_peak_vram(self, model, measured_mib):
+        """Peak process VRAM on ryan-dev, float16, batch_size 8 (MCC-207):
+        the estimate is within 20% of it and never below it."""
+        from verbal_code.transcriber import whisper_vram_estimate
+
+        estimate = whisper_vram_estimate(model, "float16") / 1024**2
+        assert measured_mib <= estimate <= measured_mib * 1.2
