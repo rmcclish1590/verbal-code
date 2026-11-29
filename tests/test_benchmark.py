@@ -104,6 +104,9 @@ def _clip(seconds=1.0, reference="the quick brown fox"):
 @pytest.fixture(autouse=True)
 def _no_settle(monkeypatch):
     monkeypatch.setattr(bench, "SETTLE_S", 0)
+    # Only explicit readings: a background sample would consume scripted
+    # snapshot values at an arbitrary point.
+    monkeypatch.setattr(bench, "SAMPLE_INTERVAL_S", 3600)
 
 
 @pytest.fixture
@@ -344,3 +347,48 @@ class TestMemoryColumns:
         row = data["results"][0]
         assert row["peak_vram_mb"] == 2400 and row["idle_pss_mb"] == 301
         assert data["clips"] == [{"name": "c", "seconds": 1.0}]
+
+
+class TestSoak:
+    """--soak N: memory growth over repeated dictations (MCC-209)."""
+
+    def test_batch_soak_records_before_and_after(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        made = []
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda c: made.append(_FakeBatch()) or made[-1])
+        # Memory follows the work done, not the call order: the sampler
+        # thread reads it at arbitrary times.
+        def snap():
+            done = made[0].batch_calls if made else 0
+            return _Snap((306 if done >= 54 else 300) * bench.MiB, 0)
+
+        result = bench.benchmark_model("parakeet", "m", [_clip(), _clip()], 1, None,
+                                       snapshot=snap, soak=50)
+        assert result.error is None and result.soak_runs == 50
+        assert made[0].batch_calls == 2 * 2 + 50  # warm-up+run per clip, soak
+        assert (result.soak_before_pss_mb, result.soak_after_pss_mb) == (300, 306)
+        assert bench.soak_growth(300, 306) == pytest.approx(0.02)
+
+    def test_live_soak_streams_every_dictation(self, fake_engine):
+        made = fake_engine(_FakeLive)
+        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 1, None,
+                                       snapshot=lambda: _Snap(1, None), soak=5)
+        assert result.error is None and result.soak_runs == 5
+        assert made[0].finalizes == 2 + 5  # warm-up + 1 timed + 5 soak
+
+    def test_soak_table_flags_growth_over_5_percent(self):
+        ok = bench.ModelResult("sherpa", "kroko", soak_runs=50,
+                               soak_before_pss_mb=180, soak_after_pss_mb=182)
+        leaky = bench.ModelResult("parakeet", "v2", soak_runs=50,
+                                  soak_before_pss_mb=1000, soak_after_pss_mb=1100)
+        table = bench.format_soak_table([ok, leaky,
+                                         bench.ModelResult("x", "y", error="no")])
+        assert "+1.1%" in table and "+10.0%  OVER 5%" in table
+        assert "x" not in table.split()
+        assert bench.format_soak_table([bench.ModelResult("a", "b")]) == ""
+
+    def test_growth_is_unknown_without_a_baseline(self):
+        assert bench.soak_growth(None, 5) is None
+        assert bench.soak_growth(0, 5) is None

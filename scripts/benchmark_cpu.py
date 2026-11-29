@@ -34,6 +34,11 @@ Examples::
     # Just two engines:
     python scripts/benchmark_cpu.py --wav five.wav --engines parakeet,whisper
 
+    # Memory soak (MCC-209): 50 dictations on one model, PSS/VRAM before
+    # and after:
+    python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
+        --models large-v3-turbo --device cuda --soak 50
+
     # Whisper on the GPU and the CPU, raw numbers saved as JSON:
     python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
         --device cpu,cuda --json results.json
@@ -106,6 +111,13 @@ class ModelResult:
     idle_vram_mb: float | None = None
     used_pss_mb: float | None = None  # idle again after the timed runs
     used_vram_mb: float | None = None
+    # --soak: idle memory after the timed runs (before) and after N more
+    # dictations cycling through the clips (after).
+    soak_runs: int = 0
+    soak_before_pss_mb: float | None = None
+    soak_after_pss_mb: float | None = None
+    soak_before_vram_mb: float | None = None
+    soak_after_vram_mb: float | None = None
     peak_vram_mb: float | None = None
     clips: list[ClipResult] = field(default_factory=list)
     error: str | None = None
@@ -200,11 +212,11 @@ class MemorySampler:
     """Polls this process's host PSS and VRAM on a thread and keeps the
     peaks. ``snapshot`` is injectable so tests need no /proc or GPU."""
 
-    def __init__(self, snapshot=None, interval: float = SAMPLE_INTERVAL_S):
+    def __init__(self, snapshot=None, interval: float | None = None):
         if snapshot is None:
             from verbal_code.memstats import snapshot
         self._snapshot = snapshot
-        self._interval = interval
+        self._interval = SAMPLE_INTERVAL_S if interval is None else interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.peak_pss: int | None = None
@@ -244,6 +256,17 @@ def _time_batch(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
         times.append(time.perf_counter() - t0)
     latency = statistics.median(times)
     return latency * 1000, latency / clip.seconds, text
+
+
+def _stream_once(transcriber, clip: Clip) -> str:
+    """One live dictation: feed the clip in capture-sized chunks, flush."""
+    transcriber.reset()
+    parts: list[str] = []
+    for start in range(0, len(clip.audio), CHUNK_SAMPLES):
+        chunk = clip.audio[start : start + CHUNK_SAMPLES]
+        parts.extend(transcriber.transcribe_stream(chunk))
+    parts.append(transcriber.stream_finalize())
+    return " ".join(p for p in parts if p)
 
 
 def _time_live(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
@@ -293,6 +316,32 @@ def _settle_snapshot(sampler: MemorySampler):
     return sampler.sample()
 
 
+def soak_growth(before: float | None, after: float | None) -> float | None:
+    """Relative growth, e.g. 0.031 for +3.1%; None when unknown."""
+    if not before or after is None:
+        return None
+    return (after - before) / before
+
+
+def _soak(transcriber, clips: list[Clip], n: int, sampler, result) -> None:
+    """MCC-209: n more dictations, cycling through the clips, with idle
+    memory read before (after the timed runs, so the first-decode runtime
+    allocation is already counted) and after."""
+    before = _settle_snapshot(sampler)
+    for i in range(n):
+        clip = clips[i % len(clips)]
+        if transcriber.supports_live_streaming:
+            _stream_once(transcriber, clip)
+        else:
+            transcriber.transcribe_batch(clip.audio)
+    after = _settle_snapshot(sampler)
+    result.soak_runs = n
+    result.soak_before_pss_mb = _mb(before.pss)
+    result.soak_after_pss_mb = _mb(after.pss)
+    result.soak_before_vram_mb = _mb(before.vram)
+    result.soak_after_vram_mb = _mb(after.vram)
+
+
 def benchmark_model(
     engine: str,
     model: str,
@@ -301,6 +350,7 @@ def benchmark_model(
     cpu_threads: int | None,
     device: str = "cpu",
     snapshot=None,
+    soak: int = 0,
 ) -> ModelResult:
     from verbal_code.transcriber import create_transcriber
 
@@ -330,6 +380,8 @@ def benchmark_model(
                 result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer))
             used = _settle_snapshot(sampler)
             result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
+            if soak:
+                _soak(transcriber, clips, soak, sampler, result)
     except Exception as exc:  # noqa: BLE001 — report and move on
         result.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
         logging.debug("%s", traceback.format_exc())
@@ -351,13 +403,15 @@ def run_isolated(
     runs: int,
     cpu_threads: int | None,
     device: str = "cpu",
+    soak: int = 0,
 ) -> ModelResult:
     """Benchmark one model in a fresh process (true per-model peak memory;
     a crash in native code can't take the whole run down)."""
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     proc = ctx.Process(
-        target=_child, args=(queue, engine, model, clips, runs, cpu_threads, device)
+        target=_child,
+        args=(queue, engine, model, clips, runs, cpu_threads, device, None, soak),
     )
     proc.start()
     try:
@@ -423,6 +477,31 @@ def format_table(results: list[ModelResult]) -> str:
     line = "  ".join
     out = [line(h.ljust(w) for h, w in zip(HEADER, widths, strict=True))]
     out.append(line("-" * w for w in widths))
+    out += [line(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
+    return "\n".join(out)
+
+
+def format_soak_table(results: list[ModelResult]) -> str:
+    """Before/after idle memory for --soak (MCC-209). Growth over 5% is
+    flagged: the requirements target is under 5% after 50 dictations."""
+    header = ("engine", "model", "device", "dictations", "PSS before MB",
+              "PSS after MB", "PSS growth", "VRAM before MB", "VRAM after MB")
+    rows = []
+    for r in results:
+        if r.error or not r.soak_runs:
+            continue
+        growth = soak_growth(r.soak_before_pss_mb, r.soak_after_pss_mb)
+        flag = "" if growth is None or growth < 0.05 else "  OVER 5%"
+        rows.append((r.engine, r.model, _device_label(r), str(r.soak_runs),
+                     _num(r.soak_before_pss_mb), _num(r.soak_after_pss_mb),
+                     ("-" if growth is None else f"{growth:+.1%}") + flag,
+                     _num(r.soak_before_vram_mb), _num(r.soak_after_vram_mb)))
+    if not rows:
+        return ""
+    widths = [max(len(row[i]) for row in (header, *rows)) for i in range(len(header))]
+    line = "  ".join
+    out = [line(h.ljust(w) for h, w in zip(header, widths, strict=True)),
+           line("-" * w for w in widths)]
     out += [line(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
     return "\n".join(out)
 
@@ -535,6 +614,11 @@ def main(argv: list[str] | None = None) -> int:
              "GPU (NVIDIA or ROCm); other engines are CPU-only",
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
+    parser.add_argument(
+        "--soak", type=int, default=0, metavar="N",
+        help="after the timed runs, N more dictations per model, reporting "
+             "idle PSS/VRAM before and after (memory-growth check)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
@@ -554,13 +638,17 @@ def main(argv: list[str] | None = None) -> int:
     for engine, model, device in plan:
         print(f"  benchmarking {engine} / {model} on {device} ...", flush=True)
         results.append(run_isolated(engine, model, clips, args.runs,
-                                    args.cpu_threads, device))
+                                    args.cpu_threads, device, args.soak))
 
     order = {key: i for i, key in enumerate(plan)}
     results.sort(key=lambda r: (r.error is not None,
                                 order.get((r.engine, r.model, r.device), 99)))
     print()
     print(format_table(results))
+    soak_table = format_soak_table(results)
+    if soak_table:
+        print(f"\nMemory soak ({args.soak} dictations per model):")
+        print(soak_table)
     if args.json:
         with open(args.json, "w") as f:
             f.write(results_json(results, clips) + "\n")
