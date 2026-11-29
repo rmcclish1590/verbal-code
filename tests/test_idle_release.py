@@ -98,9 +98,11 @@ class TestRelease:
         engine = _Engine()
         app = _app(engine, seconds=0.05)
         app._arm_idle_timer()
-        deadline = time.monotonic() + 3
-        while not app._released and time.monotonic() < deadline:
-            time.sleep(0.01)
+        timer = app._idle_timer
+        # _released flips under the lock before the unload runs, so wait for
+        # the timer thread itself rather than polling the flag.
+        timer.join(3)
+        assert not timer.is_alive()
         assert app._released and engine.unloads == 1
         assert app._idle_timer is not None  # cleared only by cancel/re-arm
         app._arm_idle_timer()  # released: no new timer
@@ -196,7 +198,42 @@ class TestReload:
         # transcribe_batch is still called (and fails: the engine is unloaded)
         assert app.tray.states[-1] == "error"
         assert app._model_ready.is_set() and not app._released
+        assert app.tray.device == "none"
+        assert any("Reloading the model failed: disk gone" in msg
+                   for msg in app.tray.notifications)
         app._cancel_idle_timer()
+
+    def test_release_waits_for_the_lifecycle_lock_before_committing(self, trims):
+        """The idle release marks the model released only once it owns
+        _lifecycle_lock, so a press can't start a reload that loads first
+        and then has its fresh model unloaded under it."""
+        engine = _Engine()
+        app = _app(engine)
+        app._lifecycle_lock.acquire()  # a load/unload is in flight
+        idle = threading.Thread(target=app._on_idle_timeout, daemon=True)
+        try:
+            idle.start()
+            time.sleep(0.1)
+            assert not app._released  # nothing committed yet
+            app.capture = _FakeCapture(_speech())
+            app._on_dictation_start()  # model still loaded: no reload
+        finally:
+            app._lifecycle_lock.release()
+        idle.join(5)
+        assert engine.unloads == 0  # it saw the dictation and backed off
+        app._on_dictation_stop()
+        assert engine.events == ["transcribe"]
+        assert engine.loaded and not app._released
+        app._cancel_idle_timer()
+
+    def test_switch_click_while_busy_says_so(self):
+        app = _app(_Engine())
+        app._model_switch_lock.acquire()  # an idle release is unloading
+        try:
+            app._switch_model("whisper", "distil-small.en")
+        finally:
+            app._model_switch_lock.release()
+        assert any("try again" in msg for msg in app.tray.notifications)
 
     def test_switch_while_released_ends_the_released_state(
         self, trims, monkeypatch, tmp_path
@@ -266,6 +303,34 @@ def test_live_engine_buffers_chunks_until_the_reload_finishes(trims):
     app._on_dictation_stop()
     assert engine.chunks == 10  # every chunk was fed, none lost
     assert app.injector.injected == ["Hello world "]
+    app._cancel_idle_timer()
+
+
+def test_failed_live_reload_fails_the_dictation_visibly(trims, caplog):
+    """A live engine that can't load mid-dictation must not end in an
+    empty success (MCC-39): the stream thread's error reaches the tray."""
+    caplog.set_level("INFO", logger="verbal_code")
+    engine = _LiveEngine()
+    app = _app(engine)
+    app._live_injection = app._streaming_enabled = True
+    app._on_idle_timeout()
+
+    def broken():
+        raise RuntimeError("model cache gone")
+
+    engine.load_model = broken
+    engine.transcribe_stream = lambda chunk: broken()
+    app.capture = _ChunkCapture(3)
+    app._on_dictation_start()
+    time.sleep(0.1)
+    app._on_dictation_stop()
+    assert app.tray.states[-1] == "error"
+    assert any("Live transcription failed" in msg
+               for msg in app.tray.notifications)
+    assert app.injector.injected == []
+    assert not any(r.getMessage().startswith("dictation_latency_ms=")
+                   for r in caplog.records)
+    assert app._stream_failure is None  # cleared for the next dictation
     app._cancel_idle_timer()
 
 

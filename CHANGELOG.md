@@ -23,6 +23,10 @@ below as MCC-NN).
   - The next hotkey press reloads it in the background while you speak, so
     no audio is lost. A live engine buffers chunks until it is ready.
   - The tray says "released" while unloaded.
+  - A reload that fails shows a notification with the reason, and that
+    dictation ends in the error state, including on a live engine.
+  - A tray model click while a release is in progress (or another switch
+    is loading) now says "try again" instead of doing nothing.
   - The latency log marks dictations that included a reload with
     `model_reload=1`.
   - Measured reload-to-first-text: 1.6 s for Whisper large-v3-turbo on GPU
@@ -40,7 +44,8 @@ below as MCC-NN).
     with no GPU stays silent.
   - When the cause was too little free VRAM (for example Ollama holding
     it), Whisper re-checks after each dictation and moves back to the GPU
-    without a restart.
+    without a restart. If that move fails even with the VRAM free, it
+    stays on the CPU until the model next reloads.
   - New `stt.whisper.gpu_required` (default `false`). When `true`, a GPU
     problem never loads a CPU model. The tray shows the error with the
     reason, and the next dictation tries the GPU again.
