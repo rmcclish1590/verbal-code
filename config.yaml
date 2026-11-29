@@ -33,6 +33,14 @@ stt:
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
   # SMT/hyper-threads add contention rather than speed.
   # cpu_threads: 6
+  # Release the model from RAM and VRAM after this many seconds without a
+  # dictation (null or 0 = never). The next hotkey press reloads it while
+  # you speak; the first dictation after a release waits for whatever is
+  # left of the reload. Measured on a Ryzen 5 5600G + RX 9060 XT: reload to
+  # first text 1.6 s for Whisper large-v3-turbo (frees ~2.2 GB of VRAM),
+  # 1.5 s for Parakeet (frees ~1.1 GB of RAM), 2.1 s for sherpa Kroko.
+  # 600 (10 minutes) is a good setting if you dictate in bursts.
+  release_after_idle_seconds: null
   # Live injection while you speak. With the sherpa or vosk engine, each
   # utterance is typed into the focused window as it finalises (a pause ends
   # an utterance); releasing the hotkey flushes the last one. Parakeet,

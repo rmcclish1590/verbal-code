@@ -48,12 +48,19 @@ _STATE_LABELS: dict[TrayState, str] = {
 }
 
 
-_DEVICE_SUFFIX = {"GPU": " · on GPU", "CPU": " · on CPU", "none": " · not loaded"}
+_DEVICE_SUFFIX = {
+    "GPU": " · on GPU",
+    "CPU": " · on CPU",
+    "none": " · not loaded",
+    # Idle release (MCC-208): the first dictation reloads it.
+    "released": " · released (reloads when you dictate)",
+}
 
 
 def _model_label(engine: str, model: str, device: str | None = None) -> str:
     """The status line under the menu's first item. ``device`` is where the
-    loaded model actually runs (MCC-206): "GPU", "CPU", or "none"."""
+    loaded model actually runs (MCC-206): "GPU", "CPU", "none", or
+    "released" after an idle release (MCC-208)."""
     return f"Engine: {engine} · {model}{_DEVICE_SUFFIX.get(device or '', '')}"
 
 

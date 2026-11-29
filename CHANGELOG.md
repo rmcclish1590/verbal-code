@@ -12,6 +12,21 @@ below as MCC-NN).
 
 ### Added
 
+- Idle model release (MCC-208). New `stt.release_after_idle_seconds`
+  (default `null`, never) unloads the model from RAM and VRAM after that
+  long without a dictation. This works for every engine.
+  - The next hotkey press reloads it in the background while you speak, so
+    no audio is lost. A live engine buffers chunks until it is ready.
+  - The tray says "released" while unloaded.
+  - The latency log marks dictations that included a reload with
+    `model_reload=1`.
+  - Measured reload-to-first-text: 1.6 s for Whisper large-v3-turbo on GPU
+    (frees ~2.2 GB of VRAM), 1.5 s for Parakeet (frees ~1.1 GB of RAM) and
+    2.1 s for sherpa Kroko.
+- Every model unload (idle release or tray switch) now returns freed heap
+  to the system with glibc's `malloc_trim` (MCC-208). That's ~810 MB after
+  unloading Whisper large-v3-turbo on the CPU.
+
 - No silent CPU fallback (MCC-206):
   - The tray's status line shows where the loaded model runs ("on GPU" or
     "on CPU") and updates after every load, model switch and fallback.

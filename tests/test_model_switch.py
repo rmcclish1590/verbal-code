@@ -66,6 +66,14 @@ def _make_app(tmp_path, fail_load=False, recording=False, monkeypatch=None):
     app._model_switch_lock = threading.Lock()
     app._dictation_lock = threading.Lock()
     app._gpu_retry_lock = threading.Lock()
+    app._idle_release_seconds = 0
+    app._idle_timer = None
+    app._lifecycle_lock = threading.Lock()
+    app._model_ready = threading.Event()
+    app._model_ready.set()
+    app._released = False
+    app._reload_thread = None
+    app._dictation_reloaded = False
     app.transcriber = _FakeTranscriber()
     if monkeypatch is not None:
         import verbal_code.transcriber as transcriber_module
