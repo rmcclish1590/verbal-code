@@ -856,9 +856,36 @@ class TestNoSilentFallback:
         gpu_whisper.fail_warmup_on_cuda = True
         assert not t.retry_gpu()
         assert gpu_whisper.devices() == ["cpu", "cuda", "cpu"]
-        assert t.device == "cpu" and t.gpu_retry_pending
-        assert not t.fallback_notify
+        assert t.device == "cpu" and not t.fallback_notify
         assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cpu"
+        # A GPU that fails with VRAM free is broken, not full: no rebuild
+        # after every dictation.
+        assert not t.gpu_retry_pending and "GPU retry failed" in t.fallback_reason
+        assert not t.retry_gpu()
+        assert gpu_whisper.devices() == ["cpu", "cuda", "cpu"]
+
+    def test_retry_waits_for_a_transcription_already_started(self, gpu_whisper):
+        """The retry can't null the model between transcribe_batch's
+        "loaded?" check and the inference."""
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        gpu_whisper.vram["used"] = 1024**3
+        started, results = threading.Event(), []
+        retry = threading.Thread(target=lambda: results.append(t.retry_gpu()))
+        real = t._transcribe_batch
+
+        def transcribe(audio):
+            started.set()
+            retry.start()
+            retry.join(timeout=0.2)
+            assert retry.is_alive()  # blocked on _load_lock
+            return real(audio)
+
+        t._transcribe_batch = transcribe
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cpu"
+        retry.join(timeout=5)
+        assert started.is_set() and results == [True] and t.device == "cuda"
 
     def test_cpu_model_is_freed_before_the_gpu_build(self, gpu_whisper, monkeypatch):
         """Building beside the CPU model strands host heap (MCC-206)."""

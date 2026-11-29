@@ -405,8 +405,10 @@ CPU), or not enough VRAM is free. The tray menu's status line always shows
 where the model runs ("on GPU" or "on CPU"). When the cause was too little
 free VRAM, Whisper re-checks after each dictation, which costs two sysfs
 reads, and moves back to the GPU once there is room ("Whisper is back on
-the GPU"). There's no need to restart. Any other cause keeps the session on
-CPU. Run `verbal-code --doctor` for the details.
+the GPU"). There's no need to restart. If the GPU then fails to load with
+the VRAM free, Whisper stays on CPU until the model next reloads (a model
+switch or a restart). Any other cause keeps the
+session on CPU. Run `verbal-code --doctor` for the details.
 
 - *Not enough free GPU memory:* another GPU app is holding VRAM, often
   Ollama, which keeps models loaded for a while. Free it with
