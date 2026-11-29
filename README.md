@@ -184,9 +184,10 @@ working GPU backend (AMD with ROCm 7.2+, or NVIDIA), and the second one
 otherwise. The template config ships the second.
 
 ```yaml
-# GPU: the model and inference live in VRAM, so the app idles at ~300 MB of
-# RAM instead of ~1.1 GB with Parakeet (benchmark below). Use
-# distil-small.en instead on a card with less than 4 GB of VRAM free.
+# GPU: the model and inference live in VRAM, so the app uses ~1 GB of RAM
+# instead of ~1.4 GB with Parakeet, and transcription doesn't load the CPU
+# (benchmark below). Use distil-small.en instead on a card with less than
+# 4 GB of VRAM free.
 stt:
   engine: "whisper"
   whisper:

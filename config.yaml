@@ -11,13 +11,13 @@ stt:
   # back to this file):
   #
   #   GPU (installer default with a working AMD/ROCm or NVIDIA GPU): the
-  #   model and inference live in VRAM, the app idles at ~300 MB of RAM.
+  #   model and inference live in VRAM; the app uses ~1 GB of RAM.
   #     engine: "whisper"         whisper.model: "large-v3-turbo"
   #     whisper.device: "auto"    whisper.compute_type: "auto"
   #     ("distil-small.en" on cards with less than 4 GB of VRAM free)
   #
   #   Push-to-talk on the CPU (default without a GPU): text arrives in one
-  #   batch on hotkey release. Parakeet runs on the CPU only (~1.1 GB RAM).
+  #   batch on hotkey release. Parakeet runs on the CPU only (~1.4 GB RAM).
   #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
   #     streaming_enabled: false
   #
