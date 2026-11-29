@@ -27,8 +27,11 @@ chmod +x install.sh
 
 The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus any optional extras (moonshine, vosk), config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
-The installer's model menu defaults to **Parakeet TDT 0.6B v2** (English, most
-accurate, ~660 MB). The alternatives are Parakeet v3 (English + 24 European
+The installer's model menu defaults to **Whisper `large-v3-turbo` on the GPU**
+when it finds a working GPU backend (`distil-small.en` with less than 4 GB of
+VRAM free; see [GPU acceleration](#gpu-acceleration)), and to **Parakeet TDT
+0.6B v2** (English, most accurate on the CPU, ~660 MB) otherwise. The
+alternatives are Parakeet v3 (English + 24 European
 languages, ~670 MB), Parakeet TDT-CTC 110M (English, ~140 MB, for slower
 CPUs), any other installed engine's model, keeping the current selection, or
 skipping the download until the app's first start. The choice is saved to
@@ -176,10 +179,25 @@ segments in parallel — several times faster than a sequential pass on multi-se
 audio. `condition_on_previous_text` is disabled to avoid repetition/hallucination
 loops on short dictations.
 
-**Recommended presets.** The template config ships the push-to-talk preset:
+**Recommended presets.** The installer picks the first one when it finds a
+working GPU backend (AMD with ROCm 7.2+, or NVIDIA), and the second one
+otherwise. The template config ships the second.
 
 ```yaml
-# Push-to-talk: text arrives in one batch on hotkey release.
+# GPU: the model and inference live in VRAM, so the app uses ~1 GB of RAM
+# instead of ~1.4 GB with Parakeet, and transcription doesn't load the CPU
+# (benchmark below). Use distil-small.en instead on a card with less than
+# 4 GB of VRAM free.
+stt:
+  engine: "whisper"
+  whisper:
+    model: "large-v3-turbo"
+    device: "auto"
+    compute_type: "auto"   # float16 on the GPU
+```
+
+```yaml
+# Push-to-talk on the CPU: text arrives in one batch on hotkey release.
 stt:
   engine: "parakeet"
   streaming_enabled: false
@@ -195,6 +213,13 @@ stt:
   sherpa:
     model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 ```
+
+Only Whisper can use the GPU. Parakeet, sherpa, Moonshine and Vosk always run
+on the CPU and in system RAM, and the tray's Model menu marks every model
+"(GPU)" or "(CPU)" to match. If you have a working GPU but a CPU-only engine
+selected, `verbal-code --doctor` ends with the command to switch, and the tray
+says so once (it never changes your config by itself). An existing install
+keeps its engine across `./update.sh`.
 
 `stt.cpu_threads` (1–256) sets the inference threads for parakeet, sherpa, and
 whisper; leave it unset to use one thread per physical CPU core.
@@ -268,12 +293,18 @@ installer prints the exact fix: the packages to install, or `sudo ldconfig`
 when a library is installed but the loader cache predates it. After you
 run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
 
-**Choosing a model.** Start with `distil-small.en`. The installer's model
-menu adds "Whisper distil-small.en on your GPU" (option 7) on a GPU
-machine. Use `large-v3-turbo` for the best accuracy on a GPU with 4 GB of
-VRAM or more. The default engine stays Parakeet (CPU); switch from the
-tray's Model menu, which marks Whisper models "(GPU)" when they'll run
-there.
+**Choosing a model.** On a GPU machine the installer's model menu adds
+"Whisper … on your GPU" as option 7 and makes it the default for a fresh
+install (MCC-210). It offers `large-v3-turbo` when the card has 4 GB of VRAM
+or more free, and `distil-small.en` otherwise. On the RX 9060 XT
+`large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
+without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against
+362/469 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/483 ms). The
+installer keeps `large-v3-turbo` because it also handles languages other than
+English; pick `distil-large-v3.5` from the tray for English-only speed (see
+[Benchmarking engines](#benchmarking-engines)). An existing
+install keeps its engine; the tray's Model menu marks every model "(GPU)" or
+"(CPU)".
 
 **Verify it works**
 

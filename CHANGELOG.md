@@ -12,6 +12,16 @@ below as MCC-NN).
 
 ### Added
 
+- GPU-first defaults (MCC-210). On a machine where the installer sets up a
+  working GPU backend (ROCm or CUDA), a fresh install now defaults to
+  Whisper on the GPU (model menu option 7). It picks `large-v3-turbo` with
+  4 GB or more of VRAM free and `distil-small.en` otherwise. Without a
+  usable GPU the default is still Parakeet on the CPU. Existing installs
+  keep their engine. When a CPU-only engine is selected on a machine with a
+  working GPU, `verbal-code --doctor` prints the `--set-model` command to
+  switch, and the tray says so once per install. The tray's Model menu now
+  marks every model "(GPU)" or "(CPU)", not only Whisper.
+
 - The engine benchmark measures GPU runs and memory (MCC-207).
   `scripts/benchmark_cpu.py --device cpu,cuda` also runs Whisper on the GPU.
   Every row now reports peak host PSS, idle host PSS after load, and peak

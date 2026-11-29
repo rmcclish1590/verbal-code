@@ -6,14 +6,23 @@ hotkey:
   mode: "hold"
 
 stt:
-  # Two recommended presets (switch any time from the tray's Model menu;
-  # the tray saves your choice back to this file):
+  # Three recommended presets (switch any time from the tray's Model menu,
+  # where every model is marked (GPU) or (CPU); the tray saves your choice
+  # back to this file):
   #
-  #   Push-to-talk (default): text arrives in one batch on hotkey release.
+  #   GPU (installer default with a working AMD/ROCm or NVIDIA GPU): the
+  #   model and inference live in VRAM; the app uses ~1 GB of RAM.
+  #     engine: "whisper"         whisper.model: "large-v3-turbo"
+  #     whisper.device: "auto"    whisper.compute_type: "auto"
+  #     ("distil-small.en" on cards with less than 4 GB of VRAM free)
+  #
+  #   Push-to-talk on the CPU (default without a GPU): text arrives in one
+  #   batch on hotkey release. Parakeet runs on the CPU only (~1.4 GB RAM).
   #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
   #     streaming_enabled: false
   #
-  #   Live streaming: each utterance is typed as soon as you pause.
+  #   Live streaming: each utterance is typed as soon as you pause. sherpa
+  #   runs on the CPU only.
   #     engine: "sherpa"
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true

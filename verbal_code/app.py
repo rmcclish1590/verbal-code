@@ -416,19 +416,61 @@ def setup_logging(config: dict) -> None:
 
 
 def _gpu_engines(config: dict) -> frozenset[str]:
-    """Engines the tray's Model menu labels "(GPU)": Whisper, when the
-    install recorded a GPU backend that is still in place and the config
-    lets Whisper use it. A label only (MCC-197); reads files, imports no
-    GPU library."""
+    """Engines whose models run on the GPU here, for the tray's "(GPU)" /
+    "(CPU)" labels: each GPU-capable engine (``gpu.GPU_CAPABLE_ENGINES``)
+    whose ``device`` setting allows the GPU, when the install recorded a GPU
+    backend that is still in place. A label only (MCC-197, MCC-210); reads
+    files, imports no GPU library."""
     from verbal_code import gpu
 
-    device = ((config.get("stt") or {}).get("whisper") or {}).get("device", "auto")
-    marker = gpu.read_marker()
-    if device == "cpu" or marker not in ("rocm", "cuda"):
+    if gpu.installed_gpu_backend() is None:
         return frozenset()
-    if marker == "rocm" and gpu.installed_ct2_flavor()[0] != "rocm":
-        return frozenset()
-    return frozenset({"whisper"})
+    stt = config.get("stt") or {}
+    return frozenset(
+        engine for engine in gpu.GPU_CAPABLE_ENGINES
+        if (stt.get(engine) or {}).get("device", "auto") != "cpu"
+    )
+
+
+# Written the first time the tray suggests a GPU engine, so the hint shows
+# once per install rather than on every start (MCC-210). uninstall.sh
+# removes it with the rest of ~/.local/share/verbal-code.
+GPU_SUGGESTION_MARKER = os.path.expanduser(
+    "~/.local/share/verbal-code/gpu-suggestion-shown"
+)
+
+
+def suggest_gpu_engine(
+    config: dict,
+    tray: object,
+    gpu_engines: frozenset[str],
+    marker_path: str = GPU_SUGGESTION_MARKER,
+) -> bool:
+    """One tray notification per install when a CPU-only engine is selected
+    on a machine whose GPU an engine could use. Never changes the config.
+    Returns True when it notified."""
+    from verbal_code import gpu
+    from verbal_code.transcriber import current_selection
+
+    engine, _ = current_selection(config)
+    if engine in gpu.GPU_CAPABLE_ENGINES or not gpu_engines:
+        return False
+    if os.path.exists(marker_path):
+        return False
+    tray.notify(  # type: ignore[attr-defined]
+        "Verbal Code",
+        f"Your GPU can run Whisper; {engine} runs on the CPU. Pick a model "
+        "marked (GPU) in the Model menu to use it (verbal-code --doctor has "
+        "the command).",
+    )
+    try:
+        os.makedirs(os.path.dirname(marker_path), exist_ok=True)
+        with open(marker_path, "w") as f:
+            f.write(f"{engine}\n")
+    except OSError as exc:
+        logger.warning("Could not record the GPU suggestion: %s", exc)
+    logger.info("Suggested a GPU engine (the %s engine is CPU-only)", engine)
+    return True
 
 
 def _unload_quietly(
@@ -626,6 +668,7 @@ class VerbalCode:
         log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
+            suggest_gpu_engine(self.config, self.tray, _gpu_engines(self.config))
         self._report_gpu_fallback()
         self.hotkey.start()
         logger.info("Starting Verbal Code v%s", __version__)

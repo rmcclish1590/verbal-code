@@ -77,9 +77,9 @@ class TestModelMenu:
         ]
         assert root.label == "Model"
         for (engine, model), label in zip(expected, _labels(root), strict=True):
-            assert label.strip().endswith(f"{engine}: {model}")
+            assert label.strip().endswith(f"{engine}: {model} (CPU)")
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        assert checked == ["✓ parakeet: nemo-parakeet-tdt-0.6b-v2"]
+        assert checked == ["✓ parakeet: nemo-parakeet-tdt-0.6b-v2 (CPU)"]
 
     def test_set_model_moves_the_check_mark(self):
         tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
@@ -89,7 +89,7 @@ class TestModelMenu:
         tray.set_model("sherpa", sherpa)
 
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        assert checked == [f"✓ sherpa: {sherpa}"]
+        assert checked == [f"✓ sherpa: {sherpa} (CPU)"]
 
     def test_clicks_dispatch_except_on_the_current_model(self):
         selected: list[tuple[str, str]] = []
@@ -108,15 +108,32 @@ class TestModelMenu:
 
 
 class TestGpuLabel:
-    def test_gpu_engine_models_are_labelled(self):
+    @staticmethod
+    def _model_labels(root):
+        return [label for label in _labels(root) if ": " in label]
+
+    def test_every_entry_says_gpu_or_cpu(self):
         tray = _tray(("whisper", "distil-small.en"), [],
                      gpu_engines=frozenset({"whisper"}))
-        root = tray._build_model_submenu()
-        for label in _labels(root):
-            assert label.endswith(" (GPU)") == (": " in label and
-                                                label.split(": ")[0].strip()
-                                                .lstrip("✓ ") == "whisper")
+        labels = self._model_labels(tray._build_model_submenu())
+        assert labels
+        for label in labels:
+            engine = label.split(": ")[0].strip().lstrip("✓ ")
+            suffix = " (GPU)" if engine == "whisper" else " (CPU)"
+            assert label.endswith(suffix), label
 
-    def test_no_label_without_gpu(self):
+    def test_everything_is_cpu_without_gpu(self):
         root = _tray(("whisper", "distil-small.en"), [])._build_model_submenu()
-        assert not any("(GPU)" in label for label in _labels(root))
+        labels = self._model_labels(root)
+        assert not any("(GPU)" in label for label in labels)
+        assert all(label.endswith(" (CPU)") for label in labels)
+
+    def test_labels_follow_the_engine_set_not_whisper(self):
+        """A future GPU engine (MCC-213) is labelled from the set alone."""
+        tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [],
+                     gpu_engines=frozenset({"parakeet"}))
+        labels = self._model_labels(tray._build_model_submenu())
+        assert any(label.startswith("✓ parakeet") and label.endswith("(GPU)")
+                   for label in labels)
+        assert all(label.endswith("(CPU)") for label in labels
+                   if "whisper:" in label)
