@@ -133,6 +133,18 @@ def test_env_vars_are_listed():
     assert "HIP_VISIBLE_DEVICES" in text and "1" in text
     for name in doctor.GPU_ENV_VARS:
         assert name in text
+    # MCC-211: the effective allocator settings, with what applies when unset.
+    assert "MALLOC_ARENA_MAX" in text and "glibc default" in text
+    assert "MALLOC_MMAP_THRESHOLD_" in text and "pins 128 KiB" in text
+
+
+def test_exported_malloc_arena_max_is_shown():
+    out = io.StringIO()
+    doctor.run_doctor({}, out=out, env={"MALLOC_ARENA_MAX": "2"},
+                      report=_report("cpu", "none"), probe=NO_DEVICE,
+                      flavor=("pypi", "4.9.1"), marker="cpu", find_app=lambda: [])
+    line = next(ln for ln in out.getvalue().splitlines() if "MALLOC_ARENA_MAX" in ln)
+    assert line.split()[-1] == "2"
 
 
 class TestGpuSuggestion:

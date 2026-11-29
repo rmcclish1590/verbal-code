@@ -26,6 +26,12 @@ GPU_ENV_VARS = (
     "ROCR_VISIBLE_DEVICES",
     "CUDA_VISIBLE_DEVICES",
     "LD_LIBRARY_PATH",
+    "ROCBLAS_USE_HIPBLASLT",
+)
+# Allocator variables (MCC-211), printed with what applies when unset.
+MEMORY_ENV_VARS = (
+    ("MALLOC_ARENA_MAX", "unset: glibc default, 8 arenas per core"),
+    ("MALLOC_MMAP_THRESHOLD_", "unset: Verbal Code pins 128 KiB at startup"),
 )
 _CT2_PROBE_TIMEOUT_SECONDS = 60  # first import of a ROCm build can be slow
 _CT2_PROBE = (
@@ -221,6 +227,8 @@ def run_doctor(
     print("\nEnvironment", file=out)
     for name in GPU_ENV_VARS:
         line(name, env.get(name, "(unset)"))
+    for name, default in MEMORY_ENV_VARS:
+        line(name, env.get(name, f"({default})"))
 
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
     device = whisper_cfg.get("device", "auto")

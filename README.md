@@ -166,7 +166,9 @@ default: streaming costs continuous inference during recording.
 - **sherpa** — sherpa-onnx streaming transducers for live dictation with
   `streaming_enabled: true`: punctuated, capitalised text appears after each
   pause. Models are downloaded from the sherpa-onnx GitHub releases and
-  verified against a pinned SHA-256 before use.
+  verified against a pinned SHA-256 before use. sherpa runs on the CPU only,
+  even with an AMD GPU (sherpa-onnx has no ROCm build). When memory matters,
+  use the Kroko model: at ~180 MB of RAM in use it is the lightest engine.
 - **moonshine** — fast English-only ASR on onnxruntime (no torch). Lowest
   latency on weak CPUs; great for short dictation. `base` ≈ Whisper-base
   accuracy, `tiny` is faster. Optional: pick it in the installer.
@@ -223,6 +225,27 @@ keeps its engine across `./update.sh`.
 
 `stt.cpu_threads` (1–256) sets the inference threads for parakeet, sherpa, and
 whisper; leave it unset to use one thread per physical CPU core.
+
+**Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
+host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
+
+| Setting | Parakeet (CPU) | sherpa Kroko (CPU) | Whisper `large-v3-turbo` (GPU) | Default |
+|---|---|---|---|---|
+| Before MCC-211 | 1371 MB, 186/489 ms | 181 MB, 67/74 ms | 1018 MB, 363/486 ms | — |
+| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | 179 MB | **947 MB**, 342/497 ms | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
+| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | — | — | off: +15% latency |
+| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | — | — | off: only −9% |
+| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | 181 MB | 985 MB, 356/489 ms | not set: no benefit |
+| `stt.whisper.rocm_hipblaslt: false` | — | — | **403 MB**, 822/1076 ms | off: 2x latency |
+| Whisper CPU threads on the GPU: 2 vs 6 | — | — | 1017 vs 1018 MB, same latency | **2** unless `stt.cpu_threads` is set |
+
+The pinned mmap threshold stops glibc from moving large buffers into the
+heap, where freed model memory gets stuck. With the model on the GPU, most of
+the remaining ~650 MB is hipBLASLt's kernel library, which loads on the first
+transcription. `rocm_hipblaslt: false` avoids it at twice the latency.
+`verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX`,
+`MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`. Each engine's library is
+imported only when that engine is selected.
 
 **Idle release.** `stt.release_after_idle_seconds` (default `null`, never)
 unloads the model after that many seconds without a dictation, for every

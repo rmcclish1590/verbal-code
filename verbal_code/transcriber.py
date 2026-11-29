@@ -209,6 +209,14 @@ def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
     return _HOST_PEAK_MIB.get((engine, model), _UNKNOWN_HOST_PEAK_MIB) * mib, 0
 
 
+# CPU threads for Whisper's non-GPU work (VAD, feature extraction) when the
+# model runs on the GPU and stt.cpu_threads is unset (MCC-211). Measured on
+# a 6-core Ryzen 5 5600G with large-v3-turbo: 2 and 6 threads gave the same
+# latency (366/490 vs 364/485 ms) and PSS (1017 vs 1018 MiB), so the cap
+# only leaves the other cores free.
+WHISPER_GPU_CPU_THREADS = 2
+
+
 class _Fallback:
     """Why Whisper is on CPU; ``warn`` when that's worth a WARNING and a
     tray notification (a GPU that should have worked) rather than INFO (no
@@ -300,6 +308,10 @@ class WhisperTranscriber(TranscriberBase):
         # CTranslate2 defaults to 4 threads; one per physical core is faster
         # on anything bigger (6 on a Ryzen 5 5600G).
         self.cpu_threads = cpu_threads or physical_core_count()
+        # On the GPU the CPU only runs the VAD and feature extraction, so
+        # an unset stt.cpu_threads is capped there (MCC-211); an explicit
+        # value is always used as given.
+        self._threads_explicit = cpu_threads is not None
         self.language = language
         self.beam_size = beam_size
         self.batch_size = batch_size
@@ -414,11 +426,19 @@ class WhisperTranscriber(TranscriberBase):
             device=device,
             device_index=self.device_index if device == "cuda" else 0,
             compute_type=compute_type,
-            cpu_threads=self.cpu_threads,
+            cpu_threads=self.threads_for(device),
         )
         batched = BatchedInferencePipeline(model=model)
         logger.info("Whisper model loaded in %.2fs", time.monotonic() - t0)
         return model, batched
+
+    def threads_for(self, device: str) -> int:
+        """CPU threads for a model on ``device``: the full count on the CPU
+        (and for a CPU fallback), at most WHISPER_GPU_CPU_THREADS on the GPU
+        unless stt.cpu_threads was set."""
+        if device == "cuda" and not self._threads_explicit:
+            return min(self.cpu_threads, WHISPER_GPU_CPU_THREADS)
+        return self.cpu_threads
 
     def _construct(self, device: str, compute_type: str) -> None:
         self._model, self._batched = self._build(device, compute_type)
@@ -907,6 +927,15 @@ class MoonshineTranscriber(TranscriberBase):
         gc.collect()
 
 
+# onnxruntime session memory options for Parakeet (stt.onnx, MCC-211). An
+# option is off by default only if that cuts host PSS by 15% or more for
+# under 10% more release-to-text latency. Measured (Parakeet v2, 3.8/15.4 s
+# clips): arena off -29% PSS but +15%/+6% latency; mem_pattern off -9% PSS.
+# Neither qualifies, so both stay on.
+ONNX_CPU_MEM_ARENA_DEFAULT = True
+ONNX_MEM_PATTERN_DEFAULT = True
+
+
 class ParakeetTranscriber(TranscriberBase):
     """NVIDIA Parakeet TDT via onnx-asr — INT8 on onnxruntime, batch only.
 
@@ -923,8 +952,14 @@ class ParakeetTranscriber(TranscriberBase):
         quantization: str | None = "int8",
         cpu_threads: int | None = None,
         sample_rate: int = _DEFAULT_SAMPLE_RATE,
+        cpu_mem_arena: bool = ONNX_CPU_MEM_ARENA_DEFAULT,
+        mem_pattern: bool = ONNX_MEM_PATTERN_DEFAULT,
     ):
         self.model_name = model_name
+        #: onnxruntime SessionOptions.enable_cpu_mem_arena / enable_mem_pattern
+        #: (stt.onnx, MCC-211).
+        self.cpu_mem_arena = cpu_mem_arena
+        self.mem_pattern = mem_pattern
         # onnx-asr expects None (not "") for the unquantized float model.
         self.quantization = quantization or None
         self.cpu_threads = cpu_threads or physical_core_count()
@@ -948,6 +983,8 @@ class ParakeetTranscriber(TranscriberBase):
         sess_options.intra_op_num_threads = self.cpu_threads
         # One utterance at a time: parallelism comes from intra-op threads.
         sess_options.inter_op_num_threads = 1
+        sess_options.enable_cpu_mem_arena = self.cpu_mem_arena
+        sess_options.enable_mem_pattern = self.mem_pattern
         self._model = onnx_asr.load_model(
             self._model_source,
             quantization=self.quantization,
@@ -1300,11 +1337,14 @@ def create_transcriber(config: dict) -> TranscriberBase:
     _, model = current_selection(config)
 
     if engine == "parakeet":
+        onnx_cfg = stt_cfg.get("onnx") or {}
         return ParakeetTranscriber(
             model_name=model,
             quantization=stt_cfg.get("parakeet", {}).get("quantization", "int8"),
             cpu_threads=cpu_threads,
             sample_rate=sample_rate,
+            cpu_mem_arena=onnx_cfg.get("cpu_mem_arena", ONNX_CPU_MEM_ARENA_DEFAULT),
+            mem_pattern=onnx_cfg.get("mem_pattern", ONNX_MEM_PATTERN_DEFAULT),
         )
 
     if engine == "sherpa":

@@ -290,8 +290,26 @@ def _time_live(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
     return finalize * 1000, rtf, text
 
 
+def apply_overrides(config: dict, overrides: list[str]) -> dict:
+    """``--set stt.onnx.cpu_mem_arena=false``: dotted key = YAML value, the
+    way an A/B tuning run sets one config option (MCC-211)."""
+    import yaml
+
+    for item in overrides:
+        key, sep, raw = item.partition("=")
+        if not sep or not key:
+            raise ValueError(f"--set wants KEY=VALUE, got {item!r}")
+        *parents, leaf = key.split(".")
+        section = config
+        for part in parents:
+            section = section.setdefault(part, {})
+        section[leaf] = yaml.safe_load(raw)
+    return config
+
+
 def benchmark_config(
-    engine: str, model: str, device: str, cpu_threads: int | None
+    engine: str, model: str, device: str, cpu_threads: int | None,
+    overrides: list[str] | None = None,
 ) -> dict:
     """The app config one benchmark row runs with."""
     from verbal_code.transcriber import apply_selection
@@ -303,7 +321,7 @@ def benchmark_config(
     if engine == "whisper":
         # compute_type auto: float16 on the GPU, int8 on the CPU.
         config["stt"]["whisper"].update(device=device, compute_type="auto")
-    return config
+    return apply_overrides(config, overrides or [])
 
 
 def _settle_snapshot(sampler: MemorySampler):
@@ -351,6 +369,7 @@ def benchmark_model(
     device: str = "cpu",
     snapshot=None,
     soak: int = 0,
+    overrides: list[str] | None = None,
 ) -> ModelResult:
     from verbal_code.transcriber import create_transcriber
 
@@ -359,7 +378,7 @@ def benchmark_model(
     try:
         with sampler:
             transcriber = create_transcriber(
-                benchmark_config(engine, model, device, cpu_threads))
+                benchmark_config(engine, model, device, cpu_threads, overrides))
             result.live = transcriber.supports_live_streaming
 
             t0 = time.perf_counter()
@@ -393,6 +412,15 @@ def benchmark_model(
 
 def _child(queue, *args) -> None:
     logging.getLogger("verbal_code").setLevel(logging.WARNING)
+    # Measure what the app runs with: its allocator setting (MCC-211) and
+    # its GPU environment for this row's config.
+    from verbal_code.app import apply_ct2_environment
+    from verbal_code.memstats import pin_mmap_threshold
+
+    pin_mmap_threshold()
+    engine, model, _clips, _runs, cpu_threads, device, _snap, _soak, overrides = args
+    apply_ct2_environment(benchmark_config(engine, model, device, cpu_threads,
+                                           overrides))
     queue.put(benchmark_model(*args))
 
 
@@ -404,6 +432,7 @@ def run_isolated(
     cpu_threads: int | None,
     device: str = "cpu",
     soak: int = 0,
+    overrides: list[str] | None = None,
 ) -> ModelResult:
     """Benchmark one model in a fresh process (true per-model peak memory;
     a crash in native code can't take the whole run down)."""
@@ -411,7 +440,8 @@ def run_isolated(
     queue = ctx.Queue()
     proc = ctx.Process(
         target=_child,
-        args=(queue, engine, model, clips, runs, cpu_threads, device, None, soak),
+        args=(queue, engine, model, clips, runs, cpu_threads, device, None, soak,
+              overrides),
     )
     proc.start()
     try:
@@ -615,6 +645,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument(
+        "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+        help="config override for every row, e.g. stt.onnx.cpu_mem_arena=false "
+             "(repeatable)",
+    )
+    parser.add_argument(
         "--soak", type=int, default=0, metavar="N",
         help="after the timed runs, N more dictations per model, reporting "
              "idle PSS/VRAM before and after (memory-growth check)",
@@ -638,7 +673,8 @@ def main(argv: list[str] | None = None) -> int:
     for engine, model, device in plan:
         print(f"  benchmarking {engine} / {model} on {device} ...", flush=True)
         results.append(run_isolated(engine, model, clips, args.runs,
-                                    args.cpu_threads, device, args.soak))
+                                    args.cpu_threads, device, args.soak,
+                                    args.overrides))
 
     order = {key: i for i, key in enumerate(plan)}
     results.sort(key=lambda r: (r.error is not None,

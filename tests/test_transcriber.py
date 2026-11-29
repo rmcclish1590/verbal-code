@@ -959,3 +959,95 @@ class TestNoSilentFallback:
         cfg = {"stt": {"engine": "whisper", "whisper": {"gpu_required": True}}}
         assert create_transcriber(cfg).gpu_required is True
         assert create_transcriber({"stt": {"engine": "whisper"}}).gpu_required is False
+
+
+class TestHostRamTuning:
+    """MCC-211: onnxruntime memory options, the GPU thread cap, and
+    per-engine imports."""
+
+    @pytest.fixture
+    def fake_ort(self, monkeypatch):
+        class SessionOptions:
+            def __init__(self):
+                self.enable_cpu_mem_arena = True
+                self.enable_mem_pattern = True
+
+        module = types.SimpleNamespace(SessionOptions=SessionOptions)
+        monkeypatch.setitem(sys.modules, "onnxruntime", module)
+        return module
+
+    @pytest.mark.parametrize(("onnx_cfg", "arena", "pattern"), [
+        ({}, True, True),
+        ({"cpu_mem_arena": False}, False, True),
+        ({"mem_pattern": False}, True, False),
+        ({"cpu_mem_arena": False, "mem_pattern": False}, False, False),
+    ])
+    def test_onnx_options_reach_the_parakeet_session(
+        self, fake_onnx_asr, fake_ort, onnx_cfg, arena, pattern
+    ):
+        cfg = {"stt": {"engine": "parakeet", "onnx": onnx_cfg, "cpu_threads": 2}}
+        create_transcriber(cfg).load_model()
+        options = fake_onnx_asr.loads[0][1]["sess_options"]
+        assert (options.enable_cpu_mem_arena, options.enable_mem_pattern) == (
+            arena, pattern)
+
+    def test_defaults_match_the_constants(self):
+        from verbal_code.transcriber import (
+            ONNX_CPU_MEM_ARENA_DEFAULT,
+            ONNX_MEM_PATTERN_DEFAULT,
+        )
+
+        t = create_transcriber({"stt": {"engine": "parakeet"}})
+        assert (t.cpu_mem_arena, t.mem_pattern) == (
+            ONNX_CPU_MEM_ARENA_DEFAULT, ONNX_MEM_PATTERN_DEFAULT)
+
+    def test_whisper_on_gpu_caps_unset_threads(self, gpu_whisper, monkeypatch):
+        from verbal_code.transcriber import WHISPER_GPU_CPU_THREADS
+
+        monkeypatch.setattr("verbal_code.transcriber.physical_core_count",
+                            lambda: 6)
+        WhisperTranscriber().load_model()
+        assert gpu_whisper.constructed[0][1]["device"] == "cuda"
+        assert gpu_whisper.constructed[0][1]["cpu_threads"] == WHISPER_GPU_CPU_THREADS
+
+    def test_cpu_fallback_keeps_the_full_thread_count(self, gpu_whisper, monkeypatch):
+        monkeypatch.setattr("verbal_code.transcriber.physical_core_count",
+                            lambda: 6)
+        gpu_whisper.fail_construct_on_cuda = True
+        WhisperTranscriber().load_model()
+        assert [(k["device"], k["cpu_threads"]) for _, k in gpu_whisper.constructed] \
+            == [("cuda", 2), ("cpu", 6)]
+
+    def test_explicit_threads_are_respected_on_the_gpu(self, gpu_whisper):
+        WhisperTranscriber(cpu_threads=6).load_model()
+        assert gpu_whisper.constructed[0][1]["cpu_threads"] == 6
+
+    @pytest.mark.parametrize(("engine", "forbidden"), [
+        ("whisper", ("onnx_asr", "sherpa_onnx")),
+        ("parakeet", ("sherpa_onnx", "ctranslate2", "faster_whisper")),
+        ("sherpa", ("onnx_asr", "ctranslate2", "faster_whisper")),
+    ])
+    def test_only_the_selected_engine_is_imported(self, engine, forbidden, tmp_path):
+        """Validation, construction and the tray's engine list import no other
+        engine's library (checked in a fresh interpreter)."""
+        import json
+        import subprocess
+
+        code = (
+            "import json, sys\n"
+            "from verbal_code.app import validate_config, _gpu_engines\n"
+            "from verbal_code.transcriber import create_transcriber, "
+            "installed_engines, current_selection\n"
+            f"cfg = {{'stt': {{'engine': {engine!r}}}, "
+            "'audio': {'sample_rate': 16000}}\n"
+            "validate_config(cfg); create_transcriber(cfg); installed_engines()\n"
+            "current_selection(cfg); _gpu_engines(cfg)\n"
+            f"print(json.dumps([m for m in {list(forbidden)!r} if m in sys.modules]))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                                text=True, timeout=120, cwd=str(tmp_path),
+                                env={**__import__("os").environ, "HOME": str(tmp_path),
+                                     "PYTHONPATH": __import__("os").path.dirname(
+                                         __import__("os").path.dirname(__file__))})
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout.strip().splitlines()[-1]) == []

@@ -76,6 +76,12 @@ stt:
     # "cuda_malloc_async" (NVIDIA) or "cub_caching" if you see garbage output
     # or memory faults. An exported CT2_CUDA_ALLOCATOR wins over this.
     ct2_allocator: null
+    # AMD/ROCm only. false makes rocBLAS skip hipBLASLt: ~580 MB less RAM and
+    # ~200 MiB less VRAM with the model on the GPU (1018 -> 437 MB measured
+    # with large-v3-turbo), but transcription takes about twice as long. Use
+    # it only when RAM matters more than speed. An exported
+    # ROCBLAS_USE_HIPBLASLT wins.
+    rocm_hipblaslt: true
     language: "en"
     # 2 is ~2x faster than 5 on CPU with negligible accuracy loss on short
     # dictations; raise to 5 if you notice misrecognitions on long sentences.
@@ -85,6 +91,12 @@ stt:
     # Optional vocabulary hint to bias spelling of names/jargon, e.g.
     # "Kaeden, numpy, ctranslate2, async, kwargs".
     initial_prompt: ""
+  # onnxruntime memory options for Parakeet. Both on is the measured
+  # default: turning the arena off saves ~29% RAM but makes Parakeet ~15%
+  # slower on short dictations; mem_pattern off saves only ~9%.
+  onnx:
+    cpu_mem_arena: true
+    mem_pattern: true
   # Parakeet: NVIDIA Parakeet TDT on onnxruntime (INT8). Very fast, highly
   # accurate batch transcription with punctuation and capitalisation.
   # Downloaded from Hugging Face by install.sh, or on first use (~660 MB).
@@ -97,6 +109,8 @@ stt:
   # sherpa-onnx: true live streaming (use with streaming_enabled: true).
   # Punctuated, capitalised output. Downloaded and checksum-verified into
   # ~/.cache/verbal-code/sherpa-onnx/ on first use.
+  # sherpa runs on the CPU only (sherpa-onnx has no ROCm build); the Kroko
+  # model below is the lightest engine overall (~180 MB of RAM in use).
   sherpa:
     # ~57 MB. Or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
     # (~464 MB, more accurate).

@@ -179,6 +179,7 @@ def validate_config(config: dict) -> None:
     _assert_stt_engine_available(engine)
     _assert_numeric_values(config)
     _assert_whisper_device(config)
+    _assert_onnx_options(config)
     _assert_sample_rate_supported(engine, config)
 
     mode = config.get("hotkey", {}).get("mode", "hold")
@@ -186,6 +187,25 @@ def validate_config(config: dict) -> None:
         logger.error("hotkey.mode must be 'hold' or 'toggle', got %r", mode)
         sys.exit(1)
     _assert_address_config(config)
+
+
+_ONNX_BOOL_KEYS = ("cpu_mem_arena", "mem_pattern")
+
+
+def _assert_onnx_options(config: dict) -> None:
+    """``stt.onnx.cpu_mem_arena`` / ``mem_pattern`` must be booleans
+    (MCC-211); missing keys use the measured defaults."""
+    section = (config.get("stt") or {}).get("onnx")
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        logger.error("stt.onnx must be a mapping, got %r", section)
+        sys.exit(1)
+    for key in _ONNX_BOOL_KEYS:
+        if key in section and not isinstance(section[key], bool):
+            logger.error("stt.onnx.%s must be true or false, got %r",
+                         key, section[key])
+            sys.exit(1)
 
 
 _ADDRESS_BOOL_KEYS = ("enabled", "explicit", "inferred", "suggest_spelled_terms")
@@ -283,6 +303,12 @@ def apply_ct2_environment(config: dict, env: dict | None = None) -> None:
     allocator = whisper_cfg.get("ct2_allocator")
     if allocator in CT2_ALLOCATORS and "CT2_CUDA_ALLOCATOR" not in env:
         env["CT2_CUDA_ALLOCATOR"] = allocator
+    # MCC-211: rocBLAS without hipBLASLt keeps ~580 MB less host RAM (and
+    # 200 MiB less VRAM) on the GPU but doubles Whisper's latency, so it is
+    # opt-in. rocBLAS reads the variable when it initialises.
+    if (whisper_cfg.get("rocm_hipblaslt") is False
+            and "ROCBLAS_USE_HIPBLASLT" not in env):
+        env["ROCBLAS_USE_HIPBLASLT"] = "0"
 
 
 def _assert_whisper_device(config: dict) -> None:
@@ -312,6 +338,11 @@ def _assert_whisper_device(config: dict) -> None:
             logger.error("stt.whisper.gpu_required is true but stt.whisper.device "
                          "is 'cpu'; use 'auto' or 'cuda'")
             sys.exit(1)
+    if "rocm_hipblaslt" in whisper_cfg and not isinstance(
+            whisper_cfg["rocm_hipblaslt"], bool):
+        logger.error("stt.whisper.rocm_hipblaslt must be true or false, got %r",
+                     whisper_cfg["rocm_hipblaslt"])
+        sys.exit(1)
     allocator = whisper_cfg.get("ct2_allocator")
     if allocator is not None and allocator not in CT2_ALLOCATORS:
         logger.error(
@@ -1726,6 +1757,12 @@ def main() -> None:
     config = load_config(args.config)
     # Before anything imports ctranslate2 (validate_config does).
     apply_ct2_environment(config)
+    # Before any model loads: keep glibc from moving large buffers into the
+    # heap, where freed model memory gets stuck (MCC-206, MCC-211: Parakeet
+    # uses ~30% less RAM). An exported MALLOC_MMAP_THRESHOLD_ wins.
+    from verbal_code.memstats import pin_mmap_threshold
+
+    pin_mmap_threshold()
     setup_logging(config)
 
     if args.doctor:

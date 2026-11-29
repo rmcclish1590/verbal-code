@@ -12,6 +12,15 @@ below as MCC-NN).
 
 ### Added
 
+- Memory options (MCC-211):
+  - `stt.onnx.cpu_mem_arena` and `stt.onnx.mem_pattern` set Parakeet's
+    onnxruntime session options. Both default to on, as measured.
+  - `stt.whisper.rocm_hipblaslt: false` (AMD only, opt-in) cuts Whisper's
+    host RAM on the GPU from ~1018 to ~437 MB, at about twice the latency.
+  - `--doctor` prints the effective `MALLOC_ARENA_MAX`,
+    `MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`.
+  - The benchmark takes `--set KEY=VALUE` config overrides for A/B runs.
+
 - `scripts/benchmark_cpu.py --soak N`: after the timed runs, N more
   dictations per model with idle PSS and VRAM reported before and after;
   growth over 5% is flagged (MCC-209). After 50 dictations: Whisper on GPU
@@ -160,6 +169,16 @@ below as MCC-NN).
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
 
 ### Changed
+
+- Lower RAM use on every engine (MCC-211): at startup the app pins glibc's
+  mmap threshold at 128 KiB, so freed model memory goes back to the system
+  instead of staying in the heap. In use after a dictation, Parakeet drops
+  from 1371 to 946 MB (−31%) and Whisper on the GPU from 1018 to 947 MB,
+  with no latency change. An exported `MALLOC_MMAP_THRESHOLD_` wins. This
+  also applies on machines without a GPU.
+- With the model on the GPU, Whisper uses 2 CPU threads for its VAD and
+  feature extraction instead of one per core, unless `stt.cpu_threads` is
+  set (MCC-211). Latency and memory measured the same as with 6 threads.
 
 - A tray model switch no longer holds two models when they don't both fit
   (MCC-209). It checks free VRAM and available RAM first. If both fit, the
