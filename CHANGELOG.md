@@ -216,6 +216,11 @@ below as MCC-NN).
 
 ### Fixed
 
+- Model downloads no longer print `BaseFileLock.__del__` tracebacks
+  (MCC-214). The venv now gets its own `filelock` 3.24 or later instead of
+  Mint's 3.13.1, which is too old for the `fallback_to_soft` argument
+  huggingface_hub passes. The system package isn't touched.
+
 - `./install.sh` no longer prints pip's `ERROR: pip's dependency resolver
   does not currently take into account ...` for conflicts between other
   programs' Python packages. The venv sees the system's packages, so on

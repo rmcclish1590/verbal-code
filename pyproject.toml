@@ -21,6 +21,11 @@ dependencies = [
     # python3-brotli 1.1 would otherwise shadow it and crash every model
     # download that arrives brotli-compressed.
     "brotli>=1.2,<2",
+    # Same shadowing (MCC-214): huggingface_hub first calls FileLock(...,
+    # fallback_to_soft=False), which filelock gained in 3.24. Mint's
+    # python3-filelock 3.13.1 raises TypeError there, and the half-built
+    # lock prints a BaseFileLock.__del__ traceback on every model download.
+    "filelock>=3.24,<5",
     # True live-streaming transducers (Zipformer / Nemotron).
     "sherpa-onnx>=2.0,<3",
     "numpy>=1.24,<3",
