@@ -27,8 +27,11 @@ chmod +x install.sh
 
 The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus any optional extras (moonshine, vosk), config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
-The installer's model menu defaults to **Parakeet TDT 0.6B v2** (English, most
-accurate, ~660 MB). The alternatives are Parakeet v3 (English + 24 European
+The installer's model menu defaults to **Whisper `large-v3-turbo` on the GPU**
+when it finds a working GPU backend (`distil-small.en` with less than 4 GB of
+VRAM free; see [GPU acceleration](#gpu-acceleration)), and to **Parakeet TDT
+0.6B v2** (English, most accurate on the CPU, ~660 MB) otherwise. The
+alternatives are Parakeet v3 (English + 24 European
 languages, ~670 MB), Parakeet TDT-CTC 110M (English, ~140 MB, for slower
 CPUs), any other installed engine's model, keeping the current selection, or
 skipping the download until the app's first start. The choice is saved to
@@ -163,7 +166,9 @@ default: streaming costs continuous inference during recording.
 - **sherpa** — sherpa-onnx streaming transducers for live dictation with
   `streaming_enabled: true`: punctuated, capitalised text appears after each
   pause. Models are downloaded from the sherpa-onnx GitHub releases and
-  verified against a pinned SHA-256 before use.
+  verified against a pinned SHA-256 before use. sherpa runs on the CPU only,
+  even with an AMD GPU (sherpa-onnx has no ROCm build). When memory matters,
+  use the Kroko model: at ~180 MB of RAM in use it is the lightest engine.
 - **moonshine** — fast English-only ASR on onnxruntime (no torch). Lowest
   latency on weak CPUs; great for short dictation. `base` ≈ Whisper-base
   accuracy, `tiny` is faster. Optional: pick it in the installer.
@@ -176,10 +181,25 @@ segments in parallel — several times faster than a sequential pass on multi-se
 audio. `condition_on_previous_text` is disabled to avoid repetition/hallucination
 loops on short dictations.
 
-**Recommended presets.** The template config ships the push-to-talk preset:
+**Recommended presets.** The installer picks the first one when it finds a
+working GPU backend (AMD with ROCm 7.2+, or NVIDIA), and the second one
+otherwise. The template config ships the second.
 
 ```yaml
-# Push-to-talk: text arrives in one batch on hotkey release.
+# GPU: the model and inference live in VRAM, so the app uses ~1 GB of RAM
+# instead of ~1.4 GB with Parakeet, and transcription doesn't load the CPU
+# (benchmark below). Use distil-small.en instead on a card with less than
+# 4 GB of VRAM free.
+stt:
+  engine: "whisper"
+  whisper:
+    model: "large-v3-turbo"
+    device: "auto"
+    compute_type: "auto"   # float16 on the GPU
+```
+
+```yaml
+# Push-to-talk on the CPU: text arrives in one batch on hotkey release.
 stt:
   engine: "parakeet"
   streaming_enabled: false
@@ -196,8 +216,62 @@ stt:
     model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 ```
 
+Only Whisper can use the GPU. Parakeet, sherpa, Moonshine and Vosk always run
+on the CPU and in system RAM. For Parakeet on AMD GPUs this was tested and
+rejected: ONNX Runtime's MIGraphX provider loads on an RX 9060 XT, but it fails
+on varying dictation lengths and is slower and uses more RAM than INT8 on the
+CPU (see [docs/parakeet-migraphx-spike.md](docs/parakeet-migraphx-spike.md)).
+The tray's Model menu marks every model
+"(GPU)" or "(CPU)" to match. If you have a working GPU but a CPU-only engine
+selected, `verbal-code --doctor` ends with the command to switch, and the tray
+says so once (it never changes your config by itself). An existing install
+keeps its engine across `./update.sh`.
+
 `stt.cpu_threads` (1–256) sets the inference threads for parakeet, sherpa, and
 whisper; leave it unset to use one thread per physical CPU core.
+
+**Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
+host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
+
+| Setting | Parakeet (CPU) | sherpa Kroko (CPU) | Whisper `large-v3-turbo` (GPU) | Default |
+|---|---|---|---|---|
+| Before MCC-211 | 1371 MB, 186/489 ms | 181 MB, 67/74 ms | 1018 MB, 363/486 ms | — |
+| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | 179 MB | **947 MB**, 342/497 ms | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
+| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | — | — | off: +15% latency |
+| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | — | — | off: only −9% |
+| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | 181 MB | 985 MB, 356/489 ms | not set: no benefit |
+| `stt.whisper.rocm_hipblaslt: false` | — | — | **403 MB**, 822/1076 ms | off: 2x latency |
+| Whisper CPU threads on the GPU: 2 vs 6 | — | — | 1017 vs 1018 MB, same latency | **2** unless `stt.cpu_threads` is set |
+
+The pinned mmap threshold stops glibc from moving large buffers into the
+heap, where freed model memory gets stuck. With the model on the GPU, most of
+the remaining ~650 MB is hipBLASLt's kernel library, which loads on the first
+transcription. `rocm_hipblaslt: false` avoids it at twice the latency.
+`verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX`,
+`MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`. Each engine's library is
+imported only when that engine is selected.
+
+**Idle release.** `stt.release_after_idle_seconds` (default `null`, never)
+unloads the model after that many seconds without a dictation, for every
+engine. The memory goes back to the system and, on the GPU, to other apps
+such as Ollama. The tray's status line then says "released (reloads when you
+dictate)". The next hotkey press starts the reload at once, while you speak,
+and no audio is lost: a live-streaming engine buffers it until the
+recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
+
+| Engine / model | In use | Released | Reload to first text |
+|---|---|---|---|
+| Whisper `large-v3-turbo` (GPU) | 1017 MB RAM, 2751 MiB VRAM | 942 MB RAM, 537 MiB VRAM | 1.6 s |
+| Whisper `distil-small.en` (GPU) | 1028 MB RAM, 1272 MiB VRAM | 966 MB RAM, 534 MiB VRAM | 0.5 s |
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
+| sherpa Kroko (CPU) | 181 MB RAM | 52 MB RAM | 2.1 s |
+
+On the GPU a release mostly frees VRAM. The GPU runtime keeps its host
+memory and about 340–540 MiB of VRAM until the app exits. Most of the reload
+is hidden behind your speech, because it starts when you press the hotkey.
+`600` (10 minutes) suits dictating in bursts. Every unload (idle release or
+model switch) also hands freed heap back to the system with glibc's
+`malloc_trim`.
 
 **Whisper models** (accuracy vs speed). For English the `.en` / `distil` variants
 are more accurate than the multilingual models at the same size:
@@ -268,12 +342,18 @@ installer prints the exact fix: the packages to install, or `sudo ldconfig`
 when a library is installed but the loader cache predates it. After you
 run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
 
-**Choosing a model.** Start with `distil-small.en`. The installer's model
-menu adds "Whisper distil-small.en on your GPU" (option 7) on a GPU
-machine. Use `large-v3-turbo` for the best accuracy on a GPU with 4 GB of
-VRAM or more. The default engine stays Parakeet (CPU); switch from the
-tray's Model menu, which marks Whisper models "(GPU)" when they'll run
-there.
+**Choosing a model.** On a GPU machine the installer's model menu adds
+"Whisper … on your GPU" as option 7 and makes it the default for a fresh
+install (MCC-210). It offers `large-v3-turbo` when the card has 4 GB of VRAM
+or more free, and `distil-small.en` otherwise. On the RX 9060 XT
+`large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
+without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against
+362/469 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/483 ms). The
+installer keeps `large-v3-turbo` because it also handles languages other than
+English; pick `distil-large-v3.5` from the tray for English-only speed (see
+[Benchmarking engines](#benchmarking-engines)). An existing
+install keeps its engine; the tray's Model menu marks every model "(GPU)" or
+"(CPU)".
 
 **Verify it works**
 
@@ -311,17 +391,28 @@ the GPU work.
 **Config.** `device: "cuda"` is the name for the GPU on **AMD/ROCm too**.
 `auto` (the default) uses the GPU when there is one and the CPU otherwise.
 `cuda` insists on the GPU: if it can't be used, Whisper still falls back to
-CPU so dictation works, but it logs an error and shows a tray notification.
+CPU so dictation works, but it logs an error. **To never run on the CPU,**
+set `gpu_required: true` (with `device` `auto` or `cuda`): a GPU problem then
+loads no CPU model at all, the tray goes to the error state with the reason,
+and the next dictation tries the GPU again.
 `compute_type: auto` picks float16 on GPU (fastest) and int8 on CPU; an
 explicit value is always used as given, so an older config's `int8` stays
 int8 on the GPU (works, slower). `device_index` picks a GPU when there are
 several. **To force the CPU,** set `device: "cpu"`.
 
-**When something goes wrong** Whisper falls back to CPU and logs one line
-saying why: the GPU failed to load or warm up, it ran out of memory during
+**When something goes wrong** Whisper falls back to CPU, logs one line
+saying why, and shows one tray notification naming the cause, under
+`device: auto` too (MCC-206). A machine with no GPU at all stays silent.
+The causes: the GPU failed to load or warm up, it ran out of memory during
 a dictation (that dictation is retried on CPU, then the session stays on
-CPU), or not enough VRAM is free. Run `verbal-code --doctor` for the
-details.
+CPU), or not enough VRAM is free. The tray menu's status line always shows
+where the model runs ("on GPU" or "on CPU"). When the cause was too little
+free VRAM, Whisper re-checks after each dictation, which costs two sysfs
+reads, and moves back to the GPU once there is room ("Whisper is back on
+the GPU"). There's no need to restart. If the GPU then fails to load with
+the VRAM free, Whisper stays on CPU until the model next reloads (a model
+switch or a restart). Any other cause keeps the
+session on CPU. Run `verbal-code --doctor` for the details.
 
 - *Not enough free GPU memory:* another GPU app is holding VRAM, often
   Ollama, which keeps models loaded for a while. Free it with
@@ -494,6 +585,16 @@ The tray menu shows the current status and active engine/model. The **Model**
 submenu switches between the models of every installed engine on the fly — the
 new model loads in the background and the choice is saved to the config file.
 
+A switch never holds two models when they wouldn't both fit (MCC-209). The
+app checks free VRAM (for a GPU model) and `MemAvailable` (for its RAM)
+first. If both fit, the new model loads beside the current one, which keeps
+working until the swap. If not, the current model is unloaded first, and
+it is reloaded if the new one fails to load or a dictation starts during
+the switch. That dictation waits and then finishes on the model it started
+with. Measured on an RX 9060 XT with only 2.2 GB of VRAM free, switching
+`large-v3-turbo` → `distil-large-v3.5` peaked at 2750 MiB of VRAM, one
+model's worth; with room for both it peaks at 4725 MiB.
+
 ### Logging
 
 ```yaml
@@ -532,7 +633,9 @@ dictionary, address and punctuation processing, and typing or pasting the text. 
 live-streaming engine (sherpa or vosk and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
-inject logs no latency line.
+inject logs no latency line. A dictation that had to reload a released model
+(see idle release under [STT Engine](#stt-engine)) ends with ` model_reload=1`,
+for example `dictation_latency_ms=1840 model_reload=1`.
 
 Startup, every model load and every unload also log one memory line: the
 engine, model and device, and the process's host PSS, RSS and VRAM. Use it
@@ -661,15 +764,30 @@ verbal-code --help               # Show all options
 ## Benchmarking engines
 
 `scripts/benchmark_cpu.py` compares every installed engine/model on your own
-hardware: cold-load time, latency, real-time factor (RTF), peak memory, and —
-given a reference transcript — word error rate.
+hardware: cold-load time, latency, real-time factor (RTF), memory (peak RSS,
+peak and idle host PSS, peak process VRAM), and, given a reference
+transcript, word error rate.
 
 ```bash
 VENV=~/.local/share/verbal-code/venv/bin
 $VENV/python scripts/benchmark_cpu.py --record                 # record a 5s + 15s clip
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --wav b.wav  # or use WAV files
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --engines parakeet,whisper
+$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines whisper \
+    --device cpu,cuda --json results.json                     # Whisper on CPU and GPU
 ```
+
+`--device` takes `cpu`, `cuda` or `cpu,cuda` (default `cpu`). `cuda` runs
+Whisper on the GPU (NVIDIA, or AMD through the ROCm build); the other engines
+are CPU-only and run when `cpu` is listed. Without a usable GPU the GPU rows
+are skipped with the reason, and a GPU row whose model fell back to the CPU
+is reported as skipped, never as a GPU result. Idle PSS is read after the
+model has loaded and warmed up; the peaks are sampled through load and every
+run. `--json` writes every raw number. `--soak N` runs N more dictations per model
+after the timed runs and prints idle PSS and VRAM before and after,
+flagging growth over 5%. Measured with `--soak 50`: Whisper `large-v3-turbo`
+on the GPU +0.1% (1017 → 1019 MB, VRAM flat), Parakeet +0.1% (1389 → 1390
+MB), sherpa Kroko 0.0% (180 MB).
 
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
 engines latency is the transcription on release; for live engines (sherpa,
@@ -677,6 +795,44 @@ vosk) it is the final flush on release, and RTF covers all streaming compute.
 Each model runs in its own process, so memory is per model and an engine that
 isn't installed or fails to load is listed as skipped. Models download on
 first use.
+
+**Baseline** (MCC-207). Measured on a Ryzen 5 5600G with an RX 9060 XT 16 GB
+(ROCm 7.2), 3 timed runs per clip. The clips are the 3.8 s JFK sample that
+ships with the sherpa Kroko model and a 15.4 s espeak-ng dictation. Latency is
+the median for the 3.8 s / 15.4 s clip. Memory is in MB. *Idle* is read after
+load and warm-up, *used* after the timed runs: that is what a running app
+sits at between dictations.
+
+| Engine / model | Device | Load s | Latency ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
+|---|---|---|---|---|---|---|---|---|---|
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` (current default) | CPU INT8 | 2.3 | 174 / 483 | 1364 | 1163 | 1364 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 67 / 65 | 180 | 157 | 180 | 0 | 0 | 0% / 7% |
+| Whisper `distil-small.en` | GPU float16 | 0.9 | 144 / 224 | 1027 | 316 | 1027 | 1274 | 1326 | 0% / 0% |
+| Whisper `distil-large-v3.5` | GPU float16 | 2.3 | 304 / 415 | 1637 | 298 | 1017 | 2589 | 2675 | 0% / 0% |
+| Whisper `large-v3-turbo` | GPU float16 | 2.1 | 362 / 469 | 1743 | 299 | 1017 | 2759 | 2845 | 0% / 0% |
+| Whisper `distil-small.en` | CPU int8 | 0.9 | 1173 / 1367 | 564 | 362 | 461 | 0 | 0 | 0% / 0% |
+
+What it shows:
+
+- **On the GPU the weights live in VRAM, but the GPU runtime costs host
+  RAM.** A GPU Whisper model idles at ~300 MB until its first real
+  transcription. That transcription makes the ROCm stack allocate about
+  650 MB of host memory, which it keeps, so a running app sits at about
+  1 GB whichever model it uses. Parakeet sits at 1.36 GB. The memory is
+  stable after that first dictation (it doesn't grow), and it is what the
+  host-RAM tuning work (MCC-211) targets. The host peak during load
+  (1.0–1.7 GB) is CTranslate2 reading the weights into RAM before copying
+  them to the card.
+- **The HIP runtime costs about 620 MiB of VRAM** on top of the weights
+  (idle VRAM minus the float16 weights), and decoding at `batch_size: 8`
+  adds another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
+- **GPU Whisper latency is close to Parakeet's on CPU.** `distil-small.en`
+  is faster than Parakeet. The large models are within about 2x on short
+  clips and about the same on 15 s clips. Whisper on CPU is 3–7x slower.
+- **sherpa is the lightest engine** at 180 MB, on CPU only.
+- A released GPU model doesn't return all its memory: with
+  `large-v3-turbo` unloaded, 343 MiB of VRAM stays allocated to the HIP
+  context and the runtime stays mapped.
 
 ## Requirements
 

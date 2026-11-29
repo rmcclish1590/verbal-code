@@ -48,8 +48,20 @@ _STATE_LABELS: dict[TrayState, str] = {
 }
 
 
-def _model_label(engine: str, model: str) -> str:
-    return f"Engine: {engine} · {model}"
+_DEVICE_SUFFIX = {
+    "GPU": " · on GPU",
+    "CPU": " · on CPU",
+    "none": " · not loaded",
+    # Idle release (MCC-208): the first dictation reloads it.
+    "released": " · released (reloads when you dictate)",
+}
+
+
+def _model_label(engine: str, model: str, device: str | None = None) -> str:
+    """The status line under the menu's first item. ``device`` is where the
+    loaded model actually runs (MCC-206): "GPU", "CPU", "none", or
+    "released" after an idle release (MCC-208)."""
+    return f"Engine: {engine} · {model}{_DEVICE_SUFFIX.get(device or '', '')}"
 
 
 def _import_appindicator(gi: Any) -> Any:
@@ -111,7 +123,11 @@ class SystemTray:
         self._on_model_selected = on_model_selected
         self._model_menu = model_menu or []
         self._current_model = current_model
-        # Engines whose models run on the GPU here: labelled "(GPU)".
+        # Where the loaded model runs; set by the app after every load,
+        # switch and fallback (MCC-206).
+        self._device: str | None = None
+        # Engines whose models run on the GPU here are labelled "(GPU)",
+        # every other entry "(CPU)" (MCC-210).
         self._gpu_engines = gpu_engines
         self._indicator: Any = None
         self._status_item: Any = None
@@ -158,7 +174,7 @@ class SystemTray:
 
         if self._current_model:
             self._model_item = self._gtk.MenuItem(
-                label=_model_label(*self._current_model)
+                label=_model_label(*self._current_model, self._device)
             )
             self._model_item.set_sensitive(False)
             menu.append(self._model_item)
@@ -248,7 +264,7 @@ class SystemTray:
 
     def _model_item_label(self, engine: str, model: str) -> str:
         prefix = "✓ " if (engine, model) == self._current_model else "   "
-        suffix = " (GPU)" if engine in self._gpu_engines else ""
+        suffix = " (GPU)" if engine in self._gpu_engines else " (CPU)"
         return f"{prefix}{engine}: {model}{suffix}"
 
     def set_model(self, engine: str, model: str) -> None:
@@ -259,9 +275,22 @@ class SystemTray:
 
         def _update() -> None:
             if self._model_item:
-                self._model_item.set_label(_model_label(engine, model))
+                self._model_item.set_label(_model_label(engine, model, self._device))
             for (item_engine, item_model), item in self._model_items.items():
                 item.set_label(self._model_item_label(item_engine, item_model))
+
+        self._glib.idle_add(_update)
+
+    def set_device(self, device: str) -> None:
+        """Show where the loaded model runs: "GPU", "CPU" or "none" (MCC-206)."""
+        self._device = device
+        if not self._available:
+            return
+
+        def _update() -> None:
+            if self._model_item and self._current_model:
+                self._model_item.set_label(
+                    _model_label(*self._current_model, self._device))
 
         self._glib.idle_add(_update)
 

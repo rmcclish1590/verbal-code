@@ -1,4 +1,5 @@
 import sys
+import threading
 import types
 
 import numpy as np
@@ -593,6 +594,9 @@ def _fake_detect(monkeypatch, vram):
         ]
         return gpu.GpuReport("amd", devices, True, "ok", "rocm", chosen=devices[0])
     monkeypatch.setattr(gpu, "detect", detect)
+    # The cheap re-read retry_gpu() uses sees the same numbers (MCC-206).
+    monkeypatch.setattr(gpu, "free_vram",
+                        lambda device, **kwargs: vram["total"] - vram["used"])
 
 
 def _warnings(caplog):
@@ -625,7 +629,7 @@ class TestWhisperGpu:
         assert len(warnings) == 1 and warnings[0].levelname == "WARNING"
         assert "falling back to CPU int8" in warnings[0].getMessage()
         assert "verbal-code --doctor" in warnings[0].getMessage()
-        assert not t.fallback_notify  # auto: logged, no tray notification
+        assert t.fallback_notify  # MCC-206: a fallback under auto notifies too
 
     def test_warmup_failure_on_gpu_falls_back(self, gpu_whisper):
         gpu_whisper.fail_warmup_on_cuda = True
@@ -780,4 +784,297 @@ class TestVramPrecheck:
         small = whisper_vram_estimate("distil-small.en", "float16")
         assert whisper_vram_estimate("large-v3-turbo", "float16") > small
         assert whisper_vram_estimate("distil-small.en", "int8") < small
-        assert 0.5 * 1024**3 < small < 1024**3
+
+    @pytest.mark.parametrize(("model", "measured_mib"), [
+        ("distil-small.en", 1326),
+        ("distil-large-v3.5", 2675),
+        ("large-v3-turbo", 2845),
+    ])
+    def test_estimates_match_measured_peak_vram(self, model, measured_mib):
+        """Peak process VRAM on ryan-dev, float16, batch_size 8 (MCC-207):
+        the estimate is within 20% of it and never below it."""
+        from verbal_code.transcriber import whisper_vram_estimate
+
+        estimate = whisper_vram_estimate(model, "float16") / 1024**2
+        assert measured_mib <= estimate <= measured_mib * 1.2
+
+
+class TestNoSilentFallback:
+    """MCC-206: every fallback is visible, low VRAM is retried, and
+    gpu_required never loads a CPU model."""
+
+    LOW = 16 * 1024**3 - 200 * 1024**2  # 200 MiB free
+
+    def test_no_gpu_under_auto_stays_silent(self, gpu_whisper, monkeypatch):
+        monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
+                            lambda: (0, ""))
+        t = WhisperTranscriber()
+        t.load_model()
+        assert t.device == "cpu" and not t.fallback_notify
+        assert not t.gpu_retry_pending
+
+    def test_low_vram_notifies_and_is_retryable(self, gpu_whisper):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        assert t.device == "cpu" and t.fallback_notify and t.gpu_retry_pending
+
+    def test_free_vram_rising_moves_back_to_the_gpu(self, gpu_whisper, caplog):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        t.fallback_notify = False  # the app showed it
+
+        assert not t.retry_gpu()  # still short: nothing built
+        assert gpu_whisper.devices() == ["cpu"]
+
+        gpu_whisper.vram["used"] = 1024**3  # Ollama let go
+        with caplog.at_level("INFO"):
+            assert t.retry_gpu()
+        assert gpu_whisper.devices() == ["cpu", "cuda"]
+        assert (t.device, t.compute_type) == ("cuda", "float16")
+        assert t.fallback_reason is None and not t.gpu_retry_pending
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cuda"
+        assert any("moving Whisper back to the GPU" in r.getMessage()
+                   for r in caplog.records)
+        assert not t.retry_gpu()  # already on the GPU
+
+    def test_other_causes_are_not_retried(self, gpu_whisper):
+        gpu_whisper.fail_construct_on_cuda = True
+        t = WhisperTranscriber()
+        t.load_model()
+        assert t.device == "cpu" and not t.gpu_retry_pending
+        assert not t.retry_gpu()
+        assert gpu_whisper.devices() == ["cuda", "cpu"]
+
+    def test_failed_retry_reloads_cpu_and_does_not_notify_again(self, gpu_whisper):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        t.fallback_notify = False
+        gpu_whisper.vram["used"] = 1024**3
+        gpu_whisper.fail_warmup_on_cuda = True
+        assert not t.retry_gpu()
+        assert gpu_whisper.devices() == ["cpu", "cuda", "cpu"]
+        assert t.device == "cpu" and not t.fallback_notify
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cpu"
+        # A GPU that fails with VRAM free is broken, not full: no rebuild
+        # after every dictation.
+        assert not t.gpu_retry_pending and "GPU retry failed" in t.fallback_reason
+        assert not t.retry_gpu()
+        assert gpu_whisper.devices() == ["cpu", "cuda", "cpu"]
+
+    def test_retry_waits_for_a_transcription_already_started(self, gpu_whisper):
+        """The retry can't null the model between transcribe_batch's
+        "loaded?" check and the inference."""
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        gpu_whisper.vram["used"] = 1024**3
+        started, results = threading.Event(), []
+        retry = threading.Thread(target=lambda: results.append(t.retry_gpu()))
+        real = t._transcribe_batch
+
+        def transcribe(audio):
+            started.set()
+            retry.start()
+            retry.join(timeout=0.2)
+            assert retry.is_alive()  # blocked on _load_lock
+            return real(audio)
+
+        t._transcribe_batch = transcribe
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cpu"
+        retry.join(timeout=5)
+        assert started.is_set() and results == [True] and t.device == "cuda"
+
+    def test_cpu_model_is_freed_before_the_gpu_build(self, gpu_whisper, monkeypatch):
+        """Building beside the CPU model strands host heap (MCC-206)."""
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        gpu_whisper.vram["used"] = 1024**3
+        real_build = t._build
+        seen = []
+
+        def build(device, compute_type):
+            seen.append(t._model)
+            return real_build(device, compute_type)
+
+        monkeypatch.setattr(t, "_build", build)
+        assert t.retry_gpu()
+        assert seen == [None]
+
+    def test_unload_during_retry_waits_and_leaks_nothing(
+        self, gpu_whisper, monkeypatch
+    ):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        gpu_whisper.vram["used"] = 1024**3
+        real_build = t._build
+        unloader = threading.Thread(target=t.unload_model)
+
+        def build_while_switching(device, compute_type):
+            unloader.start()  # a model switch committed and unloads us
+            unloader.join(timeout=0.2)
+            assert unloader.is_alive()  # blocked until the swap finishes
+            return real_build(device, compute_type)
+
+        monkeypatch.setattr(t, "_build", build_while_switching)
+        assert t.retry_gpu()
+        unloader.join(timeout=5)
+        assert not unloader.is_alive()
+        assert t._model is None  # unloaded after the swap: nothing leaked
+
+    def test_retry_after_unload_does_nothing(self, gpu_whisper):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        t.unload_model()
+        gpu_whisper.vram["used"] = 1024**3
+        assert not t.retry_gpu()
+        assert gpu_whisper.devices() == ["cpu"]
+
+    def test_reload_after_unload_rechecks_vram(self, gpu_whisper):
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber()
+        t.load_model()
+        t.unload_model()
+        gpu_whisper.vram["used"] = 1024**3
+        t.load_model()  # "on the next model load"
+        assert t.device == "cuda"
+
+    def test_gpu_required_low_vram_raises_and_loads_nothing(self, gpu_whisper):
+        from verbal_code.transcriber import GpuRequiredError
+
+        gpu_whisper.vram["used"] = self.LOW
+        t = WhisperTranscriber(gpu_required=True)
+        with pytest.raises(GpuRequiredError, match="not enough free GPU memory"):
+            t.load_model()
+        assert gpu_whisper.devices() == [] and t._model is None
+        # The next dictation tries the GPU again, and gets it once VRAM frees.
+        with pytest.raises(GpuRequiredError):
+            t.transcribe_batch(np.zeros(16000, np.float32))
+        gpu_whisper.vram["used"] = 1024**3
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cuda"
+        assert gpu_whisper.devices() == ["cuda"]
+
+    def test_gpu_required_without_any_gpu_raises(self, gpu_whisper, monkeypatch):
+        from verbal_code.transcriber import GpuRequiredError
+
+        monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
+                            lambda: (0, ""))
+        with pytest.raises(GpuRequiredError, match="no usable GPU"):
+            WhisperTranscriber(gpu_required=True).load_model()
+        assert gpu_whisper.devices() == []
+
+    def test_gpu_required_mid_session_failure_raises_then_retries(self, gpu_whisper):
+        from verbal_code.transcriber import GpuRequiredError
+
+        t = WhisperTranscriber(gpu_required=True)
+        t.load_model()
+        gpu_whisper.fail_transcribe_on_cuda = True
+        with pytest.raises(GpuRequiredError, match="GPU transcription failed"):
+            t.transcribe_batch(np.zeros(16000, np.float32))
+        assert t._model is None and "cpu" not in gpu_whisper.devices()
+        gpu_whisper.fail_transcribe_on_cuda = False
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == "heard on cuda"
+
+    def test_config_key_reaches_the_transcriber(self):
+        from verbal_code.transcriber import create_transcriber
+
+        cfg = {"stt": {"engine": "whisper", "whisper": {"gpu_required": True}}}
+        assert create_transcriber(cfg).gpu_required is True
+        assert create_transcriber({"stt": {"engine": "whisper"}}).gpu_required is False
+
+
+class TestHostRamTuning:
+    """MCC-211: onnxruntime memory options, the GPU thread cap, and
+    per-engine imports."""
+
+    @pytest.fixture
+    def fake_ort(self, monkeypatch):
+        class SessionOptions:
+            def __init__(self):
+                self.enable_cpu_mem_arena = True
+                self.enable_mem_pattern = True
+
+        module = types.SimpleNamespace(SessionOptions=SessionOptions)
+        monkeypatch.setitem(sys.modules, "onnxruntime", module)
+        return module
+
+    @pytest.mark.parametrize(("onnx_cfg", "arena", "pattern"), [
+        ({}, True, True),
+        ({"cpu_mem_arena": False}, False, True),
+        ({"mem_pattern": False}, True, False),
+        ({"cpu_mem_arena": False, "mem_pattern": False}, False, False),
+    ])
+    def test_onnx_options_reach_the_parakeet_session(
+        self, fake_onnx_asr, fake_ort, onnx_cfg, arena, pattern
+    ):
+        cfg = {"stt": {"engine": "parakeet", "onnx": onnx_cfg, "cpu_threads": 2}}
+        create_transcriber(cfg).load_model()
+        options = fake_onnx_asr.loads[0][1]["sess_options"]
+        assert (options.enable_cpu_mem_arena, options.enable_mem_pattern) == (
+            arena, pattern)
+
+    def test_defaults_match_the_constants(self):
+        from verbal_code.transcriber import (
+            ONNX_CPU_MEM_ARENA_DEFAULT,
+            ONNX_MEM_PATTERN_DEFAULT,
+        )
+
+        t = create_transcriber({"stt": {"engine": "parakeet"}})
+        assert (t.cpu_mem_arena, t.mem_pattern) == (
+            ONNX_CPU_MEM_ARENA_DEFAULT, ONNX_MEM_PATTERN_DEFAULT)
+
+    def test_whisper_on_gpu_caps_unset_threads(self, gpu_whisper, monkeypatch):
+        from verbal_code.transcriber import WHISPER_GPU_CPU_THREADS
+
+        monkeypatch.setattr("verbal_code.transcriber.physical_core_count",
+                            lambda: 6)
+        WhisperTranscriber().load_model()
+        assert gpu_whisper.constructed[0][1]["device"] == "cuda"
+        assert gpu_whisper.constructed[0][1]["cpu_threads"] == WHISPER_GPU_CPU_THREADS
+
+    def test_cpu_fallback_keeps_the_full_thread_count(self, gpu_whisper, monkeypatch):
+        monkeypatch.setattr("verbal_code.transcriber.physical_core_count",
+                            lambda: 6)
+        gpu_whisper.fail_construct_on_cuda = True
+        WhisperTranscriber().load_model()
+        assert [(k["device"], k["cpu_threads"]) for _, k in gpu_whisper.constructed] \
+            == [("cuda", 2), ("cpu", 6)]
+
+    def test_explicit_threads_are_respected_on_the_gpu(self, gpu_whisper):
+        WhisperTranscriber(cpu_threads=6).load_model()
+        assert gpu_whisper.constructed[0][1]["cpu_threads"] == 6
+
+    @pytest.mark.parametrize(("engine", "forbidden"), [
+        ("whisper", ("onnx_asr", "sherpa_onnx")),
+        ("parakeet", ("sherpa_onnx", "ctranslate2", "faster_whisper")),
+        ("sherpa", ("onnx_asr", "ctranslate2", "faster_whisper")),
+    ])
+    def test_only_the_selected_engine_is_imported(self, engine, forbidden, tmp_path):
+        """Validation, construction and the tray's engine list import no other
+        engine's library (checked in a fresh interpreter)."""
+        import json
+        import subprocess
+
+        code = (
+            "import json, sys\n"
+            "from verbal_code.app import validate_config, _gpu_engines\n"
+            "from verbal_code.transcriber import create_transcriber, "
+            "installed_engines, current_selection\n"
+            f"cfg = {{'stt': {{'engine': {engine!r}}}, "
+            "'audio': {'sample_rate': 16000}}\n"
+            "validate_config(cfg); create_transcriber(cfg); installed_engines()\n"
+            "current_selection(cfg); _gpu_engines(cfg)\n"
+            f"print(json.dumps([m for m in {list(forbidden)!r} if m in sys.modules]))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                                text=True, timeout=120, cwd=str(tmp_path),
+                                env={**__import__("os").environ, "HOME": str(tmp_path),
+                                     "PYTHONPATH": __import__("os").path.dirname(
+                                         __import__("os").path.dirname(__file__))})
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout.strip().splitlines()[-1]) == []

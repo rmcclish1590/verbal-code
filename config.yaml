@@ -6,14 +6,23 @@ hotkey:
   mode: "hold"
 
 stt:
-  # Two recommended presets (switch any time from the tray's Model menu;
-  # the tray saves your choice back to this file):
+  # Three recommended presets (switch any time from the tray's Model menu,
+  # where every model is marked (GPU) or (CPU); the tray saves your choice
+  # back to this file):
   #
-  #   Push-to-talk (default): text arrives in one batch on hotkey release.
+  #   GPU (installer default with a working AMD/ROCm or NVIDIA GPU): the
+  #   model and inference live in VRAM; the app uses ~1 GB of RAM.
+  #     engine: "whisper"         whisper.model: "large-v3-turbo"
+  #     whisper.device: "auto"    whisper.compute_type: "auto"
+  #     ("distil-small.en" on cards with less than 4 GB of VRAM free)
+  #
+  #   Push-to-talk on the CPU (default without a GPU): text arrives in one
+  #   batch on hotkey release. Parakeet runs on the CPU only (~1.4 GB RAM).
   #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
   #     streaming_enabled: false
   #
-  #   Live streaming: each utterance is typed as soon as you pause.
+  #   Live streaming: each utterance is typed as soon as you pause. sherpa
+  #   runs on the CPU only.
   #     engine: "sherpa"
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true
@@ -24,6 +33,14 @@ stt:
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
   # SMT/hyper-threads add contention rather than speed.
   # cpu_threads: 6
+  # Release the model from RAM and VRAM after this many seconds without a
+  # dictation (null or 0 = never). The next hotkey press reloads it while
+  # you speak; the first dictation after a release waits for whatever is
+  # left of the reload. Measured on a Ryzen 5 5600G + RX 9060 XT: reload to
+  # first text 1.6 s for Whisper large-v3-turbo (frees ~2.2 GB of VRAM),
+  # 1.5 s for Parakeet (frees ~1.1 GB of RAM), 2.1 s for sherpa Kroko.
+  # 600 (10 minutes) is a good setting if you dictate in bursts.
+  release_after_idle_seconds: null
   # Live injection while you speak. With the sherpa or vosk engine, each
   # utterance is typed into the focused window as it finalises (a pause ends
   # an utterance); releasing the hotkey flushes the last one. Parakeet,
@@ -38,9 +55,16 @@ stt:
     model: "distil-small.en"
     # auto: the GPU when CTranslate2 can use one (NVIDIA CUDA or AMD ROCm),
     # else CPU. "cuda" insists on the GPU (use "cuda" on AMD/ROCm too);
-    # "cpu" never touches it. Any GPU problem falls back to CPU and logs why;
-    # `verbal-code --doctor` explains it.
+    # "cpu" never touches it. Any GPU problem falls back to CPU, logs why and
+    # shows one tray notification naming the cause; the tray's status line
+    # always says "on GPU" or "on CPU". When the cause was too little free
+    # VRAM (another app such as Ollama holds it), Whisper tries the GPU again
+    # after each dictation. `verbal-code --doctor` explains any fallback.
     device: "auto"
+    # true: never fall back to the CPU. A GPU problem leaves no model loaded,
+    # puts the tray in the error state with the reason, and the next
+    # dictation tries the GPU again. Needs device "auto" or "cuda".
+    gpu_required: false
     # auto: float16 on GPU (fast), int8 on CPU. An explicit value (int8,
     # int8_float16, float16, float32, ...) is always used as given; int8 on a
     # GPU works but is slower than float16.
@@ -52,6 +76,12 @@ stt:
     # "cuda_malloc_async" (NVIDIA) or "cub_caching" if you see garbage output
     # or memory faults. An exported CT2_CUDA_ALLOCATOR wins over this.
     ct2_allocator: null
+    # AMD/ROCm only. false makes rocBLAS skip hipBLASLt: ~580 MB less RAM and
+    # ~200 MiB less VRAM with the model on the GPU (1018 -> 437 MB measured
+    # with large-v3-turbo), but transcription takes about twice as long. Use
+    # it only when RAM matters more than speed. An exported
+    # ROCBLAS_USE_HIPBLASLT wins.
+    rocm_hipblaslt: true
     language: "en"
     # 2 is ~2x faster than 5 on CPU with negligible accuracy loss on short
     # dictations; raise to 5 if you notice misrecognitions on long sentences.
@@ -61,6 +91,12 @@ stt:
     # Optional vocabulary hint to bias spelling of names/jargon, e.g.
     # "Kaeden, numpy, ctranslate2, async, kwargs".
     initial_prompt: ""
+  # onnxruntime memory options for Parakeet. Both on is the measured
+  # default: turning the arena off saves ~29% RAM but makes Parakeet ~15%
+  # slower on short dictations; mem_pattern off saves only ~9%.
+  onnx:
+    cpu_mem_arena: true
+    mem_pattern: true
   # Parakeet: NVIDIA Parakeet TDT on onnxruntime (INT8). Very fast, highly
   # accurate batch transcription with punctuation and capitalisation.
   # Downloaded from Hugging Face by install.sh, or on first use (~660 MB).
@@ -73,6 +109,8 @@ stt:
   # sherpa-onnx: true live streaming (use with streaming_enabled: true).
   # Punctuated, capitalised output. Downloaded and checksum-verified into
   # ~/.cache/verbal-code/sherpa-onnx/ on first use.
+  # sherpa runs on the CPU only (sherpa-onnx has no ROCm build); the Kroko
+  # model below is the lightest engine overall (~180 MB of RAM in use).
   sherpa:
     # ~57 MB. Or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
     # (~464 MB, more accurate).

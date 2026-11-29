@@ -12,6 +12,77 @@ below as MCC-NN).
 
 ### Added
 
+- `docs/parakeet-migraphx-spike.md`: Parakeet on an AMD GPU through ONNX
+  Runtime's MIGraphX provider was tested and rejected (MCC-212). The
+  provider loads on an RX 9060 XT, but dictations of varying length fail,
+  and it is slower and uses 2.5–3.7x the RAM of INT8 on the CPU. Parakeet
+  stays CPU-only; Whisper is the GPU engine on AMD.
+
+- Memory options (MCC-211):
+  - `stt.onnx.cpu_mem_arena` and `stt.onnx.mem_pattern` set Parakeet's
+    onnxruntime session options. Both default to on, as measured.
+  - `stt.whisper.rocm_hipblaslt: false` (AMD only, opt-in) cuts Whisper's
+    host RAM on the GPU from ~1018 to ~437 MB, at about twice the latency.
+  - `--doctor` prints the effective `MALLOC_ARENA_MAX`,
+    `MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`.
+  - The benchmark takes `--set KEY=VALUE` config overrides for A/B runs.
+
+- `scripts/benchmark_cpu.py --soak N`: after the timed runs, N more
+  dictations per model with idle PSS and VRAM reported before and after;
+  growth over 5% is flagged (MCC-209). After 50 dictations: Whisper on GPU
+  +0.1%, Parakeet +0.1%, sherpa 0.0%.
+
+- Idle model release (MCC-208). New `stt.release_after_idle_seconds`
+  (default `null`, never) unloads the model from RAM and VRAM after that
+  long without a dictation. This works for every engine.
+  - The next hotkey press reloads it in the background while you speak, so
+    no audio is lost. A live engine buffers chunks until it is ready.
+  - The tray says "released" while unloaded.
+  - A reload that fails shows a notification with the reason, and that
+    dictation ends in the error state, including on a live engine.
+  - A tray model click while a release is in progress (or another switch
+    is loading) now says "try again" instead of doing nothing.
+  - The latency log marks dictations that included a reload with
+    `model_reload=1`.
+  - Measured reload-to-first-text: 1.6 s for Whisper large-v3-turbo on GPU
+    (frees ~2.2 GB of VRAM), 1.5 s for Parakeet (frees ~1.1 GB of RAM) and
+    2.1 s for sherpa Kroko.
+- Every model unload (idle release or tray switch) now returns freed heap
+  to the system with glibc's `malloc_trim` (MCC-208). That's ~810 MB after
+  unloading Whisper large-v3-turbo on the CPU.
+
+- No silent CPU fallback (MCC-206):
+  - The tray's status line shows where the loaded model runs ("on GPU" or
+    "on CPU") and updates after every load, model switch and fallback.
+  - Any fallback from a usable GPU to the CPU, including under
+    `device: auto`, shows one notification naming the cause. A machine
+    with no GPU stays silent.
+  - When the cause was too little free VRAM (for example Ollama holding
+    it), Whisper re-checks after each dictation and moves back to the GPU
+    without a restart. If that move fails even with the VRAM free, it
+    stays on the CPU until the model next reloads.
+  - New `stt.whisper.gpu_required` (default `false`). When `true`, a GPU
+    problem never loads a CPU model. The tray shows the error with the
+    reason, and the next dictation tries the GPU again.
+
+- GPU-first defaults (MCC-210). On a machine where the installer sets up a
+  working GPU backend (ROCm or CUDA), a fresh install now defaults to
+  Whisper on the GPU (model menu option 7). It picks `large-v3-turbo` with
+  4 GB or more of VRAM free and `distil-small.en` otherwise. Without a
+  usable GPU the default is still Parakeet on the CPU. Existing installs
+  keep their engine. When a CPU-only engine is selected on a machine with a
+  working GPU, `verbal-code --doctor` prints the `--set-model` command to
+  switch, and the tray says so once per install. The tray's Model menu now
+  marks every model "(GPU)" or "(CPU)", not only Whisper.
+
+- The engine benchmark measures GPU runs and memory (MCC-207).
+  `scripts/benchmark_cpu.py --device cpu,cuda` also runs Whisper on the GPU.
+  Every row now reports peak host PSS, idle host PSS after load, and peak
+  process VRAM next to the existing columns. `--json` saves the raw numbers.
+  Without a usable GPU, the GPU rows are skipped with the reason. The README
+  has a baseline for the default Parakeet model, sherpa Kroko and three
+  Whisper models on an RX 9060 XT.
+
 - Memory reporting (MCC-205). `verbal-code --doctor` has a **Running app**
   section with the running app's host RSS, PSS and its own VRAM, or "not
   running". The log gets one INFO line at startup and after every model
@@ -107,6 +178,33 @@ below as MCC-NN).
   Ollama holding VRAM, a pip upgrade replacing the ROCm build, allocator
   and multi-GPU settings. The repo now runs CI (pytest, ruff, `bash -n`,
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
+
+### Changed
+
+- Lower RAM use on every engine (MCC-211): at startup the app pins glibc's
+  mmap threshold at 128 KiB, so freed model memory goes back to the system
+  instead of staying in the heap. In use after a dictation, Parakeet drops
+  from 1371 to 946 MB (−31%) and Whisper on the GPU from 1018 to 947 MB,
+  with no latency change. An exported `MALLOC_MMAP_THRESHOLD_` wins. This
+  also applies on machines without a GPU.
+- With the model on the GPU, Whisper uses 2 CPU threads for its VAD and
+  feature extraction instead of one per core, unless `stt.cpu_threads` is
+  set (MCC-211). Latency and memory measured the same as with 6 threads.
+
+- A tray model switch no longer holds two models when they don't both fit
+  (MCC-209). It checks free VRAM and available RAM first. If both fit, the
+  switch loads beside the current model as before. If not, it unloads the
+  current model first and reloads it if the new one fails or a dictation
+  starts meanwhile. On a GPU with 2.2 GB free, switching between the two
+  large Whisper models now peaks at one model's VRAM (2750 MiB) instead
+  of two (4725 MiB).
+
+- The free-VRAM check before a Whisper GPU load uses measured numbers
+  (MCC-207). It now allows 1250 MiB on top of the weights for the GPU
+  runtime and decoding, up from 400 MiB, so `distil-small.en` needs about
+  1.6 GB free and `large-v3-turbo` about 2.8 GB. With the old figure
+  every estimate was 29–45% below the measured peak, so a nearly full card
+  could pass the check and then run out of memory mid-load.
 
 ### Security
 

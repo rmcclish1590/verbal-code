@@ -179,6 +179,7 @@ def validate_config(config: dict) -> None:
     _assert_stt_engine_available(engine)
     _assert_numeric_values(config)
     _assert_whisper_device(config)
+    _assert_onnx_options(config)
     _assert_sample_rate_supported(engine, config)
 
     mode = config.get("hotkey", {}).get("mode", "hold")
@@ -186,6 +187,25 @@ def validate_config(config: dict) -> None:
         logger.error("hotkey.mode must be 'hold' or 'toggle', got %r", mode)
         sys.exit(1)
     _assert_address_config(config)
+
+
+_ONNX_BOOL_KEYS = ("cpu_mem_arena", "mem_pattern")
+
+
+def _assert_onnx_options(config: dict) -> None:
+    """``stt.onnx.cpu_mem_arena`` / ``mem_pattern`` must be booleans
+    (MCC-211); missing keys use the measured defaults."""
+    section = (config.get("stt") or {}).get("onnx")
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        logger.error("stt.onnx must be a mapping, got %r", section)
+        sys.exit(1)
+    for key in _ONNX_BOOL_KEYS:
+        if key in section and not isinstance(section[key], bool):
+            logger.error("stt.onnx.%s must be true or false, got %r",
+                         key, section[key])
+            sys.exit(1)
 
 
 _ADDRESS_BOOL_KEYS = ("enabled", "explicit", "inferred", "suggest_spelled_terms")
@@ -227,6 +247,8 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("audio",), "chunk_size", int, 64, 65536),
     (("audio",), "max_seconds", (int, float), 0, 86400),
     (("stt",), "cpu_threads", int, 1, 256),
+    # null or 0 = never release (MCC-208).
+    (("stt",), "release_after_idle_seconds", (int, float), 0, 7 * 86400),
     (("stt", "whisper"), "beam_size", int, 1, 20),
     (("stt", "whisper"), "batch_size", int, 1, 64),
     (("stt", "whisper"), "device_index", int, 0, 63),
@@ -235,6 +257,10 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("vad",), "trim_threshold_db", (int, float), -120, 0),
     (("dictionary",), "fuzzy_threshold", (int, float), 0, 1),
 ]
+
+
+# Numeric options where null means "off".
+_NULLABLE_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
 
 
 def _assert_numeric_values(config: dict) -> None:
@@ -248,6 +274,8 @@ def _assert_numeric_values(config: dict) -> None:
 
         value = section[key]
         dotted = ".".join((*path, key))
+        if value is None and dotted in _NULLABLE_NUMERIC:
+            continue
         kind = "an integer" if expected is int else "a number"
         if isinstance(value, bool) or not isinstance(value, expected):
             logger.error("%s must be %s, got %r", dotted, kind, value)
@@ -275,6 +303,12 @@ def apply_ct2_environment(config: dict, env: dict | None = None) -> None:
     allocator = whisper_cfg.get("ct2_allocator")
     if allocator in CT2_ALLOCATORS and "CT2_CUDA_ALLOCATOR" not in env:
         env["CT2_CUDA_ALLOCATOR"] = allocator
+    # MCC-211: rocBLAS without hipBLASLt keeps ~580 MB less host RAM (and
+    # 200 MiB less VRAM) on the GPU but doubles Whisper's latency, so it is
+    # opt-in. rocBLAS reads the variable when it initialises.
+    if (whisper_cfg.get("rocm_hipblaslt") is False
+            and "ROCBLAS_USE_HIPBLASLT" not in env):
+        env["ROCBLAS_USE_HIPBLASLT"] = "0"
 
 
 def _assert_whisper_device(config: dict) -> None:
@@ -294,6 +328,21 @@ def _assert_whisper_device(config: dict) -> None:
                 " (use 'cuda' for AMD ROCm GPUs too)" if key == "device" else "",
             )
             sys.exit(1)
+    if "gpu_required" in whisper_cfg:
+        required = whisper_cfg["gpu_required"]
+        if not isinstance(required, bool):
+            logger.error("stt.whisper.gpu_required must be true or false, got %r",
+                         required)
+            sys.exit(1)
+        if required and whisper_cfg.get("device") == "cpu":
+            logger.error("stt.whisper.gpu_required is true but stt.whisper.device "
+                         "is 'cpu'; use 'auto' or 'cuda'")
+            sys.exit(1)
+    if "rocm_hipblaslt" in whisper_cfg and not isinstance(
+            whisper_cfg["rocm_hipblaslt"], bool):
+        logger.error("stt.whisper.rocm_hipblaslt must be true or false, got %r",
+                     whisper_cfg["rocm_hipblaslt"])
+        sys.exit(1)
     allocator = whisper_cfg.get("ct2_allocator")
     if allocator is not None and allocator not in CT2_ALLOCATORS:
         logger.error(
@@ -416,19 +465,61 @@ def setup_logging(config: dict) -> None:
 
 
 def _gpu_engines(config: dict) -> frozenset[str]:
-    """Engines the tray's Model menu labels "(GPU)": Whisper, when the
-    install recorded a GPU backend that is still in place and the config
-    lets Whisper use it. A label only (MCC-197); reads files, imports no
-    GPU library."""
+    """Engines whose models run on the GPU here, for the tray's "(GPU)" /
+    "(CPU)" labels: each GPU-capable engine (``gpu.GPU_CAPABLE_ENGINES``)
+    whose ``device`` setting allows the GPU, when the install recorded a GPU
+    backend that is still in place. A label only (MCC-197, MCC-210); reads
+    files, imports no GPU library."""
     from verbal_code import gpu
 
-    device = ((config.get("stt") or {}).get("whisper") or {}).get("device", "auto")
-    marker = gpu.read_marker()
-    if device == "cpu" or marker not in ("rocm", "cuda"):
+    if gpu.installed_gpu_backend() is None:
         return frozenset()
-    if marker == "rocm" and gpu.installed_ct2_flavor()[0] != "rocm":
-        return frozenset()
-    return frozenset({"whisper"})
+    stt = config.get("stt") or {}
+    return frozenset(
+        engine for engine in gpu.GPU_CAPABLE_ENGINES
+        if (stt.get(engine) or {}).get("device", "auto") != "cpu"
+    )
+
+
+# Written the first time the tray suggests a GPU engine, so the hint shows
+# once per install rather than on every start (MCC-210). uninstall.sh
+# removes it with the rest of ~/.local/share/verbal-code.
+GPU_SUGGESTION_MARKER = os.path.expanduser(
+    "~/.local/share/verbal-code/gpu-suggestion-shown"
+)
+
+
+def suggest_gpu_engine(
+    config: dict,
+    tray: object,
+    gpu_engines: frozenset[str],
+    marker_path: str = GPU_SUGGESTION_MARKER,
+) -> bool:
+    """One tray notification per install when a CPU-only engine is selected
+    on a machine whose GPU an engine could use. Never changes the config.
+    Returns True when it notified."""
+    from verbal_code import gpu
+    from verbal_code.transcriber import current_selection
+
+    engine, _ = current_selection(config)
+    if engine in gpu.GPU_CAPABLE_ENGINES or not gpu_engines:
+        return False
+    if os.path.exists(marker_path):
+        return False
+    tray.notify(  # type: ignore[attr-defined]
+        "Verbal Code",
+        f"Your GPU can run Whisper; {engine} runs on the CPU. Pick a model "
+        "marked (GPU) in the Model menu to use it (verbal-code --doctor has "
+        "the command).",
+    )
+    try:
+        os.makedirs(os.path.dirname(marker_path), exist_ok=True)
+        with open(marker_path, "w") as f:
+            f.write(f"{engine}\n")
+    except OSError as exc:
+        logger.warning("Could not record the GPU suggestion: %s", exc)
+    logger.info("Suggested a GPU engine (the %s engine is CPU-only)", engine)
+    return True
 
 
 def _unload_quietly(
@@ -436,12 +527,49 @@ def _unload_quietly(
 ) -> None:
     """Release a transcriber's model; a failure here must not fail a switch.
     With ``selection`` (engine, model), log the memory left afterwards."""
+    from verbal_code.memstats import trim_heap
+
     try:
         transcriber.unload_model()  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 — best-effort memory release
         logger.warning("Could not unload transcriber: %s", exc)
+    # Freed model memory stays in the allocator, so RSS sits near its peak
+    # until it is handed back (MCC-208; ~810 MB for large-v3-turbo int8).
+    trim_heap()
     if selection is not None:
         log_memory("after unload", selection, transcriber)
+
+
+def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
+    """Whether ``engine``/``model`` (selected in ``config``) can load while
+    the current model stays loaded (MCC-209): free VRAM for a GPU model,
+    ``MemAvailable`` for the host side. Unknown figures count as fitting,
+    which keeps today's load-then-swap order. Returns (fits, why not)."""
+    from verbal_code import gpu, memstats
+    from verbal_code.transcriber import model_footprint
+
+    on_gpu = engine in _gpu_engines(config)
+    host_need, vram_need = model_footprint(engine, model, on_gpu)
+    mib = 1024 * 1024
+    if on_gpu and vram_need:
+        index = ((config.get("stt") or {}).get(engine) or {}).get("device_index", 0)
+        device = next((d for d in gpu.detect().devices
+                       if d.index == index and d.supported), None)
+        free = device.vram_free if device is not None else None
+        if free is not None and free < vram_need:
+            return False, (f"{free // mib} MiB of VRAM free, "
+                           f"~{vram_need // mib} MiB needed")
+    available = memstats.mem_available()
+    if available is not None and available < host_need:
+        return False, (f"{available // mib} MiB of RAM available, "
+                       f"~{host_need // mib} MiB needed")
+    return True, ""
+
+
+def device_label(transcriber: object) -> str:
+    """"GPU" or "CPU": where the loaded model runs. Only Whisper (MCC-197)
+    reports a device; every other engine is CPU-only."""
+    return "GPU" if getattr(transcriber, "device", None) == "cuda" else "CPU"
 
 
 def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> None:
@@ -585,9 +713,9 @@ class VerbalCode:
         )
         self._model_switch_lock = threading.Lock()
         self._dictation_lock = threading.Lock()
-        # One tray notification per session when Whisper can't use the GPU
-        # it was meant to (MCC-197); the log has the details every time.
-        self._gpu_fallback_notified = False
+        # A GPU retry after a low-VRAM fallback runs on its own thread
+        # after a dictation; this keeps it to one at a time (MCC-206).
+        self._gpu_retry_lock = threading.Lock()
         self._recording = False
         # True from hotkey release until the dictation's text is injected:
         # the transcriber is still in use even though recording has stopped.
@@ -600,8 +728,33 @@ class VerbalCode:
         )
         self._max_record_timer: threading.Timer | None = None
 
+        # Idle release (MCC-208): unload the model after this many seconds
+        # without a dictation; the next hotkey press reloads it while the
+        # user speaks. None/0 = never.
+        self._idle_release_seconds: float = stt_cfg.get(
+            "release_after_idle_seconds") or 0
+        self._idle_timer: threading.Timer | None = None
+        # Serializes every load/unload the app does outside a model switch
+        # (idle release, reload), and a switch's unload of the old model.
+        self._lifecycle_lock = threading.Lock()
+        # Clear while the model is released or reloading; transcription and
+        # the streaming loop wait on it.
+        self._model_ready = threading.Event()
+        self._model_ready.set()
+        self._released = False
+        self._reload_thread: threading.Thread | None = None
+        # This dictation had to wait for (or start) a reload: logged with
+        # its latency.
+        self._dictation_reloaded = False
+        # Can a new model load beside the current one? (MCC-209; injectable
+        # so tests never run real GPU detection.)
+        self._switch_fits = switch_fits
+
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
+        # Set by the streaming thread when the engine raised; reported by
+        # _finish_live_dictation.
+        self._stream_failure: Exception | None = None
         # Live injection needs stream text the engine will never revise;
         # engines with revisable partials (Whisper) keep streaming log-only
         # and rely on batch transcription at release.
@@ -619,13 +772,24 @@ class VerbalCode:
 
     def start(self) -> None:
         """Load the model, start subsystems, and print the ready banner."""
-        from verbal_code.transcriber import current_selection
+        from verbal_code.transcriber import GpuRequiredError, current_selection
 
         logger.info("Loading transcription model...")
-        self.transcriber.load_model()
+        gpu_required_error: GpuRequiredError | None = None
+        try:
+            self.transcriber.load_model()
+        except GpuRequiredError as exc:
+            # No CPU model on purpose; the first dictation tries the GPU
+            # again. Keep running so the tray can say why (MCC-206).
+            gpu_required_error = exc
         log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
+            suggest_gpu_engine(self.config, self.tray, _gpu_engines(self.config))
+        if gpu_required_error is not None:
+            self._report_gpu_required(gpu_required_error)
+        else:
+            self._refresh_device()
         self._report_gpu_fallback()
         self.hotkey.start()
         logger.info("Starting Verbal Code v%s", __version__)
@@ -636,9 +800,11 @@ class VerbalCode:
         else:
             action = f"hold {mods}+{key} to dictate"
         print(f"Verbal Code v{__version__} ready \u2014 {action}")
+        self._arm_idle_timer()
 
     def stop(self) -> None:
         """Gracefully shut down all subsystems."""
+        self._cancel_idle_timer()
         self.hotkey.stop()
         self._join_stream_thread()
         if self._recording:
@@ -706,14 +872,16 @@ class VerbalCode:
         ).start()
 
     def _switch_model(self, engine: str, model: str) -> None:
-        """Load the requested engine/model, swap it in, and persist the choice."""
+        """Load the requested engine/model, swap it in, and persist the choice.
+
+        When both models fit in memory (MCC-209), the new one loads beside
+        the old, which stays the fallback for a failed or cancelled switch
+        (MCC-44, MCC-125). When they don't, the old one is unloaded first and
+        reloaded if the new load fails or a dictation started meanwhile.
+        """
         import copy
 
-        from verbal_code.transcriber import (
-            apply_selection,
-            create_transcriber,
-            current_selection,
-        )
+        from verbal_code.transcriber import apply_selection, create_transcriber
 
         if self._recording:
             self.tray.notify(
@@ -721,6 +889,10 @@ class VerbalCode:
             )
             return
         if not self._model_switch_lock.acquire(blocking=False):
+            # Another switch, or an idle release (MCC-208), holds the lock.
+            self.tray.notify(
+                "Verbal Code", "The model is busy changing; try again in a moment"
+            )
             return
         try:
             self.tray.set_state(self._TrayState.PROCESSING)
@@ -730,63 +902,134 @@ class VerbalCode:
             new_config = copy.deepcopy(self.config)
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
-            selection = (engine, model)
-            try:
-                transcriber.load_model()
-            except Exception:
-                # Free whatever loaded before failing.
-                _unload_quietly(transcriber, selection)
-                raise
-            log_memory("after load", selection, transcriber)
-            # Commit under the dictation lock: a dictation started while the
-            # model was loading must finish on the transcriber it began with,
-            # never have the engine swapped out mid-session (MCC-44). That
-            # includes transcribing after release, since the old model is
-            # unloaded once the swap commits (MCC-125).
-            with self._dictation_lock:
-                busy = self._recording or self._processing
-                if not busy:
-                    previous = self.transcriber
-                    previous_selection = current_selection(self.config)
-                    apply_selection(self.config, engine, model)
-                    self.transcriber = transcriber
-                    self._live_injection = (
-                        self._streaming_enabled
-                        and transcriber.supports_live_streaming
-                    )
-            if busy:
-                logger.info(
-                    "Dictation in progress during model load; switch to "
-                    "%s (%s) cancelled",
-                    engine,
-                    model,
-                )
-                _unload_quietly(transcriber, selection)
-                self.tray.set_state(
-                    self._TrayState.LISTENING
-                    if self._recording
-                    else self._TrayState.PROCESSING
-                )
-                self.tray.notify(
-                    "Verbal Code",
-                    "Dictation in progress — model switch cancelled, try again",
-                )
-                return
-            # The outgoing model stayed loaded until now as the fallback for
-            # a failed or cancelled switch; nothing can be using it anymore.
-            _unload_quietly(previous, previous_selection)
-            self._save_stt_selection(engine, model)
-            self.tray.set_model(engine, model)
-            self.tray.set_state(self._TrayState.IDLE)
-            self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
-            self._report_gpu_fallback()
-            logger.info("Switched STT to %s (%s)", engine, model)
+            fits, why = self._switch_fits(new_config, engine, model)
+            if fits:
+                done = self._switch_load_beside(engine, model, transcriber)
+            else:
+                logger.info("Switch to %s (%s): %s; unloading the current model "
+                            "first", engine, model, why)
+                done = self._switch_unload_first(engine, model, transcriber)
+            if done:
+                self._finish_switch(engine, model)
         except Exception as exc:
             logger.error("Model switch to %s (%s) failed: %s", engine, model, exc)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify("Verbal Code", "Model switch failed — check logs")
         finally:
             self._model_switch_lock.release()
+
+    def _commit_switch(self, engine: str, model: str, transcriber: object):
+        """Swap ``transcriber`` in unless a dictation is in progress: one
+        started while the model was loading must finish on the transcriber
+        it began with (MCC-44), including transcribing after release, since
+        the old model is unloaded once the swap commits (MCC-125). Returns
+        (previous transcriber, its selection), or None when busy."""
+        from verbal_code.transcriber import apply_selection, current_selection
+
+        with self._dictation_lock:
+            if self._recording or self._processing:
+                return None
+            previous = self.transcriber
+            previous_selection = current_selection(self.config)
+            apply_selection(self.config, engine, model)
+            self.transcriber = transcriber
+            self._live_injection = (
+                self._streaming_enabled and transcriber.supports_live_streaming
+            )
+            self._released = False
+        return previous, previous_selection
+
+    def _cancel_switch(self, engine: str, model: str) -> None:
+        logger.info(
+            "Dictation in progress during model load; switch to %s (%s) "
+            "cancelled", engine, model,
+        )
+        self.tray.set_state(
+            self._TrayState.LISTENING if self._recording
+            else self._TrayState.PROCESSING
+        )
+        self.tray.notify(
+            "Verbal Code", "Dictation in progress — model switch cancelled, try again"
+        )
+
+    def _switch_load_beside(self, engine: str, model: str, transcriber) -> bool:
+        """Both models fit: load the new one while the old stays loaded."""
+        selection = (engine, model)
+        try:
+            transcriber.load_model()
+        except Exception:
+            # Free whatever loaded before failing.
+            _unload_quietly(transcriber, selection)
+            raise
+        log_memory("after load", selection, transcriber)
+        committed = self._commit_switch(engine, model, transcriber)
+        if committed is None:
+            _unload_quietly(transcriber, selection)
+            self._cancel_switch(engine, model)
+            return False
+        previous, previous_selection = committed
+        # The outgoing model stayed loaded until now as the fallback for
+        # a failed or cancelled switch; nothing can be using it anymore.
+        with self._lifecycle_lock:
+            _unload_quietly(previous, previous_selection)
+        self._model_ready.set()
+        return True
+
+    def _switch_unload_first(self, engine: str, model: str, transcriber) -> bool:
+        """The models don't both fit (MCC-209): unload the old one, load the
+        new one, and put the old one back if that fails or a dictation
+        started meanwhile. Dictations wait on ``_model_ready`` throughout."""
+        from verbal_code.transcriber import current_selection
+
+        selection = (engine, model)
+        with self._dictation_lock:
+            if self._recording or self._processing:
+                self._cancel_switch(engine, model)
+                return False
+            previous = self.transcriber
+            previous_selection = current_selection(self.config)
+            was_released = self._released
+            self._model_ready.clear()
+        try:
+            with self._lifecycle_lock:
+                if not was_released:
+                    _unload_quietly(previous, previous_selection)
+                try:
+                    transcriber.load_model()
+                except Exception:
+                    _unload_quietly(transcriber, selection)
+                    if not was_released:
+                        self._restore_model(previous, previous_selection)
+                    raise
+            log_memory("after load", selection, transcriber)
+            if self._commit_switch(engine, model, transcriber) is None:
+                with self._lifecycle_lock:
+                    _unload_quietly(transcriber, selection)
+                    if not was_released:
+                        self._restore_model(previous, previous_selection)
+                self._cancel_switch(engine, model)
+                return False
+            return True
+        finally:
+            if not self._released:
+                self._model_ready.set()
+
+    def _restore_model(self, transcriber, selection: tuple[str, str]) -> None:
+        """Reload the model an unload-first switch took out (MCC-209)."""
+        logger.info("Reloading %s (%s) after the switch did not complete",
+                    *selection)
+        transcriber.load_model()
+        log_memory("after reload", selection, transcriber)
+
+    def _finish_switch(self, engine: str, model: str) -> None:
+        self._arm_idle_timer()
+        self._save_stt_selection(engine, model)
+        self.tray.set_model(engine, model)
+        self._refresh_device()
+        self.tray.set_state(self._TrayState.IDLE)
+        self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
+        self._report_gpu_fallback()
+        logger.info("Switched STT to %s (%s)", engine, model)
 
     def _save_stt_selection(self, engine: str, model: str) -> None:
         """Persist the engine/model choice to the config file."""
@@ -824,6 +1067,11 @@ class VerbalCode:
                 return
             self._recording = True
             self._record_start = time.monotonic()
+            self._cancel_idle_timer()
+            self._dictation_reloaded = False
+            # A released model starts reloading now, while the user speaks
+            # (MCC-208); the audio buffers meanwhile.
+            self._start_reload_if_released()
             self.text_processor.reset()
             self.transcriber.reset()
             self.capture.start()
@@ -833,6 +1081,7 @@ class VerbalCode:
             # nothing but debug logs, so the batch pass on release covers
             # them instead (MCC-42).
             if self._live_injection:
+                self._stream_failure = None
                 self._stream_stop.clear()
                 self._stream_thread = threading.Thread(
                     target=self._streaming_loop, daemon=True
@@ -866,15 +1115,27 @@ class VerbalCode:
         self._on_dictation_stop()
 
     def _streaming_loop(self) -> None:
-        while not self._stream_stop.is_set():
-            chunk = self.capture.get_chunk(timeout=0.1)
-            if chunk is None:
-                continue
-            self._emit_stream_text(chunk)
-        # Chunks captured before the stop request may still be queued; feed
-        # them through so the end of the dictation isn't lost.
-        for chunk in self.capture.get_all_chunks():
-            self._emit_stream_text(chunk)
+        # A live engine needs its recognizer before the first chunk; until a
+        # reload finishes, chunks stay queued in the capture buffer.
+        while not self._model_ready.wait(timeout=0.1):
+            if self._stream_stop.is_set():
+                break
+        self._model_ready.wait()
+        try:
+            while not self._stream_stop.is_set():
+                chunk = self.capture.get_chunk(timeout=0.1)
+                if chunk is None:
+                    continue
+                self._emit_stream_text(chunk)
+            # Chunks captured before the stop request may still be queued;
+            # feed them through so the end of the dictation isn't lost.
+            for chunk in self.capture.get_all_chunks():
+                self._emit_stream_text(chunk)
+        except Exception as exc:  # noqa: BLE001 — reported on release
+            # An engine that can't load or decode (a failed reload after an
+            # idle release, MCC-208) must fail the dictation visibly rather
+            # than kill this thread and leave an empty "success" (MCC-39).
+            self._stream_failure = exc
 
     def _emit_stream_text(self, chunk: object) -> None:
         for text in self.transcriber.transcribe_stream(chunk):  # type: ignore[arg-type]
@@ -908,11 +1169,16 @@ class VerbalCode:
         finally:
             with self._dictation_lock:
                 self._processing = False
+        self._schedule_gpu_retry()
+        self._arm_idle_timer()
 
     def _process_dictation(
         self, audio: object, duration: float, released_at: float
     ) -> None:
         """Transcribe and inject a stopped recording (batch or live tail)."""
+        # A reload started at the hotkey press must finish before the live
+        # stream can drain (and before batch transcription).
+        self._wait_for_model()
         self._join_stream_thread()
 
         if self._live_injection:
@@ -939,7 +1205,10 @@ class VerbalCode:
     def _log_dictation_latency(self, released_at: float) -> None:
         """Log the hotkey-release→injection-complete latency for this cycle."""
         elapsed_ms = int((time.monotonic() - released_at) * 1000)
-        logger.info("dictation_latency_ms=%d", elapsed_ms)
+        if self._dictation_reloaded:
+            logger.info("dictation_latency_ms=%d model_reload=1", elapsed_ms)
+        else:
+            logger.info("dictation_latency_ms=%d", elapsed_ms)
 
     def _join_stream_thread(self) -> None:
         """Stop the per-session streaming thread and wait for it to drain."""
@@ -957,6 +1226,12 @@ class VerbalCode:
         Returns True when the cycle completed (with or without a tail to
         inject), False on failure — the caller uses this for the latency log.
         """
+        if self._stream_failure is not None:
+            logger.error("Live transcription failed: %s", self._stream_failure)
+            self._stream_failure = None
+            self.tray.set_state(self._TrayState.ERROR)
+            self.tray.notify("Verbal Code", "Live transcription failed — check logs")
+            return False
         try:
             tail = self.transcriber.stream_finalize()
         except Exception as exc:
@@ -1022,8 +1297,14 @@ class VerbalCode:
 
     def _run_transcription(self, audio: object) -> str | None:
         """Run batch transcription; return the processed text or None on failure."""
+        from verbal_code.transcriber import GpuRequiredError
+
+        self._wait_for_model()
         try:
             raw = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
+        except GpuRequiredError as exc:
+            self._report_gpu_required(exc)
+            return None
         except Exception as exc:
             logger.error("Transcription failed: %s", exc)
             self.tray.set_state(self._TrayState.ERROR)
@@ -1032,6 +1313,7 @@ class VerbalCode:
             )
             return None
 
+        self._refresh_device()
         self._report_gpu_fallback()
         if not raw.strip():
             logger.info("No speech detected")
@@ -1045,21 +1327,162 @@ class VerbalCode:
             logger.info("Transcribed %d chars", len(text))
         return text
 
+    # ── Idle release (MCC-208) ──
+
+    def _arm_idle_timer(self) -> None:
+        """(Re)start the countdown to releasing the model; a no-op when
+        stt.release_after_idle_seconds is unset or the model is released."""
+        self._cancel_idle_timer()
+        if self._idle_release_seconds <= 0 or self._released:
+            return
+        timer = threading.Timer(self._idle_release_seconds, self._on_idle_timeout)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _cancel_idle_timer(self) -> None:
+        timer, self._idle_timer = self._idle_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _on_idle_timeout(self) -> None:
+        """Release the model from RAM and VRAM. Never during a dictation or
+        a model switch: a busy app re-arms instead."""
+        from verbal_code.transcriber import current_selection
+
+        if not self._model_switch_lock.acquire(blocking=False):
+            self._arm_idle_timer()  # a switch is running; it re-arms anyway
+            return
+        try:
+            # _lifecycle_lock before _dictation_lock (the switch's order), and
+            # held through the unload: a hotkey press right after the check
+            # starts a reload that waits here, so it can't load first and
+            # then have its fresh model unloaded under it.
+            with self._lifecycle_lock:
+                with self._dictation_lock:
+                    if self._recording or self._processing or self._released:
+                        return
+                    self._released = True
+                    self._model_ready.clear()
+                    transcriber = self.transcriber
+                logger.info("No dictation for %.0fs; releasing the model",
+                            self._idle_release_seconds)
+                _unload_quietly(transcriber, current_selection(self.config))
+                self.tray.set_device("released")
+        finally:
+            self._model_switch_lock.release()
+
+    def _start_reload_if_released(self) -> None:
+        """Called under _dictation_lock at the hotkey press: begin loading a
+        released model on a background thread while audio records."""
+        if not self._released or self._reload_thread is not None:
+            return
+        self._dictation_reloaded = True
+        thread = threading.Thread(target=self._reload_model, daemon=True)
+        self._reload_thread = thread
+        thread.start()
+
+    def _reload_model(self) -> None:
+        from verbal_code.transcriber import GpuRequiredError, current_selection
+
+        transcriber = self.transcriber
+        t0 = time.monotonic()
+        failure: Exception | None = None
+        with self._lifecycle_lock:
+            try:
+                transcriber.load_model()
+            except Exception as exc:  # noqa: BLE001 — reported below
+                failure = exc
+        with self._dictation_lock:
+            self._released = False
+            self._reload_thread = None
+        # Ready either way: a failed load surfaces through transcription,
+        # which reloads lazily and reports the error as usual.
+        self._model_ready.set()
+        if isinstance(failure, GpuRequiredError):
+            self._report_gpu_required(failure)
+            return
+        if failure is not None:
+            # The dictation in progress fails on its own path (a batch
+            # engine's lazy load, or the live stream); this says why.
+            logger.error("Reloading the model failed: %s", failure)
+            self.tray.set_device("none")
+            self.tray.notify("Verbal Code",
+                             f"Reloading the model failed: {failure} — check logs")
+            return
+        logger.info("Model reloaded in %.2fs", time.monotonic() - t0)
+        log_memory("after reload", current_selection(self.config), transcriber)
+        self._refresh_device()
+        self._report_gpu_fallback()
+
+    def _wait_for_model(self) -> None:
+        """Block until a reload in flight finishes (no-op when loaded)."""
+        if not self._model_ready.is_set():
+            self._dictation_reloaded = True
+            logger.info("Waiting for the model to finish reloading")
+            self._model_ready.wait()
+
+    def _refresh_device(self) -> None:
+        """Show the device the loaded model actually runs on (MCC-206)."""
+        self.tray.set_device(device_label(self.transcriber))
+
     def _report_gpu_fallback(self) -> None:
-        """Tell the user once per session that Whisper fell back to the CPU
-        when that is news: an explicit ``device: cuda`` that couldn't be
-        honoured, or a GPU failure mid-session. Other engines, and Whisper
-        on a machine without a GPU, never notify."""
-        if self._gpu_fallback_notified:
+        """One tray notification, with the cause, each time Whisper moves
+        off a GPU it should have been able to use: under ``device: auto``
+        too (MCC-206). A machine without a GPU never notifies; the log has
+        the details every time."""
+        transcriber = self.transcriber
+        if not getattr(transcriber, "fallback_notify", False):
             return
-        if not getattr(self.transcriber, "fallback_notify", False):
-            return
-        self._gpu_fallback_notified = True
+        transcriber.fallback_notify = False  # type: ignore[attr-defined]
+        reason = getattr(transcriber, "fallback_reason", None) or "unknown cause"
         self.tray.notify(
             "Verbal Code",
-            "GPU unavailable \u2014 Whisper is running on the CPU "
-            "(run verbal-code --doctor)",
+            f"Whisper is running on the CPU: {reason} (run verbal-code --doctor)",
         )
+
+    def _report_gpu_required(self, exc: Exception) -> None:
+        """gpu_required and no GPU: error state with the reason, no CPU
+        model; the next dictation tries the GPU again (MCC-206)."""
+        self.tray.set_device("none")
+        self.tray.set_state(self._TrayState.ERROR)
+        self.tray.notify(
+            "Verbal Code",
+            f"GPU required but unavailable: {exc}. The next dictation tries "
+            "the GPU again (run verbal-code --doctor)",
+        )
+
+    def _schedule_gpu_retry(self) -> None:
+        """After a dictation, try the GPU again in the background when the
+        transcriber fell back for low free VRAM (MCC-206). Never while a
+        dictation is in flight: it starts only once ``_processing`` is clear,
+        and the transcriber swaps models under its own lock."""
+        if not getattr(self.transcriber, "gpu_retry_pending", False):
+            return
+        threading.Thread(target=self._retry_gpu, daemon=True).start()
+
+    def _retry_gpu(self) -> None:
+        from verbal_code.transcriber import current_selection
+
+        if not self._gpu_retry_lock.acquire(blocking=False):
+            return
+        try:
+            with self._dictation_lock:
+                if self._recording or self._processing:
+                    return
+                transcriber = self.transcriber
+            if not transcriber.retry_gpu():  # type: ignore[attr-defined]
+                return
+            if transcriber is not self.transcriber:
+                return  # a model switch committed meanwhile
+            self._refresh_device()
+            log_memory("after GPU retry", current_selection(self.config),
+                       transcriber)
+            self.tray.notify("Verbal Code", "Whisper is back on the GPU")
+        except Exception as exc:  # noqa: BLE001 — a retry must never break the app
+            logger.warning("GPU retry failed: %s", exc)
+        finally:
+            self._gpu_retry_lock.release()
 
     def _postprocess(self, text: str) -> str:
         """Raw transcript -> text to type. The order matters: the dictionary
@@ -1363,6 +1786,12 @@ def main() -> None:
     config = load_config(args.config)
     # Before anything imports ctranslate2 (validate_config does).
     apply_ct2_environment(config)
+    # Before any model loads: keep glibc from moving large buffers into the
+    # heap, where freed model memory gets stuck (MCC-206, MCC-211: Parakeet
+    # uses ~30% less RAM). An exported MALLOC_MMAP_THRESHOLD_ wins.
+    from verbal_code.memstats import pin_mmap_threshold
+
+    pin_mmap_threshold()
     setup_logging(config)
 
     if args.doctor:

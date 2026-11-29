@@ -137,7 +137,8 @@ class TestAmd:
         assert report.chosen.vram_free == 15 * 1024**3
         assert not report.needs_ld_library_path
         assert report.machine_line("cp312") == (
-            "backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0"
+            "backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0 "
+            "whisper_model=large-v3-turbo"
         )
 
     def test_dgpu_after_igpu_is_chosen_with_its_hip_index(self, amd):
@@ -185,7 +186,7 @@ class TestAmd:
                                    "/opt/rocm/lib/libhiprand.so.1"})
         assert report.recommended_backend == "rocm"
         assert report.needs_ld_library_path
-        assert report.machine_line("cp312").endswith("ld_path=1")
+        assert " ld_path=1 " in report.machine_line("cp312") + " "
 
     def test_hip_runtime_without_hipblas_hiprand_means_cpu(self, amd):
         """ryan-dev's case: rocm-hip-runtime alone, no hipblas/hiprand."""
@@ -537,3 +538,41 @@ class TestRuntimeReport:
         monkeypatch.setattr(gpu, "detect", lambda **k: gpu.GpuReport())
         config = {"stt": {"engine": "whisper", "whisper": {"device": device}}}
         assert gpu.runtime_report(config) is not None
+
+
+class TestFreeVram:
+    """gpu.free_vram: the cheap re-read behind the Whisper GPU retry (MCC-206)."""
+
+    def test_amd_reads_two_sysfs_files(self, tmp_path):
+        base = tmp_path / "bus/pci/devices/0000:12:00.0"
+        base.mkdir(parents=True)
+        (base / "mem_info_vram_total").write_text(str(16 * 1024**3))
+        (base / "mem_info_vram_used").write_text(str(3 * 1024**3))
+        device = gpu.GpuDevice("amd", "RX", "1002:7590", pci_address="0000:12:00.0")
+        assert gpu.free_vram(device, sysfs_root=str(tmp_path)) == 13 * 1024**3
+
+    def test_amd_unreadable_is_none(self, tmp_path):
+        device = gpu.GpuDevice("amd", "RX", "1002:7590", pci_address="0000:99:00.0")
+        assert gpu.free_vram(device, sysfs_root=str(tmp_path)) is None
+
+    def test_nvidia_queries_one_device(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout="8192, 2048\n", stderr="")
+
+        device = gpu.GpuDevice("nvidia", "RTX", "10de:2684", index=1)
+        free = gpu.free_vram(device, run=run, which=lambda n: "/usr/bin/" + n)
+        assert free == 6144 * 1024**2
+        assert calls[0][0][-2:] == ["-i", "1"]
+        assert calls[0][1]["timeout"] <= 5
+
+    def test_nvidia_failure_or_missing_tool_is_none(self):
+        device = gpu.GpuDevice("nvidia", "RTX", "10de:2684", index=0)
+
+        def bad(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="garbage\n", stderr="")
+
+        assert gpu.free_vram(device, run=bad, which=lambda n: n) is None
+        assert gpu.free_vram(device, which=lambda n: None) is None

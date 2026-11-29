@@ -325,6 +325,9 @@ detect_gpu_backend() {
     line=$(cd / && "$PYTHON" -m verbal_code --gpu-detect 2>/dev/null) || line=""
     GPU_BACKEND=$(sed -n 's/^backend=\([a-z]*\).*/\1/p' <<< "$line")
     GPU_BACKEND=${GPU_BACKEND:-cpu}
+    # The Whisper model the installer recommends for this GPU (MCC-210).
+    GPU_WHISPER_MODEL=$(sed -n 's/.* whisper_model=\([^ ]*\).*/\1/p' <<< "$line")
+    GPU_WHISPER_MODEL=${GPU_WHISPER_MODEL:-distil-small.en}
     GPU_LD_PATH=0
     if [[ " $line " == *" ld_path=1 "* ]]; then
         GPU_LD_PATH=1

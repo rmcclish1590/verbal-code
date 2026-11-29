@@ -65,6 +65,22 @@ GROUPS_HINT = (
     "(sudo usermod -aG render,video $USER), then log out and in"
 )
 
+# Engines that can run on the GPU here. Every other engine is CPU-only; the
+# tray labels each model "(GPU)" or "(CPU)" from this (MCC-210). The
+# Parakeet-on-GPU ticket (MCC-213) would add "parakeet".
+GPU_CAPABLE_ENGINES = frozenset({"whisper"})
+
+# The Whisper model a GPU install defaults to (MCC-210), from the MCC-207
+# baseline: large-v3-turbo and distil-large-v3.5 both had 0% WER on the
+# clips; distil-large-v3.5 was 13-19% faster (304/415 vs 362/469 ms on
+# 3.8/15.4 s clips; Parakeet on CPU 174/483 ms) and is English-only.
+# large-v3-turbo stays the default because it is multilingual; it peaks at
+# ~2.8 GiB VRAM. A card with less than 4 GiB free gets distil-small.en
+# (~1.3 GiB peak).
+GPU_WHISPER_MODEL = "large-v3-turbo"
+GPU_WHISPER_SMALL_MODEL = "distil-small.en"
+GPU_WHISPER_LARGE_MIN_FREE = 4 * 1024 ** 3
+
 # The installed-version stamp install.sh/update.sh write (scripts/install-lib.sh
 # STAMP_FILE); its gpu_backend= line is the backend marker (MCC-195).
 STAMP_FILE = os.path.expanduser("~/.local/share/verbal-code/installed-version")
@@ -174,6 +190,9 @@ class GpuReport:
             parts.append(f"index={chosen.index}")
         parts.append(f"python={python or python_tag()}")
         parts.append(f"ld_path={int(self.needs_ld_library_path)}")
+        whisper_model = gpu_whisper_model(self)
+        if whisper_model:
+            parts.append(f"whisper_model={whisper_model}")
         return " ".join(parts)
 
     def summary(self) -> str:
@@ -205,6 +224,23 @@ _ROCM_FIX = "install ROCm 7.2+ (" + _README_FIX + ")"
 
 
 # ── Small helpers ──
+
+def gpu_whisper_model(report: GpuReport) -> str | None:
+    """The Whisper model to recommend for this GPU, or None without a usable
+    one: large-v3-turbo with at least 4 GiB of VRAM free (or, when used
+    VRAM can't be read, 4 GiB in total), else distil-small.en."""
+    if report.recommended_backend == "cpu":
+        return None
+    device = report.chosen
+    free = None
+    if device is not None:
+        free = device.vram_free
+        if free is None:
+            free = device.vram_total
+    if free is not None and free >= GPU_WHISPER_LARGE_MIN_FREE:
+        return GPU_WHISPER_MODEL
+    return GPU_WHISPER_SMALL_MODEL
+
 
 def python_tag(
     version: tuple[int, int] | None = None, free_threaded: bool | None = None
@@ -636,6 +672,40 @@ def _detect_nvidia(
 
 # ── Public entry point ──
 
+def free_vram(
+    device: GpuDevice,
+    sysfs_root: str = "/sys",
+    run: RunFn = subprocess.run,
+    which: Callable[[str], str | None] = shutil.which,
+) -> int | None:
+    """Free VRAM on a device detection already found, re-read now: two
+    sysfs files on AMD, one ``nvidia-smi`` query on NVIDIA. Much cheaper
+    than :func:`detect` (no rocminfo, no library walk), so the Whisper
+    engine can re-check after every dictation (MCC-206). None when unknown."""
+    try:
+        if device.vendor == "amd" and device.pci_address:
+            base = os.path.join(sysfs_root, "bus/pci/devices", device.pci_address)
+            total = _read_int(os.path.join(base, "mem_info_vram_total"))
+            used = _read_int(os.path.join(base, "mem_info_vram_used"))
+        elif device.vendor == "nvidia" and device.index is not None:
+            smi = which("nvidia-smi")
+            result = smi and _probe(run, [
+                smi, "--query-gpu=memory.total,memory.used",
+                "--format=csv,noheader,nounits", "-i", str(device.index),
+            ])
+            if not result or result.returncode != 0:
+                return None
+            cols = [c.strip() for c in result.stdout.strip().split(",")]
+            total, used = (int(float(c)) * 1024 * 1024 for c in cols[:2])
+        else:
+            return None
+    except (ValueError, TypeError, OSError):
+        return None
+    if total is None or used is None:
+        return None
+    return max(total - used, 0)
+
+
 def detect(
     sysfs_root: str = "/sys",
     run: RunFn = subprocess.run,
@@ -787,6 +857,18 @@ def installed_ct2_flavor() -> tuple[str, str | None]:
         if any(n.startswith("libamdhip64.so") for n in elf_needed(lib)):
             return "rocm", dist.version
     return "pypi", dist.version
+
+
+def installed_gpu_backend() -> str | None:
+    """``rocm`` or ``cuda`` when the install recorded a GPU backend that is
+    still in place (a pip upgrade can swap the ROCm build of CTranslate2 for
+    PyPI's), else None. Reads files only; imports no GPU library."""
+    marker = read_marker()
+    if marker not in ("rocm", "cuda"):
+        return None
+    if marker == "rocm" and installed_ct2_flavor()[0] != "rocm":
+        return None
+    return marker
 
 
 def elf_needed(path: str) -> list[str]:

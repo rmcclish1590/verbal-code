@@ -216,6 +216,53 @@ def snapshot(
     return MemorySnapshot(rss=rss, pss=pss, vram=vram)
 
 
+def mem_available(meminfo: str = f"{PROC_ROOT}/meminfo") -> int | None:
+    """``MemAvailable`` from /proc/meminfo in bytes: what the kernel says can
+    be allocated without swapping (MCC-209). None when unreadable."""
+    text = _read(meminfo)
+    if text is None:
+        return None
+    return _parse_size(_fields(text).get("MemAvailable", ""))
+
+
+def trim_heap() -> bool:
+    """Return freed heap to the OS with glibc's ``malloc_trim(0)``. Python
+    and the inference libraries free a model's memory into the allocator,
+    which keeps it, so RSS stays near its peak after an unload until this
+    runs (measured: ~810 MB back after unloading large-v3-turbo int8).
+    False, silently, where ``malloc_trim`` doesn't exist (musl, macOS)."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        return bool(libc.malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
+
+
+_M_MMAP_THRESHOLD = -3  # glibc mallopt parameter
+_DEFAULT_MMAP_THRESHOLD = 128 * 1024
+
+
+def pin_mmap_threshold(env: dict[str, str] | None = None) -> bool:
+    """Put glibc's mmap threshold back to its 128 KiB default and stop it
+    from adapting. Freeing a large model raises the threshold (up to
+    32 MiB), so the next model's multi-MiB load buffers come from the heap
+    and stay there after they are freed: a GPU load after a CPU model kept
+    ~1.6 GB of host RAM (1890 vs 315 MiB PSS, MCC-206). An exported
+    ``MALLOC_MMAP_THRESHOLD_`` wins. False where mallopt isn't available."""
+    env = os.environ if env is None else env
+    if "MALLOC_MMAP_THRESHOLD_" in env:
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        return bool(libc.mallopt(_M_MMAP_THRESHOLD, _DEFAULT_MMAP_THRESHOLD))
+    except (OSError, AttributeError):
+        return False
+
+
 def is_app_cmdline(argv: list[str]) -> bool:
     """True for the running app: ``python -m verbal_code`` or the
     ``verbal-code`` console script, with at most a ``-c``/``--config``

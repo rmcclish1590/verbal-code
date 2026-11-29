@@ -101,6 +101,14 @@ def _clip(seconds=1.0, reference="the quick brown fox"):
     return bench.Clip("c", np.zeros(int(16000 * seconds), np.float32), reference)
 
 
+@pytest.fixture(autouse=True)
+def _no_settle(monkeypatch):
+    monkeypatch.setattr(bench, "SETTLE_S", 0)
+    # Only explicit readings: a background sample would consume scripted
+    # snapshot values at an arbitrary point.
+    monkeypatch.setattr(bench, "SAMPLE_INTERVAL_S", 3600)
+
+
 @pytest.fixture
 def fake_engine(monkeypatch):
     import verbal_code.transcriber as transcriber_module
@@ -161,7 +169,8 @@ class TestPlanAndReport:
         plan, skipped = bench._model_plan("parakeet,vosk,bogus", None)
 
         assert plan == [
-            ("parakeet", m) for m in transcriber_module.AVAILABLE_MODELS["parakeet"]
+            ("parakeet", m, "cpu")
+            for m in transcriber_module.AVAILABLE_MODELS["parakeet"]
         ]
         reasons = {(r.engine, r.error) for r in skipped}
         assert ("vosk", "not installed") in reasons
@@ -176,3 +185,210 @@ class TestPlanAndReport:
 
         assert "parakeet" in table and "120" in table and "0.0%" in table
         assert "SKIPPED: not installed" in table
+
+
+class _Snap:
+    """A memstats.MemorySnapshot stand-in with scripted values."""
+
+    def __init__(self, pss, vram):
+        self.pss, self.vram = pss, vram
+
+
+def _scripted(values):
+    """snapshot() that returns the given (pss, vram) MiB pairs, then repeats
+    the last one."""
+    it = iter(values)
+    last = [None]
+
+    def snapshot():
+        last[0] = next(it, last[0])
+        pss, vram = last[0]
+        return _Snap(pss * bench.MiB, None if vram is None else vram * bench.MiB)
+
+    return snapshot
+
+
+class _FakeWhisper(_FakeBatch):
+    def __init__(self, device="cuda", reason=None):
+        super().__init__()
+        self.device, self.compute_type = "auto", "auto"
+        self._ran_on, self.fallback_reason = device, reason
+
+    def load_model(self):
+        self.device = self._ran_on
+        self.compute_type = "float16" if self._ran_on == "cuda" else "int8"
+
+
+class TestMemoryColumns:
+    """GPU mode, host PSS and VRAM (MCC-207)."""
+
+    def test_sampler_keeps_peaks(self):
+        sampler = bench.MemorySampler(_scripted([(100, 0), (900, 2000), (300, 1500)]),
+                                      interval=3600)
+        for _ in range(3):
+            sampler.sample()
+        assert sampler.peak_pss == 900 * bench.MiB
+        assert sampler.peak_vram == 2000 * bench.MiB
+
+    def test_sampler_tolerates_unknown_values(self):
+        sampler = bench.MemorySampler(lambda: _Snap(None, None), interval=3600)
+        with sampler:
+            pass
+        assert sampler.peak_pss is None and sampler.peak_vram is None
+
+    def test_idle_and_peak_memory_are_recorded(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda config: _FakeWhisper())
+        # Sampler start, idle reading after load, then the timed runs and
+        # the after-use reading (and the final sample) see the last value.
+        snap = _scripted([(200, 0), (450, 2300), (700, 2600)])
+        result = bench.benchmark_model("whisper", "large-v3-turbo", [_clip()], 1,
+                                       None, device="cuda", snapshot=snap)
+        assert result.error is None
+        assert (result.device, result.compute_type) == ("cuda", "float16")
+        assert result.idle_pss_mb == 450 and result.idle_vram_mb == 2300
+        assert result.peak_pss_mb == 700 and result.peak_vram_mb == 2600
+        assert result.used_pss_mb == 700 and result.used_vram_mb == 2600
+
+    def test_gpu_row_that_fell_back_is_skipped(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(
+            transcriber_module, "create_transcriber",
+            lambda config: _FakeWhisper(device="cpu", reason="not enough free VRAM"))
+        result = bench.benchmark_model("whisper", "m", [_clip()], 1, None,
+                                       device="cuda",
+                                       snapshot=lambda: _Snap(1, None))
+        assert result.error == ("RuntimeError: fell back to the CPU "
+                                "(not enough free VRAM)")
+        assert result.clips == []
+
+    def test_whisper_config_carries_the_device(self):
+        cfg = bench.benchmark_config("whisper", "distil-small.en", "cuda", 2)
+        assert cfg["stt"]["whisper"] == {"model": "distil-small.en",
+                                         "device": "cuda", "compute_type": "auto"}
+        assert cfg["stt"]["cpu_threads"] == 2
+        cfg = bench.benchmark_config("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu",
+                                     None)
+        assert "whisper" not in cfg["stt"]
+
+    def test_plan_runs_only_whisper_on_the_gpu(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(transcriber_module, "installed_engines",
+                            lambda: ["parakeet", "whisper"])
+        plan, skipped = bench._model_plan(
+            "parakeet,whisper", "nemo-parakeet-tdt-0.6b-v2,distil-small.en",
+            ("cpu", "cuda"), gpu_check=lambda: (True, ""))
+        assert plan == [
+            ("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu"),
+            ("whisper", "distil-small.en", "cpu"),
+            ("whisper", "distil-small.en", "cuda"),
+        ]
+        assert skipped == []
+
+        plan, _ = bench._model_plan(
+            "parakeet,whisper", "nemo-parakeet-tdt-0.6b-v2,distil-small.en",
+            ("cuda",), gpu_check=lambda: (True, ""))
+        assert plan == [("whisper", "distil-small.en", "cuda")]
+
+    def test_no_gpu_skips_gpu_rows_with_the_reason(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(transcriber_module, "installed_engines",
+                            lambda: ["whisper"])
+        plan, skipped = bench._model_plan(
+            "whisper", "distil-small.en", ("cpu", "cuda"),
+            gpu_check=lambda: (False, "no usable GPU (no GPU found)"))
+        assert plan == [("whisper", "distil-small.en", "cpu")]
+        assert [(r.device, r.error) for r in skipped] == [
+            ("cuda", "no usable GPU (no GPU found)")]
+
+    def test_cpu_only_run_never_probes_the_gpu(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(transcriber_module, "installed_engines",
+                            lambda: ["whisper"])
+
+        def boom():
+            raise AssertionError("GPU probed on a CPU-only run")
+
+        plan, _ = bench._model_plan("whisper", "distil-small.en", gpu_check=boom)
+        assert plan == [("whisper", "distil-small.en", "cpu")]
+
+    def test_device_option_parsing(self):
+        assert bench._devices("cpu") == ("cpu",)
+        assert bench._devices("cpu, cuda,cpu") == ("cpu", "cuda")
+        with pytest.raises(bench.argparse.ArgumentTypeError):
+            bench._devices("rocm")
+        with pytest.raises(bench.argparse.ArgumentTypeError):
+            bench._devices(",")
+
+    def test_table_and_json_carry_the_memory_columns(self):
+        r = bench.ModelResult("whisper", "large-v3-turbo", device="cuda",
+                              compute_type="float16", load_s=1.8, peak_rss_mb=340,
+                              peak_pss_mb=320, idle_pss_mb=301, idle_vram_mb=2287,
+                              used_pss_mb=1018, peak_vram_mb=2400)
+        r.clips.append(bench.ClipResult("five.wav", 210, 0.04, "Hi.", None))
+        gpu_skip = bench.ModelResult("whisper", "distil-small.en", device="cuda",
+                                     error="no usable GPU")
+        table = bench.format_table([r, gpu_skip])
+        header = table.splitlines()[0]
+        for column in ("peak PSS MB", "idle PSS MB", "used PSS MB", "peak VRAM MB",
+                       "device"):
+            assert column in header
+        assert "cuda float16" in table and "2400" in table and "301" in table
+        assert "1018" in table
+        assert "SKIPPED: no usable GPU" in table
+
+        data = bench.json.loads(bench.results_json([r], [_clip()]))
+        row = data["results"][0]
+        assert row["peak_vram_mb"] == 2400 and row["idle_pss_mb"] == 301
+        assert data["clips"] == [{"name": "c", "seconds": 1.0}]
+
+
+class TestSoak:
+    """--soak N: memory growth over repeated dictations (MCC-209)."""
+
+    def test_batch_soak_records_before_and_after(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        made = []
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda c: made.append(_FakeBatch()) or made[-1])
+        # Memory follows the work done, not the call order: the sampler
+        # thread reads it at arbitrary times.
+        def snap():
+            done = made[0].batch_calls if made else 0
+            return _Snap((306 if done >= 54 else 300) * bench.MiB, 0)
+
+        result = bench.benchmark_model("parakeet", "m", [_clip(), _clip()], 1, None,
+                                       snapshot=snap, soak=50)
+        assert result.error is None and result.soak_runs == 50
+        assert made[0].batch_calls == 2 * 2 + 50  # warm-up+run per clip, soak
+        assert (result.soak_before_pss_mb, result.soak_after_pss_mb) == (300, 306)
+        assert bench.soak_growth(300, 306) == pytest.approx(0.02)
+
+    def test_live_soak_streams_every_dictation(self, fake_engine):
+        made = fake_engine(_FakeLive)
+        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 1, None,
+                                       snapshot=lambda: _Snap(1, None), soak=5)
+        assert result.error is None and result.soak_runs == 5
+        assert made[0].finalizes == 2 + 5  # warm-up + 1 timed + 5 soak
+
+    def test_soak_table_flags_growth_over_5_percent(self):
+        ok = bench.ModelResult("sherpa", "kroko", soak_runs=50,
+                               soak_before_pss_mb=180, soak_after_pss_mb=182)
+        leaky = bench.ModelResult("parakeet", "v2", soak_runs=50,
+                                  soak_before_pss_mb=1000, soak_after_pss_mb=1100)
+        table = bench.format_soak_table([ok, leaky,
+                                         bench.ModelResult("x", "y", error="no")])
+        assert "+1.1%" in table and "+10.0%  OVER 5%" in table
+        assert "x" not in table.split()
+        assert bench.format_soak_table([bench.ModelResult("a", "b")]) == ""
+
+    def test_growth_is_unknown_without_a_baseline(self):
+        assert bench.soak_growth(None, 5) is None
+        assert bench.soak_growth(0, 5) is None
