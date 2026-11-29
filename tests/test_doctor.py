@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from verbal_code import doctor, gpu
+from verbal_code import doctor, gpu, memstats
 
 
 def _report(backend: str, vendor: str = "amd") -> gpu.GpuReport:
@@ -30,6 +30,7 @@ def _report(backend: str, vendor: str = "amd") -> gpu.GpuReport:
 
 def _run(config=None, **kwargs) -> tuple[int, str]:
     out = io.StringIO()
+    kwargs.setdefault("find_app", lambda: [])
     code = doctor.run_doctor(config or {}, out=out, env={}, **kwargs)
     return code, out.getvalue()
 
@@ -126,11 +127,60 @@ def test_env_vars_are_listed():
     out = io.StringIO()
     doctor.run_doctor({}, out=out, env={"HIP_VISIBLE_DEVICES": "1"},
                       report=_report("cpu", "none"), probe=NO_DEVICE,
-                      flavor=("pypi", "4.9.1"), marker="cpu")
+                      flavor=("pypi", "4.9.1"), marker="cpu",
+                      find_app=lambda: [])
     text = out.getvalue()
     assert "HIP_VISIBLE_DEVICES" in text and "1" in text
     for name in doctor.GPU_ENV_VARS:
         assert name in text
+
+
+class TestRunningApp:
+    """The running app's own memory (MCC-205)."""
+
+    def test_not_running(self):
+        code, out = _run(report=_report("rocm"), probe=OK,
+                         flavor=("rocm", "4.9.1"), marker="rocm")
+        assert "not running" in out
+        assert code == 0
+
+    def test_prints_rss_pss_and_vram(self):
+        snap = memstats.MemorySnapshot(rss=300 * 2**20, pss=275 * 2**20,
+                                       vram=2287 * 2**20)
+        code, out = _run(report=_report("rocm"), probe=OK,
+                         flavor=("rocm", "4.9.1"), marker="rocm",
+                         find_app=lambda: [4242], measure=lambda pid: snap)
+        assert "pid 4242" in out
+        assert "Host RSS" in out and "300 MiB" in out
+        assert "Host PSS" in out and "275 MiB" in out
+        assert "Process VRAM" in out and "2287 MiB" in out
+        assert code == 0
+
+    def test_unreadable_values_print_unknown(self):
+        code, out = _run(report=_report("rocm"), probe=OK,
+                         flavor=("rocm", "4.9.1"), marker="rocm",
+                         find_app=lambda: [7],
+                         measure=lambda pid: memstats.MemorySnapshot())
+        assert out.count("unknown") >= 3
+        assert code == 0
+
+    def test_failures_never_change_the_exit_code(self):
+        def boom(*args):
+            raise RuntimeError("no /proc")
+
+        for kwargs in ({"find_app": boom}, {"find_app": lambda: [7], "measure": boom}):
+            code, out = _run(report=_report("rocm"), probe=OK,
+                             flavor=("rocm", "4.9.1"), marker="rocm", **kwargs)
+            assert code == 0 and "Verdict: GPU OK" in out
+            assert "unknown" in out
+
+    def test_no_gpu_shows_host_memory_only(self):
+        snap = memstats.MemorySnapshot(rss=1, pss=1, vram=0)
+        _, out = _run(report=_report("cpu", "none"), probe=NO_DEVICE,
+                      flavor=("pypi", "4.9.1"), marker="cpu",
+                      find_app=lambda: [7], measure=lambda pid: snap)
+        assert "Host PSS" in out
+        assert "Process VRAM" not in out
 
 
 @pytest.mark.parametrize(

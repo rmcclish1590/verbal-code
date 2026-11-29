@@ -431,12 +431,32 @@ def _gpu_engines(config: dict) -> frozenset[str]:
     return frozenset({"whisper"})
 
 
-def _unload_quietly(transcriber: object) -> None:
-    """Release a transcriber's model; a failure here must not fail a switch."""
+def _unload_quietly(
+    transcriber: object, selection: tuple[str, str] | None = None
+) -> None:
+    """Release a transcriber's model; a failure here must not fail a switch.
+    With ``selection`` (engine, model), log the memory left afterwards."""
     try:
         transcriber.unload_model()  # type: ignore[attr-defined]
     except Exception as exc:  # noqa: BLE001 — best-effort memory release
         logger.warning("Could not unload transcriber: %s", exc)
+    if selection is not None:
+        log_memory("after unload", selection, transcriber)
+
+
+def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> None:
+    """One INFO line with this process's host PSS and VRAM after a model
+    load or unload (MCC-205). Metadata only, never transcript content."""
+    from verbal_code import memstats
+
+    engine, model = selection
+    device = getattr(transcriber, "device", None)
+    if device not in ("cuda", "cpu"):
+        device = "cpu"  # only Whisper resolves a device; the rest are CPU-only
+    logger.info(
+        "Memory %s: engine=%s model=%s device=%s %s",
+        event, engine, model, device, memstats.snapshot().describe(),
+    )
 
 
 class VerbalCode:
@@ -599,8 +619,11 @@ class VerbalCode:
 
     def start(self) -> None:
         """Load the model, start subsystems, and print the ready banner."""
+        from verbal_code.transcriber import current_selection
+
         logger.info("Loading transcription model...")
         self.transcriber.load_model()
+        log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
         self._report_gpu_fallback()
@@ -686,7 +709,11 @@ class VerbalCode:
         """Load the requested engine/model, swap it in, and persist the choice."""
         import copy
 
-        from verbal_code.transcriber import apply_selection, create_transcriber
+        from verbal_code.transcriber import (
+            apply_selection,
+            create_transcriber,
+            current_selection,
+        )
 
         if self._recording:
             self.tray.notify(
@@ -703,11 +730,14 @@ class VerbalCode:
             new_config = copy.deepcopy(self.config)
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
+            selection = (engine, model)
             try:
                 transcriber.load_model()
             except Exception:
-                _unload_quietly(transcriber)  # free whatever loaded before failing
+                # Free whatever loaded before failing.
+                _unload_quietly(transcriber, selection)
                 raise
+            log_memory("after load", selection, transcriber)
             # Commit under the dictation lock: a dictation started while the
             # model was loading must finish on the transcriber it began with,
             # never have the engine swapped out mid-session (MCC-44). That
@@ -717,6 +747,7 @@ class VerbalCode:
                 busy = self._recording or self._processing
                 if not busy:
                     previous = self.transcriber
+                    previous_selection = current_selection(self.config)
                     apply_selection(self.config, engine, model)
                     self.transcriber = transcriber
                     self._live_injection = (
@@ -730,7 +761,7 @@ class VerbalCode:
                     engine,
                     model,
                 )
-                _unload_quietly(transcriber)
+                _unload_quietly(transcriber, selection)
                 self.tray.set_state(
                     self._TrayState.LISTENING
                     if self._recording
@@ -743,7 +774,7 @@ class VerbalCode:
                 return
             # The outgoing model stayed loaded until now as the fallback for
             # a failed or cancelled switch; nothing can be using it anymore.
-            _unload_quietly(previous)
+            _unload_quietly(previous, previous_selection)
             self._save_stt_selection(engine, model)
             self.tray.set_model(engine, model)
             self.tray.set_state(self._TrayState.IDLE)

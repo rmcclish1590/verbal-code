@@ -295,7 +295,12 @@ used/total), the ROCm/CUDA runtime status, each ROCm library the GPU build
 loads (ok, missing with its package, or not in the loader cache) with the
 commands to fix it, the installed CTranslate2 build
 against the one the install recorded, the GPU count CTranslate2 sees, the
-relevant environment variables and the device Whisper will use. Its last
+relevant environment variables and the device Whisper will use. Under
+**Running app** it finds your running Verbal Code and prints its own host
+memory (RSS and PSS) and, on a GPU machine, the VRAM it holds. It prints
+"not running" when the app isn't started and "unknown" for any figure it
+can't read. Per-process VRAM comes from the DRM `fdinfo` entries under
+`/proc/<pid>/fdinfo` on AMD, and from `nvidia-smi` on NVIDIA. Its last
 line is `GPU OK`, `CPU (no GPU)` or `CPU (GPU problem: …, fix: …)`, and it
 exits 1 when an installed GPU backend isn't working. The app's log also
 has one line per start, e.g.
@@ -528,6 +533,16 @@ live-streaming engine (sherpa or vosk and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
 inject logs no latency line.
+
+Startup, every model load and every unload also log one memory line: the
+engine, model and device, and the process's host PSS, RSS and VRAM. Use it
+to see where memory goes, for example when switching models from the tray:
+
+```
+2026-11-29 09:48:36,695 [INFO] verbal_code: Memory at startup: engine=whisper model=large-v3-turbo device=cuda pss=301 MiB rss=316 MiB vram=2287 MiB
+```
+
+A figure that can't be read shows as `unknown`.
 
 What you say is never written to the log by default, only character counts.
 `log_transcripts: true` logs the text itself; leave it off unless you are
