@@ -434,3 +434,54 @@ class TestGpuRequired:
                                          {"gpu_required": True, "device": "auto"}])
     def test_valid_or_missing_loads(self, whisper):
         validate_config({"stt": {"engine": "whisper", "whisper": whisper}})
+
+
+class TestOnnxOptions:
+    """stt.onnx.cpu_mem_arena / mem_pattern (MCC-211)."""
+
+    @pytest.mark.parametrize("onnx", [{"cpu_mem_arena": "no"}, {"mem_pattern": 0},
+                                      "off"])
+    def test_non_boolean_exits(self, onnx, caplog):
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config({"stt": {"engine": "whisper", "onnx": onnx}})
+        assert "stt.onnx" in caplog.text
+
+    @pytest.mark.parametrize("onnx", [None, {}, {"cpu_mem_arena": False},
+                                      {"cpu_mem_arena": True, "mem_pattern": False}])
+    def test_valid_or_missing_loads(self, onnx):
+        cfg = {"stt": {"engine": "whisper"}}
+        if onnx is not None:
+            cfg["stt"]["onnx"] = onnx
+        validate_config(cfg)
+
+
+class TestRocmHipblaslt:
+    """stt.whisper.rocm_hipblaslt (MCC-211): opt-in rocBLAS without hipBLASLt."""
+
+    def test_false_exports_the_variable(self):
+        from verbal_code.app import apply_ct2_environment
+
+        env: dict = {}
+        apply_ct2_environment({"stt": {"whisper": {"rocm_hipblaslt": False}}}, env)
+        assert env == {"ROCBLAS_USE_HIPBLASLT": "0"}
+
+    @pytest.mark.parametrize("whisper", [{}, {"rocm_hipblaslt": True}])
+    def test_default_and_true_leave_it_alone(self, whisper):
+        from verbal_code.app import apply_ct2_environment
+
+        env: dict = {}
+        apply_ct2_environment({"stt": {"whisper": whisper}}, env)
+        assert "ROCBLAS_USE_HIPBLASLT" not in env
+
+    def test_exported_value_wins(self):
+        from verbal_code.app import apply_ct2_environment
+
+        env = {"ROCBLAS_USE_HIPBLASLT": "1"}
+        apply_ct2_environment({"stt": {"whisper": {"rocm_hipblaslt": False}}}, env)
+        assert env == {"ROCBLAS_USE_HIPBLASLT": "1"}
+
+    def test_non_boolean_exits(self, caplog):
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config({"stt": {"engine": "whisper",
+                                     "whisper": {"rocm_hipblaslt": "no"}}})
+        assert "rocm_hipblaslt" in caplog.text
