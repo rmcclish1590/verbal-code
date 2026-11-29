@@ -752,6 +752,9 @@ class VerbalCode:
 
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
+        # Set by the streaming thread when the engine raised; reported by
+        # _finish_live_dictation.
+        self._stream_failure: Exception | None = None
         # Live injection needs stream text the engine will never revise;
         # engines with revisable partials (Whisper) keep streaming log-only
         # and rely on batch transcription at release.
@@ -886,6 +889,10 @@ class VerbalCode:
             )
             return
         if not self._model_switch_lock.acquire(blocking=False):
+            # Another switch, or an idle release (MCC-208), holds the lock.
+            self.tray.notify(
+                "Verbal Code", "The model is busy changing; try again in a moment"
+            )
             return
         try:
             self.tray.set_state(self._TrayState.PROCESSING)
@@ -1074,6 +1081,7 @@ class VerbalCode:
             # nothing but debug logs, so the batch pass on release covers
             # them instead (MCC-42).
             if self._live_injection:
+                self._stream_failure = None
                 self._stream_stop.clear()
                 self._stream_thread = threading.Thread(
                     target=self._streaming_loop, daemon=True
@@ -1113,15 +1121,21 @@ class VerbalCode:
             if self._stream_stop.is_set():
                 break
         self._model_ready.wait()
-        while not self._stream_stop.is_set():
-            chunk = self.capture.get_chunk(timeout=0.1)
-            if chunk is None:
-                continue
-            self._emit_stream_text(chunk)
-        # Chunks captured before the stop request may still be queued; feed
-        # them through so the end of the dictation isn't lost.
-        for chunk in self.capture.get_all_chunks():
-            self._emit_stream_text(chunk)
+        try:
+            while not self._stream_stop.is_set():
+                chunk = self.capture.get_chunk(timeout=0.1)
+                if chunk is None:
+                    continue
+                self._emit_stream_text(chunk)
+            # Chunks captured before the stop request may still be queued;
+            # feed them through so the end of the dictation isn't lost.
+            for chunk in self.capture.get_all_chunks():
+                self._emit_stream_text(chunk)
+        except Exception as exc:  # noqa: BLE001 — reported on release
+            # An engine that can't load or decode (a failed reload after an
+            # idle release, MCC-208) must fail the dictation visibly rather
+            # than kill this thread and leave an empty "success" (MCC-39).
+            self._stream_failure = exc
 
     def _emit_stream_text(self, chunk: object) -> None:
         for text in self.transcriber.transcribe_stream(chunk):  # type: ignore[arg-type]
@@ -1212,6 +1226,12 @@ class VerbalCode:
         Returns True when the cycle completed (with or without a tail to
         inject), False on failure — the caller uses this for the latency log.
         """
+        if self._stream_failure is not None:
+            logger.error("Live transcription failed: %s", self._stream_failure)
+            self._stream_failure = None
+            self.tray.set_state(self._TrayState.ERROR)
+            self.tray.notify("Verbal Code", "Live transcription failed — check logs")
+            return False
         try:
             tail = self.transcriber.stream_finalize()
         except Exception as exc:
@@ -1334,17 +1354,21 @@ class VerbalCode:
             self._arm_idle_timer()  # a switch is running; it re-arms anyway
             return
         try:
-            with self._dictation_lock:
-                if self._recording or self._processing or self._released:
-                    return
-                self._released = True
-                self._model_ready.clear()
-                transcriber = self.transcriber
+            # _lifecycle_lock before _dictation_lock (the switch's order), and
+            # held through the unload: a hotkey press right after the check
+            # starts a reload that waits here, so it can't load first and
+            # then have its fresh model unloaded under it.
             with self._lifecycle_lock:
+                with self._dictation_lock:
+                    if self._recording or self._processing or self._released:
+                        return
+                    self._released = True
+                    self._model_ready.clear()
+                    transcriber = self.transcriber
                 logger.info("No dictation for %.0fs; releasing the model",
                             self._idle_release_seconds)
                 _unload_quietly(transcriber, current_selection(self.config))
-            self.tray.set_device("released")
+                self.tray.set_device("released")
         finally:
             self._model_switch_lock.release()
 
@@ -1379,7 +1403,12 @@ class VerbalCode:
             self._report_gpu_required(failure)
             return
         if failure is not None:
+            # The dictation in progress fails on its own path (a batch
+            # engine's lazy load, or the live stream); this says why.
             logger.error("Reloading the model failed: %s", failure)
+            self.tray.set_device("none")
+            self.tray.notify("Verbal Code",
+                             f"Reloading the model failed: {failure} — check logs")
             return
         logger.info("Model reloaded in %.2fs", time.monotonic() - t0)
         log_memory("after reload", current_selection(self.config), transcriber)

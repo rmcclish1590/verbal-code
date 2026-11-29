@@ -123,6 +123,7 @@ def _make_app(audio, transcriber, live=False):
     app._record_start = 0.0
     app._stream_thread = None
     app._stream_stop = threading.Event()
+    app._stream_failure = None
     app._live_injection = live
     app._streaming_enabled = live
     app._trim_silence_enabled = True
