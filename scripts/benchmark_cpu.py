@@ -7,11 +7,14 @@ own subprocess, so peak RSS is per model and an engine that is missing, fails
 to load, or crashes is reported and skipped instead of aborting the run.
 
 Memory (MCC-207): peak RSS, peak host PSS and peak process VRAM are sampled
-through the whole run; idle PSS/VRAM are read once the model has loaded and
-warmed up, before any timed transcription. ``--device cuda`` (or
-``cpu,cuda``) also runs Whisper on the GPU; the other engines are CPU-only
-and run only when ``cpu`` is among the devices. A GPU row whose model fell
-back to the CPU is reported as skipped, never as a GPU result.
+through the whole run. Idle PSS/VRAM are read twice: once the model has
+loaded and warmed up, and again after the timed runs ("after use"), which is
+what a running app sits at between dictations: the first real GPU decode
+makes the ROCm/CUDA stack allocate ~650 MB of host memory it keeps.
+``--device cuda`` (or ``cpu,cuda``) also runs Whisper on the GPU; the other
+engines are CPU-only and run only when ``cpu`` is among the devices. A GPU
+row whose model fell back to the CPU is reported as skipped, never as a GPU
+result.
 
 Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
@@ -101,6 +104,8 @@ class ModelResult:
     peak_pss_mb: float | None = None
     idle_pss_mb: float | None = None  # after load and warm-up, before timing
     idle_vram_mb: float | None = None
+    used_pss_mb: float | None = None  # idle again after the timed runs
+    used_vram_mb: float | None = None
     peak_vram_mb: float | None = None
     clips: list[ClipResult] = field(default_factory=list)
     error: str | None = None
@@ -323,6 +328,8 @@ def benchmark_model(
                 latency_ms, rtf, text = timer(transcriber, clip, runs)
                 wer = word_error_rate(clip.reference, text) if clip.reference else None
                 result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer))
+            used = _settle_snapshot(sampler)
+            result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
     except Exception as exc:  # noqa: BLE001 — report and move on
         result.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
         logging.debug("%s", traceback.format_exc())
@@ -368,7 +375,8 @@ def run_isolated(
 
 HEADER = (
     "engine", "model", "device", "mode", "load s", "clip", "latency ms", "RTF",
-    "peak RSS MB", "peak PSS MB", "idle PSS MB", "peak VRAM MB", "WER", "text",
+    "peak RSS MB", "peak PSS MB", "idle PSS MB", "used PSS MB", "peak VRAM MB",
+    "WER", "text",
 )
 
 
@@ -387,7 +395,7 @@ def format_table(results: list[ModelResult]) -> str:
     for r in results:
         mode = "live" if r.live else "batch"
         if r.error:
-            rows.append((r.engine, r.model, r.device) + ("-",) * 10
+            rows.append((r.engine, r.model, r.device) + ("-",) * (len(HEADER) - 4)
                         + (f"SKIPPED: {r.error}",))
             continue
         for i, c in enumerate(r.clips):
@@ -405,6 +413,7 @@ def format_table(results: list[ModelResult]) -> str:
                 _num(r.peak_rss_mb) if first else "",
                 _num(r.peak_pss_mb) if first else "",
                 _num(r.idle_pss_mb) if first else "",
+                _num(r.used_pss_mb) if first else "",
                 _num(r.peak_vram_mb) if first else "",
                 f"{c.wer:.1%}" if c.wer is not None else "-",
                 text,

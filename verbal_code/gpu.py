@@ -72,10 +72,11 @@ GPU_CAPABLE_ENGINES = frozenset({"whisper"})
 
 # The Whisper model a GPU install defaults to (MCC-210), from the MCC-207
 # baseline: large-v3-turbo and distil-large-v3.5 both had 0% WER on the
-# clips and latencies within 8% (350/472 vs 330/428 ms on 3.8/15.4 s clips;
-# Parakeet on CPU 174/463 ms). large-v3-turbo stays the default because it
-# is multilingual; it peaks at ~2.8 GiB VRAM. A card with less than 4 GiB
-# free gets distil-small.en (~1.3 GiB peak).
+# clips; distil-large-v3.5 was 13-19% faster (304/415 vs 362/469 ms on
+# 3.8/15.4 s clips; Parakeet on CPU 174/483 ms) and is English-only.
+# large-v3-turbo stays the default because it is multilingual; it peaks at
+# ~2.8 GiB VRAM. A card with less than 4 GiB free gets distil-small.en
+# (~1.3 GiB peak).
 GPU_WHISPER_MODEL = "large-v3-turbo"
 GPU_WHISPER_SMALL_MODEL = "distil-small.en"
 GPU_WHISPER_LARGE_MIN_FREE = 4 * 1024 ** 3

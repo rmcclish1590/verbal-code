@@ -184,9 +184,10 @@ working GPU backend (AMD with ROCm 7.2+, or NVIDIA), and the second one
 otherwise. The template config ships the second.
 
 ```yaml
-# GPU: the model and inference live in VRAM, so the app idles at ~300 MB of
-# RAM instead of ~1.1 GB with Parakeet (benchmark below). Use
-# distil-small.en instead on a card with less than 4 GB of VRAM free.
+# GPU: the model and inference live in VRAM, so the app uses ~1 GB of RAM
+# instead of ~1.4 GB with Parakeet, and transcription doesn't load the CPU
+# (benchmark below). Use distil-small.en instead on a card with less than
+# 4 GB of VRAM free.
 stt:
   engine: "whisper"
   whisper:
@@ -297,10 +298,11 @@ run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
 install (MCC-210). It offers `large-v3-turbo` when the card has 4 GB of VRAM
 or more free, and `distil-small.en` otherwise. On the RX 9060 XT
 `large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
-without errors and within 8% of each other's latency (350/472 ms against
-330/428 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/463 ms). The
+without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against
+362/469 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/483 ms). The
 installer keeps `large-v3-turbo` because it also handles languages other than
-English (see [Benchmarking engines](#benchmarking-engines)). An existing
+English; pick `distil-large-v3.5` from the tray for English-only speed (see
+[Benchmarking engines](#benchmarking-engines)). An existing
 install keeps its engine; the tray's Model menu marks every model "(GPU)" or
 "(CPU)".
 
@@ -730,32 +732,40 @@ first use.
 **Baseline** (MCC-207). Measured on a Ryzen 5 5600G with an RX 9060 XT 16 GB
 (ROCm 7.2), 3 timed runs per clip. The clips are the 3.8 s JFK sample that
 ships with the sherpa Kroko model and a 15.4 s espeak-ng dictation. Latency is
-the median for the 3.8 s / 15.4 s clip. Memory is in MB.
+the median for the 3.8 s / 15.4 s clip. Memory is in MB. *Idle* is read after
+load and warm-up, *used* after the timed runs: that is what a running app
+sits at between dictations.
 
-| Engine / model | Device | Load s | Latency ms | Peak PSS | Idle PSS | Idle VRAM | Peak VRAM | WER |
-|---|---|---|---|---|---|---|---|---|
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` (current default) | CPU INT8 | 2.3 | 174 / 463 | 1353 | 1152 | 0 | 0 | 0% / 0% |
-| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 60 / 67 | 181 | 158 | 0 | 0 | 0% / 7% |
-| Whisper `distil-small.en` | GPU float16 | 0.9 | 138 / 224 | 1039 | 313 | 936 | 1326 | 0% / 0% |
-| Whisper `distil-large-v3.5` | GPU float16 | 2.3 | 330 / 428 | 1663 | 295 | 2133 | 2675 | 0% / 0% |
-| Whisper `large-v3-turbo` | GPU float16 | 2.5 | 350 / 472 | 1763 | 296 | 2287 | 2845 | 0% / 0% |
-| Whisper `distil-small.en` | CPU int8 | 1.0 | 1181 / 1367 | 563 | 360 | 0 | 0 | 0% / 0% |
+| Engine / model | Device | Load s | Latency ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
+|---|---|---|---|---|---|---|---|---|---|
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` (current default) | CPU INT8 | 2.3 | 174 / 483 | 1364 | 1163 | 1364 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 67 / 65 | 180 | 157 | 180 | 0 | 0 | 0% / 7% |
+| Whisper `distil-small.en` | GPU float16 | 0.9 | 144 / 224 | 1027 | 316 | 1027 | 1274 | 1326 | 0% / 0% |
+| Whisper `distil-large-v3.5` | GPU float16 | 2.3 | 304 / 415 | 1637 | 298 | 1017 | 2589 | 2675 | 0% / 0% |
+| Whisper `large-v3-turbo` | GPU float16 | 2.1 | 362 / 469 | 1743 | 299 | 1017 | 2759 | 2845 | 0% / 0% |
+| Whisper `distil-small.en` | CPU int8 | 0.9 | 1173 / 1367 | 564 | 362 | 461 | 0 | 0 | 0% / 0% |
 
 What it shows:
 
-- **On the GPU, Whisper's idle host memory is about 300 MB**, a quarter of
-  Parakeet's 1150 MB, because the weights live in VRAM. The host peak during
-  load is higher (1.0–1.8 GB): CTranslate2 reads the weights into RAM before
-  copying them to the card, and frees them right after.
+- **On the GPU the weights live in VRAM, but the GPU runtime costs host
+  RAM.** A GPU Whisper model idles at ~300 MB until its first real
+  transcription. That transcription makes the ROCm stack allocate about
+  650 MB of host memory, which it keeps, so a running app sits at about
+  1 GB whichever model it uses. Parakeet sits at 1.36 GB. The memory is
+  stable after that first dictation (it doesn't grow), and it is what the
+  host-RAM tuning work (MCC-211) targets. The host peak during load
+  (1.0–1.7 GB) is CTranslate2 reading the weights into RAM before copying
+  them to the card.
 - **The HIP runtime costs about 620 MiB of VRAM** on top of the weights
-  (idle VRAM minus the float16 weights), and decoding at `batch_size: 8` adds
-  another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
+  (idle VRAM minus the float16 weights), and decoding at `batch_size: 8`
+  adds another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
 - **GPU Whisper latency is close to Parakeet's on CPU.** `distil-small.en`
-  is faster than Parakeet, and the large models are within about 2x on short
+  is faster than Parakeet. The large models are within about 2x on short
   clips and about the same on 15 s clips. Whisper on CPU is 3–7x slower.
+- **sherpa is the lightest engine** at 180 MB, on CPU only.
 - A released GPU model doesn't return all its memory: with
-  `large-v3-turbo` unloaded, host PSS falls only from 296 to 274 MB (after
-  `malloc_trim`) and 343 MiB of VRAM stays allocated to the HIP context.
+  `large-v3-turbo` unloaded, 343 MiB of VRAM stays allocated to the HIP
+  context and the runtime stays mapped.
 
 ## Requirements
 

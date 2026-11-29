@@ -238,8 +238,8 @@ class TestMemoryColumns:
 
         monkeypatch.setattr(transcriber_module, "create_transcriber",
                             lambda config: _FakeWhisper())
-        # Sampler start, idle reading after load, then whatever the timed
-        # runs and the final sample see.
+        # Sampler start, idle reading after load, then the timed runs and
+        # the after-use reading (and the final sample) see the last value.
         snap = _scripted([(200, 0), (450, 2300), (700, 2600)])
         result = bench.benchmark_model("whisper", "large-v3-turbo", [_clip()], 1,
                                        None, device="cuda", snapshot=snap)
@@ -247,6 +247,7 @@ class TestMemoryColumns:
         assert (result.device, result.compute_type) == ("cuda", "float16")
         assert result.idle_pss_mb == 450 and result.idle_vram_mb == 2300
         assert result.peak_pss_mb == 700 and result.peak_vram_mb == 2600
+        assert result.used_pss_mb == 700 and result.used_vram_mb == 2600
 
     def test_gpu_row_that_fell_back_is_skipped(self, monkeypatch):
         import verbal_code.transcriber as transcriber_module
@@ -326,15 +327,17 @@ class TestMemoryColumns:
         r = bench.ModelResult("whisper", "large-v3-turbo", device="cuda",
                               compute_type="float16", load_s=1.8, peak_rss_mb=340,
                               peak_pss_mb=320, idle_pss_mb=301, idle_vram_mb=2287,
-                              peak_vram_mb=2400)
+                              used_pss_mb=1018, peak_vram_mb=2400)
         r.clips.append(bench.ClipResult("five.wav", 210, 0.04, "Hi.", None))
         gpu_skip = bench.ModelResult("whisper", "distil-small.en", device="cuda",
                                      error="no usable GPU")
         table = bench.format_table([r, gpu_skip])
         header = table.splitlines()[0]
-        for column in ("peak PSS MB", "idle PSS MB", "peak VRAM MB", "device"):
+        for column in ("peak PSS MB", "idle PSS MB", "used PSS MB", "peak VRAM MB",
+                       "device"):
             assert column in header
         assert "cuda float16" in table and "2400" in table and "301" in table
+        assert "1018" in table
         assert "SKIPPED: no usable GPU" in table
 
         data = bench.json.loads(bench.results_json([r], [_clip()]))
