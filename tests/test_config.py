@@ -411,3 +411,26 @@ class TestCt2Allocator:
 
 def test_allocator_does_not_leak_between_tests():
     assert os.environ.get("CT2_CUDA_ALLOCATOR") != "cuda_malloc_async"
+
+
+class TestGpuRequired:
+    """stt.whisper.gpu_required (MCC-206)."""
+
+    @pytest.mark.parametrize("value", ["yes", 1, None, "true"])
+    def test_non_boolean_exits(self, value, caplog):
+        cfg = {"stt": {"engine": "whisper", "whisper": {"gpu_required": value}}}
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config(cfg)
+        assert "stt.whisper.gpu_required must be true or false" in caplog.text
+
+    def test_contradicting_cpu_device_exits(self, caplog):
+        cfg = {"stt": {"engine": "whisper",
+                       "whisper": {"gpu_required": True, "device": "cpu"}}}
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config(cfg)
+        assert "device" in caplog.text
+
+    @pytest.mark.parametrize("whisper", [{}, {"gpu_required": False},
+                                         {"gpu_required": True, "device": "auto"}])
+    def test_valid_or_missing_loads(self, whisper):
+        validate_config({"stt": {"engine": "whisper", "whisper": whisper}})

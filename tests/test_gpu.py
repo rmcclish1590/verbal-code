@@ -538,3 +538,41 @@ class TestRuntimeReport:
         monkeypatch.setattr(gpu, "detect", lambda **k: gpu.GpuReport())
         config = {"stt": {"engine": "whisper", "whisper": {"device": device}}}
         assert gpu.runtime_report(config) is not None
+
+
+class TestFreeVram:
+    """gpu.free_vram: the cheap re-read behind the Whisper GPU retry (MCC-206)."""
+
+    def test_amd_reads_two_sysfs_files(self, tmp_path):
+        base = tmp_path / "bus/pci/devices/0000:12:00.0"
+        base.mkdir(parents=True)
+        (base / "mem_info_vram_total").write_text(str(16 * 1024**3))
+        (base / "mem_info_vram_used").write_text(str(3 * 1024**3))
+        device = gpu.GpuDevice("amd", "RX", "1002:7590", pci_address="0000:12:00.0")
+        assert gpu.free_vram(device, sysfs_root=str(tmp_path)) == 13 * 1024**3
+
+    def test_amd_unreadable_is_none(self, tmp_path):
+        device = gpu.GpuDevice("amd", "RX", "1002:7590", pci_address="0000:99:00.0")
+        assert gpu.free_vram(device, sysfs_root=str(tmp_path)) is None
+
+    def test_nvidia_queries_one_device(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0, stdout="8192, 2048\n", stderr="")
+
+        device = gpu.GpuDevice("nvidia", "RTX", "10de:2684", index=1)
+        free = gpu.free_vram(device, run=run, which=lambda n: "/usr/bin/" + n)
+        assert free == 6144 * 1024**2
+        assert calls[0][0][-2:] == ["-i", "1"]
+        assert calls[0][1]["timeout"] <= 5
+
+    def test_nvidia_failure_or_missing_tool_is_none(self):
+        device = gpu.GpuDevice("nvidia", "RTX", "10de:2684", index=0)
+
+        def bad(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="garbage\n", stderr="")
+
+        assert gpu.free_vram(device, run=bad, which=lambda n: n) is None
+        assert gpu.free_vram(device, which=lambda n: None) is None

@@ -38,6 +38,9 @@ class _FakeTray:
     def notify(self, title, msg):
         pass
 
+    def set_device(self, device):
+        self.device = device
+
     def set_model(self, engine, model):
         self.model = (engine, model)
 
@@ -74,7 +77,7 @@ def _make_app(config_path, config):
     app._live_injection = False
     app._model_switch_lock = threading.Lock()
     app._dictation_lock = threading.Lock()
-    app._gpu_fallback_notified = False
+    app._gpu_retry_lock = threading.Lock()
     app.transcriber = _FakeTranscriber()
     return app
 

@@ -671,6 +671,40 @@ def _detect_nvidia(
 
 # ── Public entry point ──
 
+def free_vram(
+    device: GpuDevice,
+    sysfs_root: str = "/sys",
+    run: RunFn = subprocess.run,
+    which: Callable[[str], str | None] = shutil.which,
+) -> int | None:
+    """Free VRAM on a device detection already found, re-read now: two
+    sysfs files on AMD, one ``nvidia-smi`` query on NVIDIA. Much cheaper
+    than :func:`detect` (no rocminfo, no library walk), so the Whisper
+    engine can re-check after every dictation (MCC-206). None when unknown."""
+    try:
+        if device.vendor == "amd" and device.pci_address:
+            base = os.path.join(sysfs_root, "bus/pci/devices", device.pci_address)
+            total = _read_int(os.path.join(base, "mem_info_vram_total"))
+            used = _read_int(os.path.join(base, "mem_info_vram_used"))
+        elif device.vendor == "nvidia" and device.index is not None:
+            smi = which("nvidia-smi")
+            result = smi and _probe(run, [
+                smi, "--query-gpu=memory.total,memory.used",
+                "--format=csv,noheader,nounits", "-i", str(device.index),
+            ])
+            if not result or result.returncode != 0:
+                return None
+            cols = [c.strip() for c in result.stdout.strip().split(",")]
+            total, used = (int(float(c)) * 1024 * 1024 for c in cols[:2])
+        else:
+            return None
+    except (ValueError, TypeError, OSError):
+        return None
+    if total is None or used is None:
+        return None
+    return max(total - used, 0)
+
+
 def detect(
     sysfs_root: str = "/sys",
     run: RunFn = subprocess.run,

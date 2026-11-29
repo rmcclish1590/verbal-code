@@ -47,9 +47,16 @@ stt:
     model: "distil-small.en"
     # auto: the GPU when CTranslate2 can use one (NVIDIA CUDA or AMD ROCm),
     # else CPU. "cuda" insists on the GPU (use "cuda" on AMD/ROCm too);
-    # "cpu" never touches it. Any GPU problem falls back to CPU and logs why;
-    # `verbal-code --doctor` explains it.
+    # "cpu" never touches it. Any GPU problem falls back to CPU, logs why and
+    # shows one tray notification naming the cause; the tray's status line
+    # always says "on GPU" or "on CPU". When the cause was too little free
+    # VRAM (another app such as Ollama holds it), Whisper tries the GPU again
+    # after each dictation. `verbal-code --doctor` explains any fallback.
     device: "auto"
+    # true: never fall back to the CPU. A GPU problem leaves no model loaded,
+    # puts the tray in the error state with the reason, and the next
+    # dictation tries the GPU again. Needs device "auto" or "cuda".
+    gpu_required: false
     # auto: float16 on GPU (fast), int8 on CPU. An explicit value (int8,
     # int8_float16, float16, float32, ...) is always used as given; int8 on a
     # GPU works but is slower than float16.

@@ -340,17 +340,26 @@ the GPU work.
 **Config.** `device: "cuda"` is the name for the GPU on **AMD/ROCm too**.
 `auto` (the default) uses the GPU when there is one and the CPU otherwise.
 `cuda` insists on the GPU: if it can't be used, Whisper still falls back to
-CPU so dictation works, but it logs an error and shows a tray notification.
+CPU so dictation works, but it logs an error. **To never run on the CPU,**
+set `gpu_required: true` (with `device` `auto` or `cuda`): a GPU problem then
+loads no CPU model at all, the tray goes to the error state with the reason,
+and the next dictation tries the GPU again.
 `compute_type: auto` picks float16 on GPU (fastest) and int8 on CPU; an
 explicit value is always used as given, so an older config's `int8` stays
 int8 on the GPU (works, slower). `device_index` picks a GPU when there are
 several. **To force the CPU,** set `device: "cpu"`.
 
-**When something goes wrong** Whisper falls back to CPU and logs one line
-saying why: the GPU failed to load or warm up, it ran out of memory during
+**When something goes wrong** Whisper falls back to CPU, logs one line
+saying why, and shows one tray notification naming the cause, under
+`device: auto` too (MCC-206). A machine with no GPU at all stays silent.
+The causes: the GPU failed to load or warm up, it ran out of memory during
 a dictation (that dictation is retried on CPU, then the session stays on
-CPU), or not enough VRAM is free. Run `verbal-code --doctor` for the
-details.
+CPU), or not enough VRAM is free. The tray menu's status line always shows
+where the model runs ("on GPU" or "on CPU"). When the cause was too little
+free VRAM, Whisper re-checks after each dictation, which costs two sysfs
+reads, and moves back to the GPU once there is room ("Whisper is back on
+the GPU"). There's no need to restart. Any other cause keeps the session on
+CPU. Run `verbal-code --doctor` for the details.
 
 - *Not enough free GPU memory:* another GPU app is holding VRAM, often
   Ollama, which keeps models loaded for a while. Free it with
