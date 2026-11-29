@@ -298,10 +298,11 @@ run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
 install (MCC-210). It offers `large-v3-turbo` when the card has 4 GB of VRAM
 or more free, and `distil-small.en` otherwise. On the RX 9060 XT
 `large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
-without errors and within 8% of each other's latency (350/472 ms against
-330/428 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/463 ms). The
+without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against
+362/469 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/483 ms). The
 installer keeps `large-v3-turbo` because it also handles languages other than
-English (see [Benchmarking engines](#benchmarking-engines)). An existing
+English; pick `distil-large-v3.5` from the tray for English-only speed (see
+[Benchmarking engines](#benchmarking-engines)). An existing
 install keeps its engine; the tray's Model menu marks every model "(GPU)" or
 "(CPU)".
 
