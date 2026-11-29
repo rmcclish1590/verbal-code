@@ -56,7 +56,7 @@ Transcribed text is whatever the user speaks — treat it like a password. Never
 - **Before any commit, rebuild the install and uninstall scripts** — see the next section. Tests never exercise them, so they drift silently.
 - Update `CHANGELOG.md` (Keep a Changelog, `[Unreleased]` section) with every user-visible change, referencing the MCC issue.
 - Leave PRs for the user to merge unless they ask you to merge. For dependent issues, stack each branch on the previous one. To merge a squash-merged stack, record every branch tip first, then per PR `git rebase --onto origin/main <old-parent-tip> <branch>`, run the tests, force-push, retarget with `gh api -X PATCH "repos/{owner}/{repo}/pulls/N" -f base=main` (`gh pr edit --base` fails here on a Projects-classic GraphQL error), and `gh pr merge N --squash`.
-- `specs/` are historical slice documents, not current requirements. `docs/sherpa-onnx-evaluation.md` is the MCC-21 evaluation that led to the sherpa engine (MCC-121).
+- `specs/` are historical slice documents, not current requirements. `docs/sherpa-onnx-evaluation.md` is the MCC-21 evaluation that led to the sherpa engine (MCC-121). `docs/parakeet-migraphx-spike.md` is the MCC-212 no-go for Parakeet on AMD GPUs (MCC-213 cancelled). Re-run it before adding any Parakeet GPU path.
 
 ## Install and uninstall scripts
 

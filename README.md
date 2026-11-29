@@ -217,7 +217,11 @@ stt:
 ```
 
 Only Whisper can use the GPU. Parakeet, sherpa, Moonshine and Vosk always run
-on the CPU and in system RAM, and the tray's Model menu marks every model
+on the CPU and in system RAM. For Parakeet on AMD GPUs this was tested and
+rejected: ONNX Runtime's MIGraphX provider loads on an RX 9060 XT, but it fails
+on varying dictation lengths and is slower and uses more RAM than INT8 on the
+CPU (see [docs/parakeet-migraphx-spike.md](docs/parakeet-migraphx-spike.md)).
+The tray's Model menu marks every model
 "(GPU)" or "(CPU)" to match. If you have a working GPU but a CPU-only engine
 selected, `verbal-code --doctor` ends with the command to switch, and the tray
 says so once (it never changes your config by itself). An existing install

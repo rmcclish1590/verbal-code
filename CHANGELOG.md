@@ -12,6 +12,12 @@ below as MCC-NN).
 
 ### Added
 
+- `docs/parakeet-migraphx-spike.md`: Parakeet on an AMD GPU through ONNX
+  Runtime's MIGraphX provider was tested and rejected (MCC-212). The
+  provider loads on an RX 9060 XT, but dictations of varying length fail,
+  and it is slower and uses 2.5–3.7x the RAM of INT8 on the CPU. Parakeet
+  stays CPU-only; Whisper is the GPU engine on AMD.
+
 - Memory options (MCC-211):
   - `stt.onnx.cpu_mem_arena` and `stt.onnx.mem_pattern` set Parakeet's
     onnxruntime session options. Both default to on, as measured.
