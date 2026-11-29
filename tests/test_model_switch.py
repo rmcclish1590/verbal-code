@@ -136,3 +136,39 @@ class TestModelSwitch:
 
         assert app.transcriber is old
         assert any("Finish" in n for n in app.tray.notifications)
+
+
+class TestMemoryLogging:
+    """Every model load and unload logs host PSS and VRAM (MCC-205)."""
+
+    def test_switch_logs_load_and_unload(self, tmp_path, monkeypatch, caplog):
+        caplog.set_level("INFO", logger="verbal_code")
+        app = _make_app(tmp_path, monkeypatch=monkeypatch)
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+        lines = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("Memory ")]
+        assert lines[0].startswith(
+            "Memory after load: engine=parakeet model=nemo-parakeet-tdt-0.6b-v2 "
+            "device=cpu pss=")
+        assert lines[1].startswith(
+            "Memory after unload: engine=whisper model=distil-small.en")
+        assert all("vram=" in line for line in lines)
+
+    def test_failed_load_logs_the_unload(self, tmp_path, monkeypatch, caplog):
+        caplog.set_level("INFO", logger="verbal_code")
+        app = _make_app(tmp_path, fail_load=True, monkeypatch=monkeypatch)
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+        lines = [r.getMessage() for r in caplog.records
+                 if r.getMessage().startswith("Memory ")]
+        assert [line.split(":")[0] for line in lines] == ["Memory after unload"]
+
+    def test_whisper_reports_its_resolved_device(self, caplog):
+        from verbal_code.app import log_memory
+
+        caplog.set_level("INFO", logger="verbal_code")
+
+        class Whisper:
+            device = "cuda"
+
+        log_memory("at startup", ("whisper", "large-v3-turbo"), Whisper())
+        assert "device=cuda" in caplog.records[-1].getMessage()

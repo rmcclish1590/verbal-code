@@ -12,6 +12,14 @@ below as MCC-NN).
 
 ### Added
 
+- Memory reporting (MCC-205). `verbal-code --doctor` has a **Running app**
+  section with the running app's host RSS, PSS and its own VRAM, or "not
+  running". The log gets one INFO line at startup and after every model
+  load and unload, with engine, model, device, host PSS/RSS and process
+  VRAM. VRAM comes from DRM `fdinfo` on AMD and `nvidia-smi` on NVIDIA. An
+  unreadable figure shows as "unknown" and never changes the doctor's exit
+  code.
+
 - Uninstalling asks whether to keep your dictionary (MCC-200). In a
   terminal, `./uninstall.sh` shows the dictionary's path and entry count
   and asks keep or delete. Enter keeps it. A delete has to be confirmed by

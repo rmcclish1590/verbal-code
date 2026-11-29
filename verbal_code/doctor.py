@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from verbal_code import __version__, gpu
+from verbal_code import __version__, gpu, memstats
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -162,6 +162,8 @@ def run_doctor(
     flavor: tuple[str, str | None] | None = None,
     marker: str | None | object = _UNSET,
     env: dict[str, str] | None = None,
+    find_app: Callable[[], list[int]] = memstats.find_app_pids,
+    measure: Callable[[int], memstats.MemorySnapshot] = memstats.snapshot,
 ) -> int:
     """Print the report and return the exit code (R9.5)."""
     out = out or sys.stdout
@@ -205,6 +207,8 @@ def run_doctor(
         line("Fix", report.fix)
     line("Recommended backend", report.recommended_backend)
 
+    _print_app_memory(line, out, find_app, measure, show_vram=bool(report.devices))
+
     print("\nCTranslate2", file=out)
     line("Backend marker", marker or "none (installed before GPU support)")
     line("Installed build", flavor_name + (f" {flavor_version}"
@@ -234,6 +238,36 @@ def run_doctor(
     result = verdict(report, marker, flavor_name, probe)
     print(f"\nVerdict: {result.text}", file=out)
     return result.exit_code
+
+
+def _print_app_memory(
+    line: Callable[[str, object], None],
+    out: TextIO,
+    find_app: Callable[[], list[int]],
+    measure: Callable[[int], memstats.MemorySnapshot],
+    show_vram: bool,
+) -> None:
+    """The running app's own host RAM and VRAM (MCC-205). Informational:
+    a failure here prints "unknown" and never changes the exit code."""
+    print("\nRunning app", file=out)
+    try:
+        pids = find_app()
+    except Exception:  # noqa: BLE001 — memory reporting must never fail --doctor
+        line("Process", "unknown (could not list processes)")
+        return
+    if not pids:
+        line("Process", "not running")
+        return
+    for pid in pids:
+        try:
+            snap = measure(pid)
+        except Exception:  # noqa: BLE001
+            snap = memstats.MemorySnapshot()
+        line("Process", f"pid {pid}")
+        line("  Host RSS", memstats.format_bytes(snap.rss))
+        line("  Host PSS", memstats.format_bytes(snap.pss))
+        if show_vram:
+            line("  Process VRAM", memstats.format_bytes(snap.vram))
 
 
 def _ask(question: str, ask: Callable[[str], str]) -> bool:
