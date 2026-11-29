@@ -237,7 +237,24 @@ def run_doctor(
 
     result = verdict(report, marker, flavor_name, probe)
     print(f"\nVerdict: {result.text}", file=out)
+    suggestion = gpu_suggestion(config, report, result)
+    if suggestion:
+        print(f"Suggestion: {suggestion}", file=out)
     return result.exit_code
+
+
+def gpu_suggestion(config: dict, report: gpu.GpuReport, result: Verdict) -> str | None:
+    """With a working GPU and a CPU-only engine selected, the switch to
+    suggest (MCC-210). Existing installs are never changed silently, so this
+    only says how; it never alters the exit code."""
+    engine = (config.get("stt") or {}).get("engine", "whisper")
+    if not result.gpu_ok or engine in gpu.GPU_CAPABLE_ENGINES:
+        return None
+    model = gpu.gpu_whisper_model(report) or gpu.GPU_WHISPER_MODEL
+    return (f"the {engine} engine runs on the CPU only, but your GPU can run "
+            f"Whisper. To switch: verbal-code --set-model whisper {model} "
+            "--whisper-gpu (or pick a model marked (GPU) in the tray's "
+            "Model menu)")
 
 
 def _print_app_memory(

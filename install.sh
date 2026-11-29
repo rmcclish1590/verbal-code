@@ -132,31 +132,47 @@ fi
 
 # ── Speech model ──
 # Download the model now so the first dictation doesn't wait on it (MCC-130).
-# A fresh install defaults to Parakeet v2; on a re-run, Enter keeps whatever
-# the config already selects. A skipped or failed download happens on the
-# app's first start instead.
+# A fresh install defaults to Whisper on the GPU when a GPU backend is in
+# place (option 7, MCC-210), else to Parakeet v2 on the CPU; on a re-run,
+# Enter keeps whatever the config already selects. A skipped or failed
+# download happens on the app's first start instead.
 CURRENT_MODEL=$("$PYTHON" -c 'import sys
 from verbal_code.app import load_config
 from verbal_code.transcriber import current_selection
 print(*current_selection(load_config(sys.argv[1])))' "$CONFIG_DIR/config.yaml")
-if [ "$CONFIG_CREATED" = true ]; then
-    MODEL_DEFAULT=1
-else
-    MODEL_DEFAULT=5
+HAVE_GPU=false
+if [ "$CT2_BACKEND" = rocm ] || [ "$CT2_BACKEND" = cuda ]; then
+    HAVE_GPU=true
 fi
+GPU_WHISPER_MODEL=${GPU_WHISPER_MODEL:-distil-small.en}
+if [ "$GPU_WHISPER_MODEL" = large-v3-turbo ]; then
+    GPU_MODEL_NOTE="most accurate, multilingual (~1.6 GB)"
+else
+    GPU_MODEL_NOTE="fast English (~330 MB)"
+fi
+if [ "$CONFIG_CREATED" != true ]; then
+    MODEL_DEFAULT=5
+elif [ "$HAVE_GPU" = true ]; then
+    MODEL_DEFAULT=7
+else
+    MODEL_DEFAULT=1
+fi
+PARAKEET_NOTE="~660 MB"
+[ "$HAVE_GPU" = true ] || PARAKEET_NOTE="~660 MB, recommended"
 
 echo ""
 info "Choose the speech-to-text model to download now:"
-echo "  1) Parakeet TDT 0.6B v2  - English, most accurate (~660 MB, recommended)"
+echo "  1) Parakeet TDT 0.6B v2  - English, most accurate on the CPU ($PARAKEET_NOTE)"
 echo "  2) Parakeet TDT 0.6B v3  - English + 24 European languages (~670 MB)"
 echo "  3) Parakeet TDT-CTC 110M - English, featherweight for slower CPUs (~140 MB)"
 echo "  4) Another engine or model (sherpa-onnx live streaming, whisper, ...)"
 echo "  5) Keep the current selection ($CURRENT_MODEL)"
 echo "  6) Skip the download (it happens on the app's first start)"
-# Appended, so 1-6 keep their meaning for piped installs (MCC-197). The
-# default stays Parakeet (on CPU) either way.
-if [ "$CT2_BACKEND" = rocm ] || [ "$CT2_BACKEND" = cuda ]; then
-    echo "  7) Whisper distil-small.en on your GPU ($CT2_BACKEND) - fast English (~330 MB)"
+# Appended, so 1-6 keep their meaning for piped installs (MCC-197). With a
+# GPU it is the fresh-install default: the model's weights and inference
+# then live in VRAM instead of system RAM (MCC-210).
+if [ "$HAVE_GPU" = true ]; then
+    echo "  7) Whisper $GPU_WHISPER_MODEL on your GPU ($CT2_BACKEND) - $GPU_MODEL_NOTE, recommended"
 fi
 echo ""
 # `|| true`: a piped install (e.g. `echo 1 | ./install.sh`) hits EOF here
@@ -191,8 +207,8 @@ case "$MODEL_CHOICE" in
     5) ;;
     6) DOWNLOAD=false ;;
     7)
-        if [ "$CT2_BACKEND" = rocm ] || [ "$CT2_BACKEND" = cuda ]; then
-            MODEL_ARGS=(--set-model whisper distil-small.en --whisper-gpu)
+        if [ "$HAVE_GPU" = true ]; then
+            MODEL_ARGS=(--set-model whisper "$GPU_WHISPER_MODEL" --whisper-gpu)
         else
             warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
         fi

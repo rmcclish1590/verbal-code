@@ -137,7 +137,8 @@ class TestAmd:
         assert report.chosen.vram_free == 15 * 1024**3
         assert not report.needs_ld_library_path
         assert report.machine_line("cp312") == (
-            "backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0"
+            "backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0 "
+            "whisper_model=large-v3-turbo"
         )
 
     def test_dgpu_after_igpu_is_chosen_with_its_hip_index(self, amd):
@@ -185,7 +186,7 @@ class TestAmd:
                                    "/opt/rocm/lib/libhiprand.so.1"})
         assert report.recommended_backend == "rocm"
         assert report.needs_ld_library_path
-        assert report.machine_line("cp312").endswith("ld_path=1")
+        assert " ld_path=1 " in report.machine_line("cp312") + " "
 
     def test_hip_runtime_without_hipblas_hiprand_means_cpu(self, amd):
         """ryan-dev's case: rocm-hip-runtime alone, no hipblas/hiprand."""

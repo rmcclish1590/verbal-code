@@ -135,6 +135,38 @@ def test_env_vars_are_listed():
         assert name in text
 
 
+class TestGpuSuggestion:
+    """A CPU-only engine on a working GPU gets a switch suggestion (MCC-210)."""
+
+    def _doctor(self, config, report=None, probe=OK, flavor=("rocm", "4.9.1")):
+        return _run(config, report=report or _report("rocm"), probe=probe,
+                    flavor=flavor, marker="rocm")
+
+    def test_parakeet_on_a_working_gpu_gets_the_command(self):
+        code, out = self._doctor({"stt": {"engine": "parakeet"}})
+        assert code == 0
+        line = next(ln for ln in out.splitlines() if ln.startswith("Suggestion:"))
+        assert "parakeet engine runs on the CPU only" in line
+        assert "verbal-code --set-model whisper large-v3-turbo --whisper-gpu" in line
+
+    def test_small_free_vram_suggests_the_small_model(self):
+        report = _report("rocm")
+        report.chosen.vram_used = report.chosen.vram_total - 2 * 1024**3
+        _, out = self._doctor({"stt": {"engine": "sherpa"}}, report=report)
+        assert "--set-model whisper distil-small.en --whisper-gpu" in out
+
+    def test_whisper_selected_gets_no_suggestion(self):
+        _, out = self._doctor({"stt": {"engine": "whisper"}})
+        assert "Suggestion:" not in out
+
+    def test_no_working_gpu_gets_no_suggestion(self):
+        _, out = self._doctor({"stt": {"engine": "parakeet"}}, probe=NO_DEVICE)
+        assert "Suggestion:" not in out
+        _, out = _run({"stt": {"engine": "parakeet"}}, report=_report("cpu", "none"),
+                      probe=NO_DEVICE, flavor=("pypi", "4.9.1"), marker="cpu")
+        assert "Suggestion:" not in out
+
+
 class TestRunningApp:
     """The running app's own memory (MCC-205)."""
 

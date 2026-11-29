@@ -111,7 +111,8 @@ class SystemTray:
         self._on_model_selected = on_model_selected
         self._model_menu = model_menu or []
         self._current_model = current_model
-        # Engines whose models run on the GPU here: labelled "(GPU)".
+        # Engines whose models run on the GPU here are labelled "(GPU)",
+        # every other entry "(CPU)" (MCC-210).
         self._gpu_engines = gpu_engines
         self._indicator: Any = None
         self._status_item: Any = None
@@ -248,7 +249,7 @@ class SystemTray:
 
     def _model_item_label(self, engine: str, model: str) -> str:
         prefix = "✓ " if (engine, model) == self._current_model else "   "
-        suffix = " (GPU)" if engine in self._gpu_engines else ""
+        suffix = " (GPU)" if engine in self._gpu_engines else " (CPU)"
         return f"{prefix}{engine}: {model}{suffix}"
 
     def set_model(self, engine: str, model: str) -> None:
