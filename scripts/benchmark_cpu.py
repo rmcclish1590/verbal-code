@@ -6,6 +6,13 @@ more WAV clips and prints a comparison table.  Each engine/model runs in its
 own subprocess, so peak RSS is per model and an engine that is missing, fails
 to load, or crashes is reported and skipped instead of aborting the run.
 
+Memory (MCC-207): peak RSS, peak host PSS and peak process VRAM are sampled
+through the whole run; idle PSS/VRAM are read once the model has loaded and
+warmed up, before any timed transcription. ``--device cuda`` (or
+``cpu,cuda``) also runs Whisper on the GPU; the other engines are CPU-only
+and run only when ``cpu`` is among the devices. A GPU row whose model fell
+back to the CPU is reported as skipped, never as a GPU result.
+
 Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
 the clip in capture-sized chunks like a real dictation; ``latency`` is then
@@ -24,11 +31,17 @@ Examples::
     # Just two engines:
     python scripts/benchmark_cpu.py --wav five.wav --engines parakeet,whisper
 
+    # Whisper on the GPU and the CPU, raw numbers saved as JSON:
+    python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
+        --device cpu,cuda --json results.json
+
 A ``<clip>.txt`` file next to a WAV is used as its reference automatically.
 Models download on first use, so the first run of a model is slow.
 """
 
 import argparse
+import dataclasses
+import json
 import logging
 import multiprocessing as mp
 import os
@@ -36,6 +49,7 @@ import re
 import resource
 import statistics
 import sys
+import threading
 import time
 import traceback
 import wave
@@ -48,6 +62,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 1024  # AudioCapture's default chunk size
 RECORD_SECONDS = (5, 15)
+DEVICES = ("cpu", "cuda")
+GPU_ENGINES = frozenset({"whisper"})  # engines that can run on "cuda"
+SAMPLE_INTERVAL_S = 0.05  # memory sampler period
+SETTLE_S = 0.5  # pause before the idle-memory reading
+MiB = 1024 * 1024
 
 
 @dataclass
@@ -74,9 +93,15 @@ class ClipResult:
 class ModelResult:
     engine: str
     model: str
+    device: str = "cpu"
+    compute_type: str | None = None  # Whisper only: what actually ran
     live: bool = False
     load_s: float | None = None
     peak_rss_mb: float | None = None
+    peak_pss_mb: float | None = None
+    idle_pss_mb: float | None = None  # after load and warm-up, before timing
+    idle_vram_mb: float | None = None
+    peak_vram_mb: float | None = None
     clips: list[ClipResult] = field(default_factory=list)
     error: str | None = None
 
@@ -162,6 +187,49 @@ def _peak_rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
+def _mb(value: int | None) -> float | None:
+    return None if value is None else value / MiB
+
+
+class MemorySampler:
+    """Polls this process's host PSS and VRAM on a thread and keeps the
+    peaks. ``snapshot`` is injectable so tests need no /proc or GPU."""
+
+    def __init__(self, snapshot=None, interval: float = SAMPLE_INTERVAL_S):
+        if snapshot is None:
+            from verbal_code.memstats import snapshot
+        self._snapshot = snapshot
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.peak_pss: int | None = None
+        self.peak_vram: int | None = None
+
+    def sample(self):
+        snap = self._snapshot()
+        if snap.pss is not None:
+            self.peak_pss = max(self.peak_pss or 0, snap.pss)
+        if snap.vram is not None:
+            self.peak_vram = max(self.peak_vram or 0, snap.vram)
+        return snap
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self.sample()
+
+
 def _time_batch(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
     transcriber.transcribe_batch(clip.audio)  # untimed warm-up pass
     times, text = [], ""
@@ -194,33 +262,73 @@ def _time_live(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
     return finalize * 1000, rtf, text
 
 
+def benchmark_config(
+    engine: str, model: str, device: str, cpu_threads: int | None
+) -> dict:
+    """The app config one benchmark row runs with."""
+    from verbal_code.transcriber import apply_selection
+
+    config: dict = {"audio": {"sample_rate": SAMPLE_RATE}, "stt": {}}
+    if cpu_threads:
+        config["stt"]["cpu_threads"] = cpu_threads
+    apply_selection(config, engine, model)
+    if engine == "whisper":
+        # compute_type auto: float16 on the GPU, int8 on the CPU.
+        config["stt"]["whisper"].update(device=device, compute_type="auto")
+    return config
+
+
+def _settle_snapshot(sampler: MemorySampler):
+    """Idle memory after load: collect garbage, let allocator threads
+    settle, then read once."""
+    import gc
+
+    gc.collect()
+    time.sleep(SETTLE_S)
+    return sampler.sample()
+
+
 def benchmark_model(
-    engine: str, model: str, clips: list[Clip], runs: int, cpu_threads: int | None
+    engine: str,
+    model: str,
+    clips: list[Clip],
+    runs: int,
+    cpu_threads: int | None,
+    device: str = "cpu",
+    snapshot=None,
 ) -> ModelResult:
-    from verbal_code.transcriber import apply_selection, create_transcriber
+    from verbal_code.transcriber import create_transcriber
 
-    result = ModelResult(engine, model)
+    result = ModelResult(engine, model, device=device)
+    sampler = MemorySampler(snapshot)
     try:
-        config: dict = {"audio": {"sample_rate": SAMPLE_RATE}, "stt": {}}
-        if cpu_threads:
-            config["stt"]["cpu_threads"] = cpu_threads
-        apply_selection(config, engine, model)
-        transcriber = create_transcriber(config)
-        result.live = transcriber.supports_live_streaming
+        with sampler:
+            transcriber = create_transcriber(
+                benchmark_config(engine, model, device, cpu_threads))
+            result.live = transcriber.supports_live_streaming
 
-        t0 = time.perf_counter()
-        transcriber.load_model()
-        result.load_s = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            transcriber.load_model()
+            result.load_s = time.perf_counter() - t0
+            ran_on = getattr(transcriber, "device", "cpu")
+            result.compute_type = getattr(transcriber, "compute_type", None)
+            if device == "cuda" and ran_on != "cuda":
+                reason = getattr(transcriber, "fallback_reason", None) or "unknown"
+                raise RuntimeError(f"fell back to the CPU ({reason})")
+            idle = _settle_snapshot(sampler)
+            result.idle_pss_mb, result.idle_vram_mb = _mb(idle.pss), _mb(idle.vram)
 
-        timer = _time_live if result.live else _time_batch
-        for clip in clips:
-            latency_ms, rtf, text = timer(transcriber, clip, runs)
-            wer = word_error_rate(clip.reference, text) if clip.reference else None
-            result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer))
+            timer = _time_live if result.live else _time_batch
+            for clip in clips:
+                latency_ms, rtf, text = timer(transcriber, clip, runs)
+                wer = word_error_rate(clip.reference, text) if clip.reference else None
+                result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer))
     except Exception as exc:  # noqa: BLE001 — report and move on
         result.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
         logging.debug("%s", traceback.format_exc())
     result.peak_rss_mb = _peak_rss_mb()
+    result.peak_pss_mb = _mb(sampler.peak_pss)
+    result.peak_vram_mb = _mb(sampler.peak_vram)
     return result
 
 
@@ -230,20 +338,25 @@ def _child(queue, *args) -> None:
 
 
 def run_isolated(
-    engine: str, model: str, clips: list[Clip], runs: int, cpu_threads: int | None
+    engine: str,
+    model: str,
+    clips: list[Clip],
+    runs: int,
+    cpu_threads: int | None,
+    device: str = "cpu",
 ) -> ModelResult:
-    """Benchmark one model in a fresh process (true per-model peak RSS;
+    """Benchmark one model in a fresh process (true per-model peak memory;
     a crash in native code can't take the whole run down)."""
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     proc = ctx.Process(
-        target=_child, args=(queue, engine, model, clips, runs, cpu_threads)
+        target=_child, args=(queue, engine, model, clips, runs, cpu_threads, device)
     )
     proc.start()
     try:
         result = queue.get()
     except Exception as exc:  # noqa: BLE001
-        result = ModelResult(engine, model, error=f"no result: {exc}")
+        result = ModelResult(engine, model, device=device, error=f"no result: {exc}")
     proc.join()
     if proc.exitcode not in (0, None) and result.error is None and not result.clips:
         result.error = f"process exited with code {proc.exitcode}"
@@ -253,62 +366,130 @@ def run_isolated(
 # --- Report ---------------------------------------------------------------
 
 
+HEADER = (
+    "engine", "model", "device", "mode", "load s", "clip", "latency ms", "RTF",
+    "peak RSS MB", "peak PSS MB", "idle PSS MB", "peak VRAM MB", "WER", "text",
+)
+
+
+def _num(value: float | None) -> str:
+    return "-" if value is None else f"{value:.0f}"
+
+
+def _device_label(r: ModelResult) -> str:
+    if r.compute_type and r.engine == "whisper":
+        return f"{r.device} {r.compute_type}"
+    return r.device
+
+
 def format_table(results: list[ModelResult]) -> str:
-    header = (
-        "engine", "model", "mode", "load s", "clip", "latency ms", "RTF",
-        "peak MB", "WER", "text",
-    )
     rows: list[tuple[str, ...]] = []
     for r in results:
         mode = "live" if r.live else "batch"
         if r.error:
-            rows.append((r.engine, r.model, "-", "-", "-", "-", "-", "-", "-",
-                         f"SKIPPED: {r.error}"))
+            rows.append((r.engine, r.model, r.device) + ("-",) * 10
+                        + (f"SKIPPED: {r.error}",))
             continue
         for i, c in enumerate(r.clips):
+            first = i == 0
             text = c.text if len(c.text) <= 48 else c.text[:45] + "..."
             rows.append((
-                r.engine if i == 0 else "",
-                r.model if i == 0 else "",
-                mode if i == 0 else "",
-                f"{r.load_s:.1f}" if i == 0 and r.load_s is not None else "",
+                r.engine if first else "",
+                r.model if first else "",
+                _device_label(r) if first else "",
+                mode if first else "",
+                f"{r.load_s:.1f}" if first and r.load_s is not None else "",
                 c.clip,
                 f"{c.latency_ms:.0f}",
                 f"{c.rtf:.3f}",
-                f"{r.peak_rss_mb:.0f}" if i == 0 and r.peak_rss_mb else "",
+                _num(r.peak_rss_mb) if first else "",
+                _num(r.peak_pss_mb) if first else "",
+                _num(r.idle_pss_mb) if first else "",
+                _num(r.peak_vram_mb) if first else "",
                 f"{c.wer:.1%}" if c.wer is not None else "-",
                 text,
             ))
-    widths = [max(len(str(row[i])) for row in (header, *rows)) for i in range(10)]
+    n = len(HEADER)
+    widths = [max(len(str(row[i])) for row in (HEADER, *rows)) for i in range(n)]
     line = "  ".join
-    out = [line(h.ljust(w) for h, w in zip(header, widths, strict=True))]
+    out = [line(h.ljust(w) for h, w in zip(HEADER, widths, strict=True))]
     out.append(line("-" * w for w in widths))
     out += [line(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
     return "\n".join(out)
 
 
+def results_json(results: list[ModelResult], clips: list[Clip]) -> str:
+    """Every raw number, for the README table and later comparisons."""
+    return json.dumps({
+        "clips": [{"name": c.name, "seconds": round(c.seconds, 3)} for c in clips],
+        "results": [dataclasses.asdict(r) for r in results],
+    }, indent=2)
+
+
 # --- CLI ------------------------------------------------------------------
 
 
-def _model_plan(engines_arg: str | None, models_arg: str | None):
+def gpu_status() -> tuple[bool, str]:
+    """(usable, why not) for ``--device cuda`` rows. Detection only reads
+    sysfs and runs short probes; it imports no GPU library."""
+    from verbal_code import gpu
+
+    report = gpu.detect()
+    if report.recommended_backend == "cpu":
+        return False, f"no usable GPU ({report.runtime_detail})"
+    if report.recommended_backend == "rocm" and gpu.installed_ct2_flavor()[0] != "rocm":
+        return False, "the ROCm build of CTranslate2 is not installed"
+    if report.needs_ld_library_path and gpu.ROCM_LIB_DIR not in os.environ.get(
+            "LD_LIBRARY_PATH", ""):
+        # Children are spawned fresh, so they pick this up (like the launcher).
+        os.environ["LD_LIBRARY_PATH"] = gpu.ROCM_LIB_DIR + (
+            ":" + os.environ["LD_LIBRARY_PATH"]
+            if os.environ.get("LD_LIBRARY_PATH") else "")
+    return True, ""
+
+
+def _model_plan(
+    engines_arg: str | None,
+    models_arg: str | None,
+    devices: tuple[str, ...] = ("cpu",),
+    gpu_check=gpu_status,
+):
+    """[(engine, model, device)] to run, and ModelResults for what is skipped."""
     from verbal_code.transcriber import AVAILABLE_MODELS, installed_engines
 
     wanted = engines_arg.split(",") if engines_arg else list(AVAILABLE_MODELS)
     only_models = set(models_arg.split(",")) if models_arg else None
     installed = set(installed_engines())
+    gpu_ok, gpu_why = (gpu_check() if "cuda" in devices else (False, ""))
     plan, skipped = [], []
     for engine in wanted:
         if engine not in AVAILABLE_MODELS:
             skipped.append(ModelResult(engine, "-", error="unknown engine"))
             continue
+        engine_devices = [d for d in devices
+                          if d == "cpu" or engine in GPU_ENGINES]
         for model in AVAILABLE_MODELS[engine]:
             if only_models and model not in only_models:
                 continue
-            if engine not in installed:
-                skipped.append(ModelResult(engine, model, error="not installed"))
-            else:
-                plan.append((engine, model))
+            for device in engine_devices:
+                if engine not in installed:
+                    skipped.append(ModelResult(engine, model, device=device,
+                                               error="not installed"))
+                elif device == "cuda" and not gpu_ok:
+                    skipped.append(ModelResult(engine, model, device=device,
+                                               error=gpu_why))
+                else:
+                    plan.append((engine, model, device))
     return plan, skipped
+
+
+def _devices(value: str) -> tuple[str, ...]:
+    devices = tuple(dict.fromkeys(d.strip() for d in value.split(",") if d.strip()))
+    bad = [d for d in devices if d not in DEVICES]
+    if bad or not devices:
+        raise argparse.ArgumentTypeError(
+            f"devices are {', '.join(DEVICES)} (comma-separated), not {value!r}")
+    return devices
 
 
 def _load_clips(args) -> list[Clip]:
@@ -339,6 +520,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models", help="comma-separated models to restrict to")
     parser.add_argument("--runs", type=int, default=3, help="timed runs per clip")
     parser.add_argument("--cpu-threads", type=int, help="override stt.cpu_threads")
+    parser.add_argument(
+        "--device", type=_devices, default=("cpu",),
+        help="cpu, cuda, or cpu,cuda (default cpu). cuda runs Whisper on the "
+             "GPU (NVIDIA or ROCm); other engines are CPU-only",
+    )
+    parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
@@ -346,19 +533,29 @@ def main(argv: list[str] | None = None) -> int:
     if not args.wav and not args.record:
         parser.error("give at least one --wav, or --record")
     clips = _load_clips(args)
-    plan, results = _model_plan(args.engines, args.models)
+    plan, results = _model_plan(args.engines, args.models, args.device)
+    for r in results:
+        if r.device == "cuda" and r.error:
+            print(f"Skipping GPU rows: {r.error}")
+            break
 
     print(f"{os.cpu_count()} logical CPUs; clips: " + ", ".join(
         f"{c.name} ({c.seconds:.1f}s)" for c in clips
     ))
-    for engine, model in plan:
-        print(f"  benchmarking {engine} / {model} ...", flush=True)
-        results.append(run_isolated(engine, model, clips, args.runs, args.cpu_threads))
+    for engine, model, device in plan:
+        print(f"  benchmarking {engine} / {model} on {device} ...", flush=True)
+        results.append(run_isolated(engine, model, clips, args.runs,
+                                    args.cpu_threads, device))
 
-    order = {e: i for i, (e, _) in enumerate(plan)}
-    results.sort(key=lambda r: (r.error is not None, order.get(r.engine, 99)))
+    order = {key: i for i, key in enumerate(plan)}
+    results.sort(key=lambda r: (r.error is not None,
+                                order.get((r.engine, r.model, r.device), 99)))
     print()
     print(format_table(results))
+    if args.json:
+        with open(args.json, "w") as f:
+            f.write(results_json(results, clips) + "\n")
+        print(f"\nRaw results written to {args.json}")
     return 0
 
 

@@ -141,6 +141,13 @@ _DOCTOR_HINT = "Run 'verbal-code --doctor' for details."
 # activations and the batched beams. Rough on purpose; the pre-check only
 # has to catch a GPU that is clearly full (MCC-198). int8 halves the
 # weights, float32 doubles them.
+#
+# The overhead is measured (MCC-207, RX 9060 XT, ROCm 7.2, batch_size 8,
+# scripts/benchmark_cpu.py --device cuda). Peak process VRAM: distil-small.en
+# 1326 MiB, distil-large-v3.5 2675, large-v3-turbo 2845. The runtime context
+# alone is ~620 MiB (idle VRAM minus weights) and decoding adds 390-560 MiB,
+# so the old 400 MiB allowance undershot every model by 40-80%. 1250 MiB puts
+# all three estimates within 20% of the measured peak.
 _WHISPER_FP16_WEIGHTS_MIB: dict[str, int] = {
     "base.en": 150,
     "distil-small.en": 330,
@@ -149,7 +156,7 @@ _WHISPER_FP16_WEIGHTS_MIB: dict[str, int] = {
     "distil-large-v3.5": 1510,
     "large-v3-turbo": 1620,
 }
-_WHISPER_WORKING_MIB = 400
+_WHISPER_WORKING_MIB = 1250
 _UNKNOWN_MODEL_FP16_MIB = 1620
 
 

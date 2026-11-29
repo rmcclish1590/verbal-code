@@ -661,15 +661,26 @@ verbal-code --help               # Show all options
 ## Benchmarking engines
 
 `scripts/benchmark_cpu.py` compares every installed engine/model on your own
-hardware: cold-load time, latency, real-time factor (RTF), peak memory, and —
-given a reference transcript — word error rate.
+hardware: cold-load time, latency, real-time factor (RTF), memory (peak RSS,
+peak and idle host PSS, peak process VRAM), and, given a reference
+transcript, word error rate.
 
 ```bash
 VENV=~/.local/share/verbal-code/venv/bin
 $VENV/python scripts/benchmark_cpu.py --record                 # record a 5s + 15s clip
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --wav b.wav  # or use WAV files
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --engines parakeet,whisper
+$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines whisper \
+    --device cpu,cuda --json results.json                     # Whisper on CPU and GPU
 ```
+
+`--device` takes `cpu`, `cuda` or `cpu,cuda` (default `cpu`). `cuda` runs
+Whisper on the GPU (NVIDIA, or AMD through the ROCm build); the other engines
+are CPU-only and run when `cpu` is listed. Without a usable GPU the GPU rows
+are skipped with the reason, and a GPU row whose model fell back to the CPU
+is reported as skipped, never as a GPU result. Idle PSS is read after the
+model has loaded and warmed up; the peaks are sampled through load and every
+run. `--json` writes every raw number.
 
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
 engines latency is the transcription on release; for live engines (sherpa,
@@ -677,6 +688,36 @@ vosk) it is the final flush on release, and RTF covers all streaming compute.
 Each model runs in its own process, so memory is per model and an engine that
 isn't installed or fails to load is listed as skipped. Models download on
 first use.
+
+**Baseline** (MCC-207). Measured on a Ryzen 5 5600G with an RX 9060 XT 16 GB
+(ROCm 7.2), 3 timed runs per clip. The clips are the 3.8 s JFK sample that
+ships with the sherpa Kroko model and a 15.4 s espeak-ng dictation. Latency is
+the median for the 3.8 s / 15.4 s clip. Memory is in MB.
+
+| Engine / model | Device | Load s | Latency ms | Peak PSS | Idle PSS | Idle VRAM | Peak VRAM | WER |
+|---|---|---|---|---|---|---|---|---|
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` (current default) | CPU INT8 | 2.3 | 174 / 463 | 1353 | 1152 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 60 / 67 | 181 | 158 | 0 | 0 | 0% / 7% |
+| Whisper `distil-small.en` | GPU float16 | 0.9 | 138 / 224 | 1039 | 313 | 936 | 1326 | 0% / 0% |
+| Whisper `distil-large-v3.5` | GPU float16 | 2.3 | 330 / 428 | 1663 | 295 | 2133 | 2675 | 0% / 0% |
+| Whisper `large-v3-turbo` | GPU float16 | 2.5 | 350 / 472 | 1763 | 296 | 2287 | 2845 | 0% / 0% |
+| Whisper `distil-small.en` | CPU int8 | 1.0 | 1181 / 1367 | 563 | 360 | 0 | 0 | 0% / 0% |
+
+What it shows:
+
+- **On the GPU, Whisper's idle host memory is about 300 MB**, a quarter of
+  Parakeet's 1150 MB, because the weights live in VRAM. The host peak during
+  load is higher (1.0–1.8 GB): CTranslate2 reads the weights into RAM before
+  copying them to the card, and frees them right after.
+- **The HIP runtime costs about 620 MiB of VRAM** on top of the weights
+  (idle VRAM minus the float16 weights), and decoding at `batch_size: 8` adds
+  another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
+- **GPU Whisper latency is close to Parakeet's on CPU.** `distil-small.en`
+  is faster than Parakeet, and the large models are within about 2x on short
+  clips and about the same on 15 s clips. Whisper on CPU is 3–7x slower.
+- A released GPU model doesn't return all its memory: with
+  `large-v3-turbo` unloaded, host PSS falls only from 296 to 274 MB (after
+  `malloc_trim`) and 343 MiB of VRAM stays allocated to the HIP context.
 
 ## Requirements
 

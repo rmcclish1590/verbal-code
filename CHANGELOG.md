@@ -12,6 +12,14 @@ below as MCC-NN).
 
 ### Added
 
+- The engine benchmark measures GPU runs and memory (MCC-207).
+  `scripts/benchmark_cpu.py --device cpu,cuda` also runs Whisper on the GPU.
+  Every row now reports peak host PSS, idle host PSS after load, and peak
+  process VRAM next to the existing columns. `--json` saves the raw numbers.
+  Without a usable GPU, the GPU rows are skipped with the reason. The README
+  has a baseline for the default Parakeet model, sherpa Kroko and three
+  Whisper models on an RX 9060 XT.
+
 - Memory reporting (MCC-205). `verbal-code --doctor` has a **Running app**
   section with the running app's host RSS, PSS and its own VRAM, or "not
   running". The log gets one INFO line at startup and after every model
@@ -107,6 +115,15 @@ below as MCC-NN).
   Ollama holding VRAM, a pip upgrade replacing the ROCm build, allocator
   and multi-GPU settings. The repo now runs CI (pytest, ruff, `bash -n`,
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
+
+### Changed
+
+- The free-VRAM check before a Whisper GPU load uses measured numbers
+  (MCC-207). It now allows 1250 MiB on top of the weights for the GPU
+  runtime and decoding, up from 400 MiB, so `distil-small.en` needs about
+  1.6 GB free and `large-v3-turbo` about 2.8 GB. The old figure was 40–80%
+  below the measured peak, so a nearly full card could pass the check and
+  then run out of memory mid-load.
 
 ### Security
 
