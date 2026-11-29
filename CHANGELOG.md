@@ -121,9 +121,9 @@ below as MCC-NN).
 - The free-VRAM check before a Whisper GPU load uses measured numbers
   (MCC-207). It now allows 1250 MiB on top of the weights for the GPU
   runtime and decoding, up from 400 MiB, so `distil-small.en` needs about
-  1.6 GB free and `large-v3-turbo` about 2.8 GB. The old figure was 40–80%
-  below the measured peak, so a nearly full card could pass the check and
-  then run out of memory mid-load.
+  1.6 GB free and `large-v3-turbo` about 2.8 GB. With the old figure
+  every estimate was 29–45% below the measured peak, so a nearly full card
+  could pass the check and then run out of memory mid-load.
 
 ### Security
 

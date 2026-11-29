@@ -146,8 +146,8 @@ _DOCTOR_HINT = "Run 'verbal-code --doctor' for details."
 # scripts/benchmark_cpu.py --device cuda). Peak process VRAM: distil-small.en
 # 1326 MiB, distil-large-v3.5 2675, large-v3-turbo 2845. The runtime context
 # alone is ~620 MiB (idle VRAM minus weights) and decoding adds 390-560 MiB,
-# so the old 400 MiB allowance undershot every model by 40-80%. 1250 MiB puts
-# all three estimates within 20% of the measured peak.
+# so with the old 400 MiB allowance every estimate was 29-45% below the
+# measured peak. 1250 MiB puts all three at or up to 20% above it.
 _WHISPER_FP16_WEIGHTS_MIB: dict[str, int] = {
     "base.en": 150,
     "distil-small.en": 330,
