@@ -171,6 +171,44 @@ def whisper_vram_estimate(model: str, compute_type: str) -> int:
     return (weights + _WHISPER_WORKING_MIB) * 1024 * 1024
 
 
+# Peak host RAM a model needs while it loads and first runs, in MiB, beyond
+# the app itself (MCC-209). From the MCC-207 baseline (peak PSS minus the
+# ~130 MiB a bare process uses) where measured, else scaled from model size.
+# Rough on purpose: the switch only has to tell "both fit" from "clearly not".
+_HOST_PEAK_MIB: dict[tuple[str, str], int] = {
+    ("parakeet", "nemo-parakeet-tdt-0.6b-v2"): 1250,  # measured: 1364 peak
+    ("parakeet", "nemo-parakeet-tdt-0.6b-v3"): 1250,
+    ("parakeet", "nemo-parakeet-tdt_ctc-110m"): 350,
+    ("sherpa", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"): 100,
+    ("sherpa",
+     "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"): 900,
+    ("moonshine", "moonshine/base"): 600,
+    ("moonshine", "moonshine/tiny"): 300,
+    ("vosk", "vosk-model-small-en-us-0.15"): 300,
+}
+_UNKNOWN_HOST_PEAK_MIB = 1500
+# The ROCm/CUDA runtime's own host allocation on the first GPU decode
+# (MCC-207: ~650 MiB) plus slack.
+_GPU_RUNTIME_HOST_MIB = 700
+
+
+def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
+    """(peak host RAM, VRAM) in bytes a model needs to load and run
+    (MCC-209). Whisper on the GPU holds its weights in VRAM but still reads
+    them into RAM while loading; on the CPU its int8 copy is built from the
+    float16 file."""
+    mib = 1024 * 1024
+    if engine == "whisper":
+        weights = _WHISPER_FP16_WEIGHTS_MIB.get(model, _UNKNOWN_MODEL_FP16_MIB)
+        if on_gpu:
+            return ((weights + _GPU_RUNTIME_HOST_MIB) * mib,
+                    whisper_vram_estimate(model, "float16"))
+        # measured: distil-small.en int8 peaks at 564 MiB (430 over a bare
+        # process) from 330 MiB of float16 weights
+        return int(weights * 1.3) * mib, 0
+    return _HOST_PEAK_MIB.get((engine, model), _UNKNOWN_HOST_PEAK_MIB) * mib, 0
+
+
 class _Fallback:
     """Why Whisper is on CPU; ``warn`` when that's worth a WARNING and a
     tray notification (a GPU that should have worked) rather than INFO (no

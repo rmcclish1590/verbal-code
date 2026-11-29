@@ -509,6 +509,32 @@ def _unload_quietly(
         log_memory("after unload", selection, transcriber)
 
 
+def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
+    """Whether ``engine``/``model`` (selected in ``config``) can load while
+    the current model stays loaded (MCC-209): free VRAM for a GPU model,
+    ``MemAvailable`` for the host side. Unknown figures count as fitting,
+    which keeps today's load-then-swap order. Returns (fits, why not)."""
+    from verbal_code import gpu, memstats
+    from verbal_code.transcriber import model_footprint
+
+    on_gpu = engine in _gpu_engines(config)
+    host_need, vram_need = model_footprint(engine, model, on_gpu)
+    mib = 1024 * 1024
+    if on_gpu and vram_need:
+        index = ((config.get("stt") or {}).get(engine) or {}).get("device_index", 0)
+        device = next((d for d in gpu.detect().devices
+                       if d.index == index and d.supported), None)
+        free = device.vram_free if device is not None else None
+        if free is not None and free < vram_need:
+            return False, (f"{free // mib} MiB of VRAM free, "
+                           f"~{vram_need // mib} MiB needed")
+    available = memstats.mem_available()
+    if available is not None and available < host_need:
+        return False, (f"{available // mib} MiB of RAM available, "
+                       f"~{host_need // mib} MiB needed")
+    return True, ""
+
+
 def device_label(transcriber: object) -> str:
     """"GPU" or "CPU": where the loaded model runs. Only Whisper (MCC-197)
     reports a device; every other engine is CPU-only."""
@@ -689,6 +715,9 @@ class VerbalCode:
         # This dictation had to wait for (or start) a reload: logged with
         # its latency.
         self._dictation_reloaded = False
+        # Can a new model load beside the current one? (MCC-209; injectable
+        # so tests never run real GPU detection.)
+        self._switch_fits = switch_fits
 
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
@@ -812,14 +841,16 @@ class VerbalCode:
         ).start()
 
     def _switch_model(self, engine: str, model: str) -> None:
-        """Load the requested engine/model, swap it in, and persist the choice."""
+        """Load the requested engine/model, swap it in, and persist the choice.
+
+        When both models fit in memory (MCC-209), the new one loads beside
+        the old, which stays the fallback for a failed or cancelled switch
+        (MCC-44, MCC-125). When they don't, the old one is unloaded first and
+        reloaded if the new load fails or a dictation started meanwhile.
+        """
         import copy
 
-        from verbal_code.transcriber import (
-            apply_selection,
-            create_transcriber,
-            current_selection,
-        )
+        from verbal_code.transcriber import apply_selection, create_transcriber
 
         if self._recording:
             self.tray.notify(
@@ -840,70 +871,134 @@ class VerbalCode:
             new_config = copy.deepcopy(self.config)
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
-            selection = (engine, model)
-            try:
-                transcriber.load_model()
-            except Exception:
-                # Free whatever loaded before failing.
-                _unload_quietly(transcriber, selection)
-                raise
-            log_memory("after load", selection, transcriber)
-            # Commit under the dictation lock: a dictation started while the
-            # model was loading must finish on the transcriber it began with,
-            # never have the engine swapped out mid-session (MCC-44). That
-            # includes transcribing after release, since the old model is
-            # unloaded once the swap commits (MCC-125).
-            with self._dictation_lock:
-                busy = self._recording or self._processing
-                if not busy:
-                    previous = self.transcriber
-                    previous_selection = current_selection(self.config)
-                    apply_selection(self.config, engine, model)
-                    self.transcriber = transcriber
-                    self._live_injection = (
-                        self._streaming_enabled
-                        and transcriber.supports_live_streaming
-                    )
-            if busy:
-                logger.info(
-                    "Dictation in progress during model load; switch to "
-                    "%s (%s) cancelled",
-                    engine,
-                    model,
-                )
-                _unload_quietly(transcriber, selection)
-                self.tray.set_state(
-                    self._TrayState.LISTENING
-                    if self._recording
-                    else self._TrayState.PROCESSING
-                )
-                self.tray.notify(
-                    "Verbal Code",
-                    "Dictation in progress — model switch cancelled, try again",
-                )
-                return
-            # The outgoing model stayed loaded until now as the fallback for
-            # a failed or cancelled switch; nothing can be using it anymore.
-            # The new one is loaded, so a released state ends here too.
-            with self._lifecycle_lock:
-                _unload_quietly(previous, previous_selection)
-            with self._dictation_lock:
-                self._released = False
-            self._model_ready.set()
-            self._arm_idle_timer()
-            self._save_stt_selection(engine, model)
-            self.tray.set_model(engine, model)
-            self._refresh_device()
-            self.tray.set_state(self._TrayState.IDLE)
-            self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
-            self._report_gpu_fallback()
-            logger.info("Switched STT to %s (%s)", engine, model)
+            fits, why = self._switch_fits(new_config, engine, model)
+            if fits:
+                done = self._switch_load_beside(engine, model, transcriber)
+            else:
+                logger.info("Switch to %s (%s): %s; unloading the current model "
+                            "first", engine, model, why)
+                done = self._switch_unload_first(engine, model, transcriber)
+            if done:
+                self._finish_switch(engine, model)
         except Exception as exc:
             logger.error("Model switch to %s (%s) failed: %s", engine, model, exc)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify("Verbal Code", "Model switch failed — check logs")
         finally:
             self._model_switch_lock.release()
+
+    def _commit_switch(self, engine: str, model: str, transcriber: object):
+        """Swap ``transcriber`` in unless a dictation is in progress: one
+        started while the model was loading must finish on the transcriber
+        it began with (MCC-44), including transcribing after release, since
+        the old model is unloaded once the swap commits (MCC-125). Returns
+        (previous transcriber, its selection), or None when busy."""
+        from verbal_code.transcriber import apply_selection, current_selection
+
+        with self._dictation_lock:
+            if self._recording or self._processing:
+                return None
+            previous = self.transcriber
+            previous_selection = current_selection(self.config)
+            apply_selection(self.config, engine, model)
+            self.transcriber = transcriber
+            self._live_injection = (
+                self._streaming_enabled and transcriber.supports_live_streaming
+            )
+            self._released = False
+        return previous, previous_selection
+
+    def _cancel_switch(self, engine: str, model: str) -> None:
+        logger.info(
+            "Dictation in progress during model load; switch to %s (%s) "
+            "cancelled", engine, model,
+        )
+        self.tray.set_state(
+            self._TrayState.LISTENING if self._recording
+            else self._TrayState.PROCESSING
+        )
+        self.tray.notify(
+            "Verbal Code", "Dictation in progress — model switch cancelled, try again"
+        )
+
+    def _switch_load_beside(self, engine: str, model: str, transcriber) -> bool:
+        """Both models fit: load the new one while the old stays loaded."""
+        selection = (engine, model)
+        try:
+            transcriber.load_model()
+        except Exception:
+            # Free whatever loaded before failing.
+            _unload_quietly(transcriber, selection)
+            raise
+        log_memory("after load", selection, transcriber)
+        committed = self._commit_switch(engine, model, transcriber)
+        if committed is None:
+            _unload_quietly(transcriber, selection)
+            self._cancel_switch(engine, model)
+            return False
+        previous, previous_selection = committed
+        # The outgoing model stayed loaded until now as the fallback for
+        # a failed or cancelled switch; nothing can be using it anymore.
+        with self._lifecycle_lock:
+            _unload_quietly(previous, previous_selection)
+        self._model_ready.set()
+        return True
+
+    def _switch_unload_first(self, engine: str, model: str, transcriber) -> bool:
+        """The models don't both fit (MCC-209): unload the old one, load the
+        new one, and put the old one back if that fails or a dictation
+        started meanwhile. Dictations wait on ``_model_ready`` throughout."""
+        from verbal_code.transcriber import current_selection
+
+        selection = (engine, model)
+        with self._dictation_lock:
+            if self._recording or self._processing:
+                self._cancel_switch(engine, model)
+                return False
+            previous = self.transcriber
+            previous_selection = current_selection(self.config)
+            was_released = self._released
+            self._model_ready.clear()
+        try:
+            with self._lifecycle_lock:
+                if not was_released:
+                    _unload_quietly(previous, previous_selection)
+                try:
+                    transcriber.load_model()
+                except Exception:
+                    _unload_quietly(transcriber, selection)
+                    if not was_released:
+                        self._restore_model(previous, previous_selection)
+                    raise
+            log_memory("after load", selection, transcriber)
+            if self._commit_switch(engine, model, transcriber) is None:
+                with self._lifecycle_lock:
+                    _unload_quietly(transcriber, selection)
+                    if not was_released:
+                        self._restore_model(previous, previous_selection)
+                self._cancel_switch(engine, model)
+                return False
+            return True
+        finally:
+            if not self._released:
+                self._model_ready.set()
+
+    def _restore_model(self, transcriber, selection: tuple[str, str]) -> None:
+        """Reload the model an unload-first switch took out (MCC-209)."""
+        logger.info("Reloading %s (%s) after the switch did not complete",
+                    *selection)
+        transcriber.load_model()
+        log_memory("after reload", selection, transcriber)
+
+    def _finish_switch(self, engine: str, model: str) -> None:
+        self._arm_idle_timer()
+        self._save_stt_selection(engine, model)
+        self.tray.set_model(engine, model)
+        self._refresh_device()
+        self.tray.set_state(self._TrayState.IDLE)
+        self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
+        self._report_gpu_fallback()
+        logger.info("Switched STT to %s (%s)", engine, model)
 
     def _save_stt_selection(self, engine: str, model: str) -> None:
         """Persist the engine/model choice to the config file."""

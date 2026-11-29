@@ -86,6 +86,7 @@ def _make_app(config_path, config):
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
+    app._switch_fits = lambda config, engine, model: (True, "")
     app.transcriber = _FakeTranscriber()
     return app
 

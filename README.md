@@ -558,6 +558,16 @@ The tray menu shows the current status and active engine/model. The **Model**
 submenu switches between the models of every installed engine on the fly — the
 new model loads in the background and the choice is saved to the config file.
 
+A switch never holds two models when they wouldn't both fit (MCC-209). The
+app checks free VRAM (for a GPU model) and `MemAvailable` (for its RAM)
+first. If both fit, the new model loads beside the current one, which keeps
+working until the swap. If not, the current model is unloaded first, and
+it is reloaded if the new one fails to load or a dictation starts during
+the switch. That dictation waits and then finishes on the model it started
+with. Measured on an RX 9060 XT with only 2.2 GB of VRAM free, switching
+`large-v3-turbo` → `distil-large-v3.5` peaked at 2750 MiB of VRAM, one
+model's worth; with room for both it peaks at 4725 MiB.
+
 ### Logging
 
 ```yaml
@@ -746,7 +756,11 @@ are CPU-only and run when `cpu` is listed. Without a usable GPU the GPU rows
 are skipped with the reason, and a GPU row whose model fell back to the CPU
 is reported as skipped, never as a GPU result. Idle PSS is read after the
 model has loaded and warmed up; the peaks are sampled through load and every
-run. `--json` writes every raw number.
+run. `--json` writes every raw number. `--soak N` runs N more dictations per model
+after the timed runs and prints idle PSS and VRAM before and after,
+flagging growth over 5%. Measured with `--soak 50`: Whisper `large-v3-turbo`
+on the GPU +0.1% (1017 → 1019 MB, VRAM flat), Parakeet +0.1% (1389 → 1390
+MB), sherpa Kroko 0.0% (180 MB).
 
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
 engines latency is the transcription on release; for live engines (sherpa,

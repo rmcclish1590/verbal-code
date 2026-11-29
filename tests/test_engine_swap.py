@@ -113,6 +113,7 @@ def _make_switch_app(tmp_path, engine="whisper", streaming=True):
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
+    app._switch_fits = lambda config, engine, model: (True, "")
     app.transcriber = create_transcriber(app.config)
     app.transcriber.load_model()
     app._live_injection = streaming and app.transcriber.supports_live_streaming
@@ -314,6 +315,7 @@ def _make_dictation_app(engine, audio):
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
+    app._switch_fits = lambda config, engine, model: (True, "")
     app._recording = False
     app._processing = False
     app._record_start = 0.0

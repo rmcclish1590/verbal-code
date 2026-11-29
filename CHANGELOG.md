@@ -12,6 +12,11 @@ below as MCC-NN).
 
 ### Added
 
+- `scripts/benchmark_cpu.py --soak N`: after the timed runs, N more
+  dictations per model with idle PSS and VRAM reported before and after;
+  growth over 5% is flagged (MCC-209). After 50 dictations: Whisper on GPU
+  +0.1%, Parakeet +0.1%, sherpa 0.0%.
+
 - Idle model release (MCC-208). New `stt.release_after_idle_seconds`
   (default `null`, never) unloads the model from RAM and VRAM after that
   long without a dictation. This works for every engine.
@@ -160,6 +165,14 @@ below as MCC-NN).
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
 
 ### Changed
+
+- A tray model switch no longer holds two models when they don't both fit
+  (MCC-209). It checks free VRAM and available RAM first. If both fit, the
+  switch loads beside the current model as before. If not, it unloads the
+  current model first and reloads it if the new one fails or a dictation
+  starts meanwhile. On a GPU with 2.2 GB free, switching between the two
+  large Whisper models now peaks at one model's VRAM (2750 MiB) instead
+  of two (4725 MiB).
 
 - The free-VRAM check before a Whisper GPU load uses measured numbers
   (MCC-207). It now allows 1250 MiB on top of the weights for the GPU
