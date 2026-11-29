@@ -35,7 +35,8 @@ below as MCC-NN).
     with no GPU stays silent.
   - When the cause was too little free VRAM (for example Ollama holding
     it), Whisper re-checks after each dictation and moves back to the GPU
-    without a restart.
+    without a restart. If that move fails even with the VRAM free, it
+    stays on the CPU until the model next reloads.
   - New `stt.whisper.gpu_required` (default `false`). When `true`, a GPU
     problem never loads a CPU model. The tray shows the error with the
     reason, and the next dictation tries the GPU again.
