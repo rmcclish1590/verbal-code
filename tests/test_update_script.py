@@ -315,6 +315,8 @@ class Sandbox:
             "FAKE_WHEEL": FAKE_WHEEL,
             "FAKE_REAL_PYTHON": sys.executable,
             "FAKE_REAL_PYTHON3": REAL_PYTHON3,
+            # create_venv must use the fake, never the real /usr/bin/python3.
+            "VC_SYSTEM_PYTHON3": str(self.fakebin / "python3"),
             "FAKE_VENV_PYTHON": str(self.venv_python),
             "DISPLAY": ":test",
             **self.extra_env,
@@ -945,3 +947,24 @@ def test_failed_install_puts_the_stale_venv_back(sandbox):
     assert "the previous venv is back" in out
     assert (sandbox.venv / "old-venv-marker").exists()
     assert not (sandbox.venv.parent / "venv.previous").exists()
+
+
+def test_working_venv_is_healthy_whatever_python3_is_on_path(tmp_path):
+    """A pyenv or conda python3 first on PATH must not make check_venv
+    rebuild a venv whose interpreter runs the Python it was built for."""
+    home = tmp_path / "home"
+    venv = home / ".local/share/verbal-code/venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python").symlink_to(REAL_PYTHON3)
+    (venv / "pyvenv.cfg").write_text(f"home = /usr/bin\nversion = {SYSTEM_MINOR}.1\n")
+    other = tmp_path / "pyenv/bin"
+    _write_exe(other / "python3", '#!/usr/bin/env bash\necho 3.99\n')
+    script = (f'source "{REPO}/scripts/install-lib.sh"; check_venv; '
+              'echo "state=$VENV_STATE"')
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True,
+        env={**os.environ, "HOME": str(home),
+             "PATH": f"{other}:{os.environ['PATH']}",
+             "VC_SYSTEM_PYTHON3": str(other / "python3")},
+    ).stdout
+    assert "state=healthy" in out

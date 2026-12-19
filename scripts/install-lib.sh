@@ -205,14 +205,15 @@ venv_built_python() {
 }
 
 # Sets VENV_STATE: missing (no venv directory), healthy, or stale (the
-# directory is there, but its interpreter doesn't run, or it was built for
-# another Python than this system's python3). For stale, VENV_STALE_NOTE
-# says why in one sentence. SYSTEM_PYTHON is python3's version.
+# directory is there, but its interpreter doesn't run, or runs another
+# Python than the one its pyvenv.cfg says it was built for). For stale,
+# VENV_STALE_NOTE says why in one sentence. SYSTEM_PYTHON is the version a
+# rebuild would use (system_python3).
 check_venv() {
     local built runs
     VENV_STATE=healthy
     VENV_STALE_NOTE=""
-    SYSTEM_PYTHON=$(python_minor python3)
+    SYSTEM_PYTHON=$(python_minor "$(system_python3)")
     if [ ! -d "$VENV_DIR" ]; then
         VENV_STATE=missing
         return 0
@@ -222,25 +223,34 @@ check_venv() {
     if [ -z "$runs" ]; then
         VENV_STATE=stale
         VENV_STALE_NOTE="The existing install's Python${built:+ $built} is gone (${PYTHON/#$HOME/\~} does not run)."
-    elif [ -n "$built" ] && { [ "$built" != "$runs" ] \
-        || { [ -n "$SYSTEM_PYTHON" ] && [ "$built" != "$SYSTEM_PYTHON" ]; }; }; then
+    elif [ -n "$built" ] && [ "$built" != "$runs" ]; then
+        # e.g. venv/bin/python -> /usr/bin/python3, now a newer Python than
+        # the one whose site-packages the venv holds.
         VENV_STATE=stale
-        if command -v "python$built" &>/dev/null; then
-            VENV_STALE_NOTE="The existing install was built for Python $built, but this system's python3 is now $SYSTEM_PYTHON."
-        else
-            VENV_STALE_NOTE="The existing install was built for Python $built, which this system no longer has."
-        fi
-    elif [ -n "$SYSTEM_PYTHON" ] && [ "$runs" != "$SYSTEM_PYTHON" ]; then
-        VENV_STATE=stale
-        VENV_STALE_NOTE="The existing install runs Python $runs, but this system's python3 is $SYSTEM_PYTHON."
+        VENV_STALE_NOTE="The existing install was built for Python $built, which this system no longer has."
     fi
+    # A venv whose interpreter runs the Python it was built for works,
+    # whatever python3 is first on PATH (pyenv, conda): never rebuild it.
     return 0
 }
 
-# A new venv on this system's python3, with an up-to-date pip.
+# The distribution's Python, which python3-gi (the tray) is built for; not
+# whatever python3 a pyenv or conda shell puts first on PATH.
+# VC_SYSTEM_PYTHON3 overrides it (the script tests use a fake).
+system_python3() {
+    if [ -n "${VC_SYSTEM_PYTHON3:-}" ]; then
+        echo "$VC_SYSTEM_PYTHON3"
+    elif [ -x /usr/bin/python3 ]; then
+        echo /usr/bin/python3
+    else
+        echo python3
+    fi
+}
+
+# A new venv on the system's Python, with an up-to-date pip.
 create_venv() {
     mkdir -p "$(dirname "$VENV_DIR")"
-    python3 -m venv --system-site-packages "$VENV_DIR"
+    "$(system_python3)" -m venv --system-site-packages "$VENV_DIR"
     "$PYTHON" -m pip install --upgrade pip --quiet
 }
 
