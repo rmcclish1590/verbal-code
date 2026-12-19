@@ -8,7 +8,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -24,11 +24,44 @@ _MOONSHINE_MIN_SECONDS = 0.1
 # longer recordings are cut at quiet points into windows of at most this.
 _PARAKEET_CHUNK_SECONDS = 25
 _PARAKEET_MIN_SECONDS = 0.1
-# onnx-asr knows only the 0.6B Parakeet models by name; others load from the
-# Hugging Face repo of an onnx-asr-format export.
-_PARAKEET_MODEL_REPOS: dict[str, str] = {
-    "nemo-parakeet-tdt_ctc-110m": "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx",
+
+
+class ParakeetExport(NamedTuple):
+    """An onnx-asr-format Parakeet export, pinned to one Hugging Face commit."""
+
+    onnx_asr_model: str  # the name or type load_model() gets with the path
+    repo: str
+    revision: str
+
+
+# Every catalog Parakeet model loads from a pinned commit (MCC-222), never
+# from "main": a model download must not change what the app runs. The two
+# 0.6B repos were re-exported on 2026-12-12..17, and onnx-asr 0.12 and 0.13
+# both decode the new int8 files to empty or garbled text; these are the
+# last revisions before that (2026-02-17). Move a revision only after a
+# real transcription test (scripts/benchmark_cpu.py with a reference text).
+# onnx-asr has no name for the 110M model, so it loads by type.
+PARAKEET_EXPORTS: dict[str, ParakeetExport] = {
+    "nemo-parakeet-tdt-0.6b-v2": ParakeetExport(
+        "nemo-parakeet-tdt-0.6b-v2", "istupakov/parakeet-tdt-0.6b-v2-onnx",
+        "adf8a747f5575a5305f17542fba5c695b2adea18"),
+    "nemo-parakeet-tdt-0.6b-v3": ParakeetExport(
+        "nemo-parakeet-tdt-0.6b-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx",
+        "96a516af41686ac16739edcdf3f3292d8cab5789"),
+    "nemo-parakeet-tdt_ctc-110m": ParakeetExport(
+        "nemo-conformer-tdt", "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx",
+        "40cd0e28e787fc8a2635abf5258e0f886b5304a9"),
 }
+
+
+def parakeet_files(quantization: str | None) -> list[str]:
+    """The files one quantization of a Parakeet TDT export needs (onnx-asr's
+    names), as snapshot_download allow_patterns. ``?data`` matches a float
+    model's external weights, ``.onnx.data`` or ``.onnx_data``."""
+    suffix = f".{quantization}" if quantization else ""
+    models = [f"encoder-model{suffix}.onnx", f"decoder_joint-model{suffix}.onnx"]
+    return ["config.json", "vocab.txt", *models, *(f"{m}?data" for m in models)]
+
 # Silence appended before input_finished() so the transducer emits the
 # trailing tokens still inside its lookahead window when the stream ends.
 # Measured on the Kroko Zipformer: 0.6s (sherpa's usual example value)
@@ -997,8 +1030,16 @@ class ParakeetTranscriber(TranscriberBase):
         sess_options.inter_op_num_threads = 1
         sess_options.enable_cpu_mem_arena = self.cpu_mem_arena
         sess_options.enable_mem_pattern = self.mem_pattern
+        export = PARAKEET_EXPORTS.get(self.model_name)
+        if export is None:
+            # A model outside the catalog, set by hand in config.yaml:
+            # whatever onnx-asr resolves for it.
+            source, path = self.model_name, None
+        else:
+            source, path = export.onnx_asr_model, self._snapshot_path()
         self._model = onnx_asr.load_model(
-            self._model_source,
+            source,
+            path,
             quantization=self.quantization,
             sess_options=sess_options,
             providers=["CPUExecutionProvider"],
@@ -1006,18 +1047,44 @@ class ParakeetTranscriber(TranscriberBase):
         logger.info("Parakeet model loaded in %.2fs", time.monotonic() - t0)
         self._warmup()
 
-    @property
-    def _model_source(self) -> str:
-        """The onnx-asr model name, or Hugging Face repo id, to load from."""
-        return _PARAKEET_MODEL_REPOS.get(self.model_name, self.model_name)
+    def _snapshot(self, *, local_files_only: bool) -> str:
+        """The pinned export's directory in the Hugging Face cache, with only
+        the selected quantization's files."""
+        from huggingface_hub import snapshot_download
+
+        export = PARAKEET_EXPORTS[self.model_name]
+        return snapshot_download(
+            export.repo,
+            revision=export.revision,
+            allow_patterns=parakeet_files(self.quantization),
+            local_files_only=local_files_only,
+        )
+
+    def _cached_snapshot(self) -> str | None:
+        """The pinned snapshot's directory when every model file is cached,
+        without touching the network; else None."""
+        try:
+            path = self._snapshot(local_files_only=True)
+        except FileNotFoundError:  # huggingface_hub's LocalEntryNotFoundError
+            return None
+        needed = [f for f in parakeet_files(self.quantization) if "?" not in f]
+        if all(os.path.isfile(os.path.join(path, f)) for f in needed):
+            return path
+        return None
+
+    def _snapshot_path(self) -> str:
+        """The pinned snapshot's directory, downloaded first if needed."""
+        return self._cached_snapshot() or self._snapshot(local_files_only=False)
 
     def is_model_downloaded(self) -> bool:
         """Check the Hugging Face cache for every file the model needs,
         without touching the network."""
+        if self.model_name in PARAKEET_EXPORTS:
+            return self._cached_snapshot() is not None
         from onnx_asr.loader import create_asr_resolver
 
         try:
-            create_asr_resolver(self._model_source, offline=True).resolve_model(
+            create_asr_resolver(self.model_name, offline=True).resolve_model(
                 quantization=self.quantization
             )
         except FileNotFoundError:
@@ -1027,9 +1094,12 @@ class ParakeetTranscriber(TranscriberBase):
     def download_model(self) -> None:
         """Download the model files (only the selected quantization) into the
         Hugging Face cache without loading them."""
+        if self.model_name in PARAKEET_EXPORTS:
+            self._snapshot_path()
+            return
         from onnx_asr.loader import create_asr_resolver
 
-        create_asr_resolver(self._model_source).resolve_model(
+        create_asr_resolver(self.model_name).resolve_model(
             quantization=self.quantization
         )
 
