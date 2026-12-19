@@ -5,7 +5,9 @@ The venv is created with ``--system-site-packages`` (the tray needs the
 system's GTK bindings), so ``pip check`` and pip's post-install resolver
 check also see every distro Python package. Those can conflict among
 themselves: Linux Mint 22 ships yt-dlp 2024.4.9, which wants
-websockets>=12, next to websockets 10.4. Such a conflict exists before
+websockets>=12, next to websockets 10.4; Linux Mint 27 ships
+google-api-core and proto-plus, which want protobuf<6/<7, next to
+protobuf 7.37 (MCC-221). Such a conflict exists before
 Verbal Code is installed, isn't Verbal Code's to fix, and must not fail an
 install, an update or the GPU backend step.
 

@@ -25,6 +25,18 @@ chmod +x install.sh
 ./install.sh
 ```
 
+### Supported platforms
+
+| Linux Mint | Ubuntu base | Python | ROCm for Whisper on an AMD GPU | Sessions tested |
+|---|---|---|---|---|
+| 22 | 24.04 (noble) | 3.12 | AMD's repository: ROCm 7.2 in `/opt/rocm` | X11 |
+| 27 | 26.04 (resolute) | 3.14 | Ubuntu's archive: ROCm 7.1 | X11; Wayland set up as in [Wayland](#wayland), not yet checked end to end |
+
+Other Ubuntu-based desktops with Python 3.10–3.14 should work too; CI runs
+the test suite on 3.10, 3.12 and 3.14. Moving from one Mint release to the
+next breaks the install until you run one command: see
+[After upgrading Linux Mint](#after-upgrading-linux-mint).
+
 The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus any optional extras (moonshine, vosk), config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
 The installer's model menu defaults to **Whisper `large-v3-turbo` on the GPU**
@@ -73,6 +85,36 @@ interrupted, the script restores the previous version from a temporary
 backup. The summary shows the old and new version and commit. It also
 lists any options in the repo's `config.yaml` that your config doesn't set
 yet (their defaults apply; your config is never rewritten).
+
+### After upgrading Linux Mint
+
+A major upgrade (Mint 22 → 27) replaces the system Python (3.12 → 3.14).
+The app's venv was built for the old one, so it stops working:
+
+- `verbal-code` in a terminal prints `verbal-code: Verbal Code can't
+  start: it was installed for Python 3.12, and this system now runs Python
+  3.14 …` along with the command that fixes it. Started from the menu or at
+  login, the same text appears as a desktop notification. (A launcher from
+  before this release just fails with `No module named verbal_code`.)
+- `./update.sh --dry-run` says `The existing install was built for Python
+  3.12, which this system no longer has`.
+
+The repair is one command in the checkout you installed from:
+
+```bash
+cd ~/path/to/verbal-code && ./update.sh
+```
+
+It rebuilds the venv on the new Python with the optional engines you had
+(moonshine, vosk), sets the GPU backend up again, and checks that the app
+starts. Your config, saved hotkey and model, dictionary, logs and
+downloaded models are kept as they are; the script checksums them before
+and after. If the rebuild fails, the old venv is put back. A GPU build
+that can't be set up again (for example because ROCm is gone after the
+upgrade) leaves Whisper on the CPU with a warning instead of failing the
+update; `verbal-code --doctor` then names the packages to install (see
+[GPU acceleration](#gpu-acceleration)), and `verbal-code --doctor --fix`
+switches back to the GPU afterwards.
 
 To uninstall:
 
@@ -312,19 +354,36 @@ works exactly as on CPU.
 **Requirements**
 
 - x86_64, Python 3.10–3.15.
-- AMD: **ROCm 7.2 or newer, with more than the basic runtime.** The
-  `rocm-hip-runtime` package alone isn't enough. The build links
+- AMD: **ROCm 7, with more than the basic runtime.** The build links
   `libamdhip64.so.7`, `libhipblas.so.3` and `libhiprand.so.1`, and those
-  need rocBLAS, rocSOLVER, hipBLASLt and rocRAND in turn. The `hiprand`
-  package doesn't pull in `rocrand`, so name it yourself. From AMD's ROCm
-  repository (Ubuntu 24.04 / Mint 22 package names):
+  need rocBLAS, rocSOLVER and rocRAND in turn. Where ROCm comes from
+  depends on the Mint release; `verbal-code --doctor` names the right
+  packages for yours.
+
+  **Mint 27 (Ubuntu 26.04): Ubuntu's own ROCm 7.1**, in the regular
+  archive. Nothing else to set up:
+
+  ```bash
+  sudo apt install rocminfo libamdhip64-7 libhipblas3 libhiprand1
+  ```
+
+  Ubuntu builds rocBLAS without hipBLASLt, so Whisper is slower than with
+  AMD's packages. On an RX 9060 XT, `large-v3-turbo` takes 833 ms for 3.8 s
+  of speech and 1053 ms for 14.9 s, against 362/469 ms on Mint 22, and the
+  app uses about 500 MB less RAM. That is still far faster than the CPU.
+  AMD's repository has no packages for Ubuntu 26.04 yet.
+
+  **Mint 21 and 22 (Ubuntu 22.04 / 24.04): ROCm 7.2 from
+  [AMD's repository](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)**,
+  installed under `/opt/rocm`. `rocm-hip-runtime` alone isn't enough, and
+  the `hiprand` package doesn't pull in `rocrand`, so name it yourself:
 
   ```bash
   sudo apt install rocm-hip-runtime hipblas hiprand rocrand
   sudo ldconfig   # refresh the loader cache so the new libraries are found
   ```
 
-  Your user must be in the `render` and `video` groups
+  Either way, your user must be in the `render` and `video` groups
   (`sudo usermod -aG render,video $USER`, then log out and in).
 - NVIDIA: the driver (`nvidia-smi` works) plus the CUDA 12 cuBLAS and
   cuDNN 9 libraries, either system-wide or as the
@@ -332,8 +391,11 @@ works exactly as on CPU.
   [faster-whisper's GPU notes](https://github.com/SYSTRAN/faster-whisper#gpu)).
   The installer checks for them but doesn't install them.
 - AMD's ROCm 7.2 support list names Ubuntu 22.04.5 / 24.04.x and RHEL, not
-  Linux Mint. Mint 22 (Ubuntu 24.04-based) works in practice but isn't
-  AMD-certified. Detection is runtime-based, not distro-based.
+  Linux Mint. Mint 22 (Ubuntu 24.04-based) and Mint 27 (with Ubuntu's ROCm)
+  work in practice but aren't AMD-certified. Detection looks for the
+  libraries wherever the system loader finds them (`/opt/rocm/lib` or
+  `/usr/lib/x86_64-linux-gnu`). Only the package names it suggests depend
+  on the release.
 
 The installer never installs drivers, ROCm or CUDA itself, and never runs
 `sudo`. It checks every library the ROCm build would load before
@@ -366,7 +428,9 @@ verbal-code --doctor                            # ends with "Verdict: GPU OK"
 ~/.local/share/verbal-code/venv/bin/python -c \
     'import ctranslate2; print(ctranslate2.get_cuda_device_count())'   # 1 or more
 
-# AMD: any ROCm library the loader can't find
+# AMD: any ROCm library the loader can't find (Mint 27 / Ubuntu's ROCm)
+ldd /usr/lib/x86_64-linux-gnu/libhipblas.so.3 /usr/lib/x86_64-linux-gnu/libhiprand.so.1 | grep 'not found'
+# (Mint 22 / AMD's ROCm)
 ldd /opt/rocm/lib/libhipblas.so.3 /opt/rocm/lib/libhiprand.so.1 | grep 'not found'
 ```
 
@@ -836,11 +900,12 @@ What it shows:
 
 ## Requirements
 
-- Linux Mint (or any X11-based Linux desktop; Wayland works with extra setup, see below)
-- Python 3.10+
+- Linux Mint 22 or 27 (see [Supported platforms](#supported-platforms)), or
+  another Ubuntu-based desktop; Wayland needs the setup below
+- Python 3.10–3.14
 - A working microphone
 - `xdotool` (installed automatically by `install.sh`)
-- Optional GPU acceleration for Whisper: an AMD GPU with ROCm 7.2+ or an
+- Optional GPU acceleration for Whisper: an AMD GPU with ROCm 7 or an
   NVIDIA GPU with CUDA 12 libraries (see [GPU acceleration](#gpu-acceleration))
 
 ### Wayland
@@ -848,17 +913,34 @@ What it shows:
 On a Wayland session the app switches automatically:
 
 - **Hotkeys** are read straight from the kernel input devices via `evdev`
-  (Wayland compositors don't expose global keyboard events). Your user must be
-  able to read `/dev/input`: `sudo usermod -aG input $USER`, then log out and
-  back in.
-- **Injection** prefers `ydotool`. Install it (`sudo apt install ydotool`) and
-  make sure the `ydotoold` daemon is running; `xdotool`/`xclip` only reach
+  (Wayland compositors don't expose global keyboard events).
+- **Injection** types through `ydotool`; `xdotool`/`xclip` only reach
   XWayland windows and are kept as a last resort.
+
+Both need setup once. Log in to a Wayland session (on Mint 27, pick
+"Cinnamon on Wayland" on the login screen) and, from the checkout:
+
+```bash
+./install.sh   # or ./update.sh; from a Wayland session they install ydotool
+sudo usermod -aG input $USER          # read /dev/input; ydotoold needs it too
+# log out and back in, then start the ydotool daemon (a systemd user service):
+systemctl --user enable --now ydotool
+```
+
+The scripts print a line for each step still missing. They don't join the
+group or enable the service themselves. While the daemon isn't running, a
+dictation shows the error state and a notification with the `systemctl`
+command; it types again as soon as the daemon runs, without restarting
+Verbal Code. If the hotkey can't read the keyboard, the tray shows the
+error state and a notification gives the `usermod` command.
 
 ## Troubleshooting
 
+**`verbal-code` doesn't start after an OS upgrade (`No module named verbal_code`, or "Verbal Code can't start"):**
+The venv was built for the Python the upgrade removed. Run `./update.sh` in the checkout; see [After upgrading Linux Mint](#after-upgrading-linux-mint).
+
 **No text appears after dictation:**
-On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, install `ydotool` and ensure the `ydotoold` daemon is running — injection prefers it there automatically.
+On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, check that the ydotool daemon is running (`systemctl --user status ydotool`); see [Wayland](#wayland).
 
 **Hotkey does nothing on Wayland:**
 The evdev listener needs read access to `/dev/input`. Add your user to the `input` group (`sudo usermod -aG input $USER`), log out and back in. The log says which listener is in use at startup.

@@ -12,6 +12,25 @@ below as MCC-NN).
 
 ### Added
 
+- Linux Mint 27 support (MCC-221). Verbal Code installs, updates and runs
+  on Mint 27 (Ubuntu 26.04, Python 3.14), and an install from Mint 22
+  repairs itself with one `./update.sh` after the OS upgrade. The README
+  has a supported-platforms table, an "After upgrading Linux Mint"
+  section, ROCm steps for each release, and the Wayland setup. The work:
+  Python 3.14 support
+  ([MCC-216](https://linear.app/mcclish-products/issue/MCC-216)), Parakeet
+  models pinned to a working export
+  ([MCC-222](https://linear.app/mcclish-products/issue/MCC-222)), the venv
+  rebuilt after an OS upgrade
+  ([MCC-217](https://linear.app/mcclish-products/issue/MCC-217)), a
+  launcher that says how to repair it
+  ([MCC-220](https://linear.app/mcclish-products/issue/MCC-220)), Ubuntu's
+  ROCm for the GPU
+  ([MCC-218](https://linear.app/mcclish-products/issue/MCC-218)) and
+  Wayland setup
+  ([MCC-219](https://linear.app/mcclish-products/issue/MCC-219)). See the
+  entries under Fixed.
+
 - `docs/parakeet-migraphx-spike.md`: Parakeet on an AMD GPU through ONNX
   Runtime's MIGraphX provider was tested and rejected (MCC-212). The
   provider loads on an RX 9060 XT, but dictations of varying length fail,
