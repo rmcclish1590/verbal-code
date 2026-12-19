@@ -44,6 +44,7 @@ esac
 
 # ── System dependencies (APT_PACKAGES in scripts/install-lib.sh) ──
 add_indicator_package
+add_wayland_packages
 install_missing_apt_packages
 
 # ── Python venv ──
@@ -303,6 +304,11 @@ elif [ "$DICT_STATE" = invalid ]; then
     warn "Dictionary: $DICT_NOTE; not in use until fixed"
 fi
 info "Switch models any time from the tray's Model menu (new ones download on first use)."
+if is_wayland_session; then
+    wayland_hints
+else
+    info "Wayland: log in to a Wayland session and run ./install.sh there once (it adds ydotool)."
+fi
 echo ""
 
 if app_running; then

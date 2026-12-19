@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -230,8 +231,29 @@ class ClipboardInjector(InjectorBase):
         return shutil.which("xclip") is not None and shutil.which("xdotool") is not None
 
 
+def ydotool_socket(env: dict[str, str] | None = None) -> str:
+    """Where ``ydotool`` (1.0) looks for its daemon: ``$YDOTOOL_SOCKET``,
+    else ``$XDG_RUNTIME_DIR/.ydotool_socket``, else /tmp/.ydotool_socket."""
+    env = os.environ if env is None else env
+    if env.get("YDOTOOL_SOCKET"):
+        return env["YDOTOOL_SOCKET"]
+    return os.path.join(env.get("XDG_RUNTIME_DIR") or "/tmp", ".ydotool_socket")
+
+
+YDOTOOLD_HINT = (
+    "ydotool is installed but its daemon isn't running, so it can't type. "
+    "Start it with: systemctl --user enable --now ydotool (it needs the "
+    "'input' group: sudo usermod -aG input $USER, then log out and back in)."
+)
+
+
 class YdotoolInjector(InjectorBase):
-    """Injects text via ydotool (works under Wayland without X11)."""
+    """Injects text via ydotool (works under Wayland without X11).
+
+    ydotool 1.0 only talks to its daemon, ydotoold; without it every
+    ``ydotool type`` fails, so the injector counts as available only when
+    the daemon's socket exists (MCC-219).
+    """
 
     def inject(self, text: str) -> None:
         """Type ``text`` using ``ydotool type``."""
@@ -252,8 +274,13 @@ class YdotoolInjector(InjectorBase):
             raise InjectionError(f"ydotool failed: {result.stderr.strip()}")
 
     def is_available(self) -> bool:
-        """Return True when ydotool is on PATH."""
-        return shutil.which("ydotool") is not None
+        """Return True when ydotool is on PATH and its daemon is listening."""
+        if shutil.which("ydotool") is None:
+            return False
+        if not os.path.exists(ydotool_socket()):
+            logger.warning(YDOTOOLD_HINT)
+            return False
+        return True
 
 
 class HybridInjector(InjectorBase):

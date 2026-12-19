@@ -162,7 +162,13 @@ exec "$FAKE_REAL_PYTHON3" "$@"
 
 # System tools the scripts call that must not touch the real machine.
 FAKE_TOOLS = {
-    "dpkg": "exit 0",  # every system package "installed"
+    # Every system package "installed", except those in FAKE_MISSING_APT.
+    "dpkg": ('for a; do case " ${FAKE_MISSING_APT:-} " in'
+             ' *" $a "*) exit 1 ;; esac; done'),
+    # Wayland setup checks (MCC-219): group membership and the ydotool daemon.
+    "id": 'echo "${FAKE_GROUPS:-users input}"',
+    "ydotool": "exit 0",
+    "systemctl": 'exit "${FAKE_SYSTEMCTL_RC:-0}"',
     "apt-cache": "exit 0",
     "sudo": 'echo "sudo must not run in tests: $*" >&2; exit 1',
     "gtk-update-icon-cache": "exit 0",
@@ -319,6 +325,8 @@ class Sandbox:
             "VC_SYSTEM_PYTHON3": str(self.fakebin / "python3"),
             "FAKE_VENV_PYTHON": str(self.venv_python),
             "DISPLAY": ":test",
+            "XDG_SESSION_TYPE": "x11",
+            "WAYLAND_DISPLAY": "",
             **self.extra_env,
         }
 
@@ -968,3 +976,36 @@ def test_working_venv_is_healthy_whatever_python3_is_on_path(tmp_path):
              "VC_SYSTEM_PYTHON3": str(other / "python3")},
     ).stdout
     assert "state=healthy" in out
+
+
+# ── Wayland (MCC-219) ──
+
+def test_wayland_session_adds_ydotool(sandbox):
+    sandbox.install()
+    out = _output(sandbox.run("--dry-run", XDG_SESSION_TYPE="wayland",
+                              FAKE_MISSING_APT="ydotool"))
+    assert "System packages to install: ydotool" in out
+
+
+def test_x11_session_does_not_add_ydotool(sandbox):
+    sandbox.install()
+    out = _output(sandbox.run("--dry-run", FAKE_MISSING_APT="ydotool"))
+    assert "System packages to install: none" in out
+
+
+def test_wayland_hints_name_the_group_and_the_daemon(sandbox):
+    sandbox.install()
+    result = sandbox.run(XDG_SESSION_TYPE="wayland", FAKE_GROUPS="users render",
+                         FAKE_SYSTEMCTL_RC="3")
+    assert result.returncode == 0, _output(result)
+    out = _output(result)
+    assert "sudo usermod -aG input $USER" in out
+    assert "systemctl --user enable --now ydotool" in out
+
+
+def test_wayland_ready_prints_no_hints(sandbox):
+    sandbox.install()
+    result = sandbox.run(XDG_SESSION_TYPE="wayland")
+    assert result.returncode == 0, _output(result)
+    out = _output(result)
+    assert "usermod" not in out and "enable --now ydotool" not in out

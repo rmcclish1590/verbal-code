@@ -94,3 +94,58 @@ class TestListenerFactory:
         monkeypatch.setenv("XDG_SESSION_TYPE", "")
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
         assert is_wayland_session()
+
+
+class TestInputGroupNotice:
+    """Without the 'input' group the Wayland hotkey can't work; the user
+    must be told, not just the log (MCC-219)."""
+
+    def _listener(self, monkeypatch, keyboards):
+        from verbal_code.hotkeys_evdev import EvdevHotkeyListener
+
+        errors = []
+        listener = EvdevHotkeyListener(["super"], "space", lambda: None,
+                                       lambda: None, on_error=errors.append)
+        monkeypatch.setattr(listener, "_keyboards", keyboards)
+        return listener, errors
+
+    def test_permission_error_reports_the_group_command(self, monkeypatch):
+        def denied():
+            raise PermissionError("/dev/input/event0")
+
+        listener, errors = self._listener(monkeypatch, denied)
+        listener._loop()
+        (message,) = errors
+        assert "'input' group" in message
+        assert "sudo usermod -aG input $USER" in message
+
+    def test_no_readable_keyboard_reports_it_too(self, monkeypatch):
+        listener, errors = self._listener(monkeypatch, lambda: [])
+        listener._loop()
+        assert len(errors) == 1
+
+    def test_failing_callback_is_contained(self, monkeypatch):
+        from verbal_code.hotkeys_evdev import EvdevHotkeyListener
+
+        def boom(message):
+            raise RuntimeError("tray gone")
+
+        listener = EvdevHotkeyListener(["super"], "space", lambda: None,
+                                       lambda: None, on_error=boom)
+        monkeypatch.setattr(listener, "_keyboards", lambda: [])
+        listener._loop()  # must not raise
+
+
+def test_app_shows_the_notice_in_the_tray():
+    from unittest.mock import MagicMock
+
+    from verbal_code.app import VerbalCode
+    from verbal_code.tray import TrayState
+
+    app = object.__new__(VerbalCode)
+    app._TrayState = TrayState
+    app.tray = MagicMock()
+    app._on_hotkey_unavailable("join the input group")
+    app.tray.set_state.assert_called_once_with(TrayState.ERROR)
+    title, message = app.tray.notify.call_args.args
+    assert "hotkey" in title and message == "join the input group"

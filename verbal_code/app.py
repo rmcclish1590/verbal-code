@@ -687,6 +687,7 @@ class VerbalCode:
             key=self._hotkey_key,
             on_activate=self._on_hotkey_pressed,
             on_deactivate=self._on_hotkey_released,
+            on_error=self._on_hotkey_unavailable,
         )
         self._tray_enabled: bool = tray_cfg.get("enabled", True)
         from verbal_code.transcriber import (
@@ -844,11 +845,21 @@ class VerbalCode:
             key=key,
             on_activate=self._on_hotkey_pressed,
             on_deactivate=self._on_hotkey_released,
+            on_error=self._on_hotkey_unavailable,
         )
         self.hotkey.start()
         mods_str = "+".join(modifiers)
         logger.info("Hotkey updated to %s+%s", mods_str, key)
         self.tray.notify("Verbal Code", f"Hotkey changed to {mods_str}+{key}")
+
+    def _on_hotkey_unavailable(self, message: str) -> None:
+        """The hotkey listener can't read any keyboard: show why (MCC-219).
+        Runs on the listener's thread."""
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        tray.set_state(self._TrayState.ERROR)
+        tray.notify("Verbal Code: hotkey not working", message)
 
     def _on_dictionary_requested(self) -> None:
         from verbal_code.dictionary_editor import DictionaryEditorWindow

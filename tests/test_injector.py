@@ -11,6 +11,7 @@ from verbal_code.injector import (
     YdotoolInjector,
     _build_candidate_list,
     create_injector,
+    ydotool_socket,
 )
 
 
@@ -66,11 +67,27 @@ class TestCreateInjector:
 
 class TestWaylandAutoOrder:
     @patch("verbal_code.injector.shutil.which")
-    def test_auto_prefers_ydotool_on_wayland(self, mock_which, monkeypatch):
+    def test_auto_prefers_ydotool_on_wayland(self, mock_which, monkeypatch, tmp_path):
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        socket = tmp_path / "ydotool.sock"
+        socket.touch()
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(socket))
         mock_which.return_value = "/usr/bin/anything"  # everything available
         injector = create_injector({"injection": {"method": "auto"}})
         assert isinstance(injector, YdotoolInjector)
+
+    @patch("verbal_code.injector.shutil.which")
+    def test_ydotool_without_its_daemon_falls_back_with_a_hint(
+        self, mock_which, monkeypatch, tmp_path, caplog
+    ):
+        """ydotool 1.0 can't type without ydotoold (MCC-219)."""
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(tmp_path / "missing.sock"))
+        mock_which.return_value = "/usr/bin/anything"
+        with caplog.at_level("WARNING", logger="verbal_code"):
+            injector = create_injector({"injection": {"method": "auto"}})
+        assert not isinstance(injector, YdotoolInjector)
+        assert "systemctl --user enable --now ydotool" in caplog.text
 
     @patch("verbal_code.injector.shutil.which")
     def test_auto_prefers_xdotool_on_x11(self, mock_which, monkeypatch):
@@ -285,3 +302,16 @@ class TestHybridInjector:
         mock_which.return_value = "/usr/bin/anything"
         injector = create_injector({"injection": {"method": "xdotool"}})
         assert isinstance(injector, XdotoolInjector)
+
+
+class TestYdotoolSocket:
+    def test_explicit_socket_wins(self):
+        assert ydotool_socket({"YDOTOOL_SOCKET": "/x/s",
+                               "XDG_RUNTIME_DIR": "/run/user/1"}) == "/x/s"
+
+    def test_runtime_dir(self):
+        assert ydotool_socket({"XDG_RUNTIME_DIR": "/run/user/1"}) == \
+            "/run/user/1/.ydotool_socket"
+
+    def test_tmp_fallback(self):
+        assert ydotool_socket({}) == "/tmp/.ydotool_socket"
