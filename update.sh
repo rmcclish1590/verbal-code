@@ -77,6 +77,7 @@ if [ "$DRY_RUN" = true ]; then
     fi
     info "Installed:  $OLD_VERSION ($OLD_COMMIT)"
     info "This build: $(source_version "$SCRIPT_DIR") ($NEW_COMMIT)"
+    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
     info "Extras kept: ${EXTRAS:-none}"
     mapfile -t MISSING < <(missing_apt_packages)
     info "System packages to install: ${MISSING[*]:-none}"
@@ -221,6 +222,7 @@ NEW_COMMIT=$(source_commit "$SCRIPT_DIR")
 
 # ── Build ──
 install_missing_apt_packages
+EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
 build_package "$SCRIPT_DIR" "$EXTRAS"
 
 # ── Back up ──
