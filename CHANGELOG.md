@@ -216,6 +216,14 @@ below as MCC-NN).
 
 ### Fixed
 
+- Python 3.14, the Python of Linux Mint 27 (MCC-216). Every dependency,
+  both optional engines included, installs on it, and the test suite passes.
+  CI now runs on Python 3.10, 3.12 and 3.14. When an optional engine
+  (moonshine, vosk) has no build for the running Python, `install.sh` and
+  `update.sh` skip it with a one-line warning instead of failing. The
+  `brotli` and `filelock` pins stay: Mint 27's `filelock` 3.20.3 is still
+  too old for huggingface_hub. They are now in `requirements.txt` too.
+
 - Model downloads no longer print `BaseFileLock.__del__` tracebacks
   (MCC-214). The venv now gets its own `filelock` 3.24 or later instead of
   Mint's 3.13.1, which is too old for the `fallback_to_soft` argument

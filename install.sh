@@ -83,6 +83,7 @@ case "$STT_CHOICE" in
         EXTRAS=""
         ;;
 esac
+EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
 
 # Older installs pulled in torch (~2 GB) for Silero VAD; faster-whisper's
 # bundled ONNX VAD replaced it, so reclaim the space on upgrade.
@@ -234,11 +235,14 @@ write_stamp "$(source_version "$SCRIPT_DIR")" "$(source_commit "$SCRIPT_DIR")" \
     "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
 
 # ── PATH check ──
-if ! echo "$PATH" | tr ':' '\n' | grep -q "$HOME/.local/bin"; then
-    warn "$HOME/.local/bin is not in your PATH"
-    warn "Add this to your ~/.bashrc or ~/.profile:"
-    warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
-fi
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *)
+        warn "$HOME/.local/bin is not in your PATH"
+        warn "Add this to your ~/.bashrc or ~/.profile:"
+        warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+        ;;
+esac
 
 # ── Done ──
 echo ""

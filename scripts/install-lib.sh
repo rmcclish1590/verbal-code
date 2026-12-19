@@ -202,6 +202,29 @@ detect_extras() {
     fi
 }
 
+# An optional engine can lag a new Python release (MCC-216): an extra in
+# spec $2 whose dependencies don't resolve for the venv's Python is named
+# in one warning and left out, so it can't fail the install or update.
+# Prints the extras spec that remains ("" when none do).
+installable_extras() {  # repo extras
+    local repo=$1 spec=$2 extra py kept=() wanted=()
+    [ -n "$spec" ] || return 0
+    py=$("$PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \
+        || py="?"
+    IFS=, read -ra wanted <<< "${spec//[][]/}"
+    for extra in "${wanted[@]}"; do
+        if "$PYTHON" -m pip install --dry-run --quiet -e "${repo}[$extra]" &>/dev/null; then
+            kept+=("$extra")
+        else
+            warn "Skipping the optional $extra engine: its packages don't install on Python $py (yet). The other engines are unaffected." >&2
+        fi
+    done
+    if [ ${#kept[@]} -gt 0 ]; then
+        local IFS=,
+        echo "[${kept[*]}]"
+    fi
+}
+
 # Resolves the dependencies of repo $1 with extras $2 without installing
 # anything, and prints pip's "Would install ..." package list.
 resolve_package() {

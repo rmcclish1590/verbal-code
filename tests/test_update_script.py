@@ -43,6 +43,11 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
         install)
             if [[ " $* " == *" --dry-run "* ]]; then
                 [ "${FAKE_FAIL:-}" = resolve ] && exit 1
+                # An extra with no build for this Python (MCC-216).
+                if [ -n "${FAKE_UNRESOLVABLE:-}" ] \
+                    && [[ "$*" == *"[$FAKE_UNRESOLVABLE]"* ]]; then
+                    exit 1
+                fi
                 echo "Would install verbal-code-0.1.0"
                 exit 0
             fi
@@ -363,6 +368,18 @@ def test_update_keeps_installed_extras(sandbox):
     result = sandbox.run(FAKE_INSTALLED="vosk")
     assert result.returncode == 0, _output(result)
     assert sandbox.real_installs() == [f"pip install --quiet -e {sandbox.repo}[vosk]"]
+
+
+def test_extra_without_a_build_for_this_python_is_skipped(sandbox):
+    sandbox.install()
+    result = sandbox.run(FAKE_INSTALLED="useful-moonshine-onnx vosk",
+                         FAKE_UNRESOLVABLE="vosk")
+    assert result.returncode == 0, _output(result)
+    assert sandbox.real_installs() == [
+        f"pip install --quiet -e {sandbox.repo}[moonshine]"]
+    lines = [line for line in _output(result).splitlines() if "vosk engine" in line]
+    assert len(lines) == 1
+    assert "Skipping the optional vosk engine" in lines[0]
 
 
 def test_failed_build_changes_nothing(sandbox):
