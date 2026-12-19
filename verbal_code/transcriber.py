@@ -271,6 +271,9 @@ def cuda_device_count() -> tuple[int, str]:
     """(GPUs CTranslate2 can see, why none) — CUDA or ROCm alike. Never
     raises: a broken GPU build reads as zero devices."""
     try:
+        from verbal_code import rocm_sdk
+
+        rocm_sdk.preload()  # AMD's own ROCm when installed (MCC-223)
         import ctranslate2
 
         return ctranslate2.get_cuda_device_count(), ""
@@ -451,6 +454,9 @@ class WhisperTranscriber(TranscriberBase):
     # ── Loading ──
 
     def _build(self, device: str, compute_type: str) -> tuple[Any, Any]:
+        from verbal_code import rocm_sdk
+
+        rocm_sdk.preload()  # before faster_whisper imports ctranslate2
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
         t0 = time.monotonic()

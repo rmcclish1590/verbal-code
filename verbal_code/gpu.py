@@ -186,6 +186,9 @@ class GpuReport:
     # Information that needs no action to keep working, e.g. a slower
     # rocBLAS build or stale loader-cache entries (MCC-218).
     notes: list[str] = field(default_factory=list)
+    # Whether the system's rocBLAS links hipBLASLt; None when no rocBLAS was
+    # checked. False selects AMD's own libraries (rocm_sdk, MCC-223).
+    rocblas_hipblaslt: bool | None = None
 
     def library_problems(self) -> list[LibraryStatus]:
         """The libraries that would stop the ROCm wheel from importing."""
@@ -233,6 +236,7 @@ class _VendorResult:
     fix: str = ""
     libraries: list[LibraryStatus] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    rocblas_hipblaslt: bool | None = None
 
 
 _README_FIX = "see README → GPU acceleration"
@@ -632,7 +636,11 @@ def _detect_amd(
     libraries, stale_dirs = _check_rocm_libraries(
         ld_cache, exists, rocm_lib_dir, needed, conf_dirs(), ROCM_WHEEL_NEEDS,
         rocm_libraries(source), system_dirs)
-    notes = _library_notes(libraries, stale_dirs, needed)
+    notes = _library_notes(libraries, stale_dirs)
+    rocblas = next((lib for lib in libraries
+                    if lib.name == "librocblas.so.5" and lib.path), None)
+    hipblaslt = (None if rocblas is None
+                 else "libhipblaslt.so.1" in needed(rocblas.path))
     problems = [lib for lib in libraries if lib.status in (LIB_MISSING, LIB_STALE)]
     if problems:
         detail, fix, hint = _library_failure(problems, source)
@@ -665,6 +673,8 @@ def _detect_amd(
         if chosen is None and device.supported:
             chosen = device
 
+    if hipblaslt is False:
+        notes.insert(0, _hipblaslt_note(chosen))
     if chosen is None:
         found = ", ".join(a["name"] for a in agents)
         result = failed(f"no GPU target the ROCm wheel supports (found {found})",
@@ -681,24 +691,37 @@ def _detect_amd(
         needs_ld_library_path=in_rocm_dir,
         libraries=libraries,
         notes=notes,
+        rocblas_hipblaslt=hipblaslt,
     )
+
+
+def _hipblaslt_note(chosen: GpuDevice | None) -> str:
+    """The system's rocBLAS has no hipBLASLt (Ubuntu's ROCm packages): what
+    that means for this GPU, and whether AMD's own libraries cover it."""
+    from verbal_code import rocm_sdk
+
+    base = "This rocBLAS (Ubuntu's ROCm packages) is built without hipBLASLt"
+    family = rocm_sdk.family_for(chosen.target) if chosen else None
+    if family is None:
+        return (f"{base}, so Whisper on the GPU may be slower than with AMD's "
+                "ROCm. See README → GPU acceleration.")
+    generic = f"{base} and has only generic kernels for {chosen.target}"
+    sdk = rocm_sdk.installed()
+    if sdk is not None and sdk.family == family and not rocm_sdk.disabled():
+        return (f"{generic}. Whisper uses AMD's ROCm {rocm_sdk.VERSION} "
+                f"libraries instead ({sdk.path}).")
+    return (f"{generic}, so Whisper on the GPU is about 2x slower. ./update.sh or "
+            f"verbal-code --doctor --fix downloads AMD's ROCm {rocm_sdk.VERSION} "
+            f"libraries (~{family.download_size // 1_000_000_000 + 1} GB) to fix "
+            "that.")
 
 
 def _library_notes(
     libraries: list[LibraryStatus],
     stale_dirs: set[str],
-    needed: Callable[[str], list[str]],
 ) -> list[str]:
     """Things about the ROCm libraries worth knowing that need no fix."""
     notes = []
-    rocblas = next((lib for lib in libraries
-                    if lib.name == "librocblas.so.5" and lib.path), None)
-    if rocblas is not None and "libhipblaslt.so.1" not in needed(rocblas.path):
-        notes.append(
-            "This rocBLAS is built without hipBLASLt (Ubuntu's ROCm packages): "
-            "Whisper on the GPU is about 2x slower than with AMD's ROCm 7.2 "
-            "packages, but uses ~500 MB less RAM. See README → GPU acceleration."
-        )
     gone = sorted(d for d in stale_dirs if d)
     if gone:
         notes.append(
@@ -925,6 +948,7 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
         needs_ld_library_path=chosen_result.needs_ld_library_path,
         libraries=libraries,
         notes=notes,
+        rocblas_hipblaslt=chosen_result.rocblas_hipblaslt,
     )
 
 

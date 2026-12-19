@@ -367,11 +367,33 @@ works exactly as on CPU.
   sudo apt install rocminfo libamdhip64-7 libhipblas3 libhiprand1
   ```
 
-  Ubuntu builds rocBLAS without hipBLASLt, so Whisper is slower than with
-  AMD's packages. On an RX 9060 XT, `large-v3-turbo` takes 833 ms for 3.8 s
-  of speech and 1053 ms for 14.9 s, against 362/469 ms on Mint 22, and the
-  app uses about 500 MB less RAM. That is still far faster than the CPU.
-  AMD's repository has no packages for Ubuntu 26.04 yet.
+  Ubuntu builds rocBLAS without hipBLASLt, and for RDNA4 GPUs (RX 9060 /
+  9070, gfx1200 / gfx1201) it ships only generic kernels, which makes
+  Whisper about 2x slower. For those GPUs, `./install.sh` and `./update.sh`
+  also download **AMD's own ROCm 7.13 libraries**: the two pip wheels AMD
+  publishes for the gfx120X family at `repo.amd.com`, pinned and checked
+  against SHA-256 hashes in `verbal_code/rocm_sdk.py`. That's a 1.4 GB
+  download, and 4.6 GB on disk in `~/.local/share/verbal-code/rocm-sdk/`.
+  Whisper loads them in place of the system's ROCm. They need no `sudo`, a
+  failed download only leaves Whisper on Ubuntu's ROCm, and `./uninstall.sh`
+  removes them. `verbal-code --doctor` shows which libraries Whisper uses,
+  and `verbal-code --doctor --fix` installs them on an existing setup.
+
+  | RX 9060 XT, `large-v3-turbo` | 3.8 s of speech | 14.9 s | Host RAM in use |
+  |---|---|---|---|
+  | Mint 22, AMD's ROCm 7.2 | 362 ms | 469 ms | 1017 MB |
+  | Mint 27, Ubuntu's ROCm 7.1 | 852 ms | 1072 ms | 455 MB |
+  | Mint 27, AMD's ROCm 7.13 libraries | 395 ms | 520 ms | 1100 MB |
+
+  hipBLASLt accounts for the whole gain, and for the extra RAM. The
+  remaining 9–12% against Mint 22 isn't hipBLASLt; it may come from ROCm
+  7.13 against 7.2, the kernel or Python 3.14. AMD's repository has no
+  ROCm 7.2 packages for Ubuntu 26.04 to compare. To keep Ubuntu's ROCm
+  instead (no download, ~650 MB less RAM, 2x the latency), export
+  `VERBAL_CODE_ROCM_SDK=0` in your session (for example in `~/.profile`)
+  and run `./update.sh`. The installer and updater then skip the download,
+  and the app doesn't load the libraries. Delete
+  `~/.local/share/verbal-code/rocm-sdk/` to free the space.
 
   **Mint 21 and 22 (Ubuntu 22.04 / 24.04): ROCm 7.2 from
   [AMD's repository](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)**,
@@ -498,6 +520,8 @@ session on CPU. Run `verbal-code --doctor` for the details.
   index.
 - `VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu ./install.sh` overrides the
   installer's detection.
+- `VERBAL_CODE_ROCM_SDK=0` keeps Whisper on the system's ROCm on Mint 27,
+  without AMD's own libraries (see Requirements above).
 
 ### Audio
 

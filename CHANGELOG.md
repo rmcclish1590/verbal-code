@@ -12,6 +12,15 @@ below as MCC-NN).
 
 ### Added
 
+- Whisper on the GPU is twice as fast on Linux Mint 27 with an RX 9060 /
+  9070 ([MCC-223](https://linear.app/mcclish-products/issue/MCC-223)).
+  Ubuntu's ROCm has no hipBLASLt and only generic kernels for these GPUs,
+  so `./install.sh`, `./update.sh` and `verbal-code --doctor --fix` now
+  download AMD's own ROCm 7.13 libraries for them. That's 1.4 GB, pinned and
+  SHA-256-checked, unpacked to `~/.local/share/verbal-code/rocm-sdk/`, with
+  no `sudo`. On an RX 9060 XT, `large-v3-turbo` takes 395/520 ms for
+  3.8 s/14.9 s of speech, down from 852/1072 ms, using about 650 MB more
+  RAM. `VERBAL_CODE_ROCM_SDK=0` keeps Ubuntu's ROCm.
 - Linux Mint 27 support (MCC-221). Verbal Code installs, updates and runs
   on Mint 27 (Ubuntu 26.04, Python 3.14), and an install from Mint 22
   repairs itself with one `./update.sh` after the OS upgrade. The README

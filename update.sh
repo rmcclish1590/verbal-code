@@ -111,6 +111,7 @@ if [ "$DRY_RUN" = true ]; then
             warn "Dependencies do not resolve for this checkout; a real run would stop here."
         fi
         info "GPU backend: $(ct2_backend_plan)"
+        info "AMD's ROCm libraries: $(rocm_sdk_plan)"
     fi
     # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
     if [ "$(read_stamp gpu_backend)" = rocm ]; then
@@ -295,6 +296,9 @@ fi
 DEPLOYED=true
 rm -rf "$UPDATE_BACKUP_DIR"
 ok "Deployed"
+# After the deploy, not before: a slow or failed 1.4 GB download must never
+# roll back a working update (MCC-223).
+ensure_rocm_sdk
 
 # ── Verify user data ──
 snapshot_user_data > "$WORK_DIR/user-data.after"

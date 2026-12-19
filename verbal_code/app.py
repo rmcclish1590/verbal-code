@@ -382,6 +382,12 @@ def _assert_stt_engine_available(engine: str) -> None:
     import importlib
 
     module, pip_name = _STT_ENGINE_PACKAGES[engine]
+    if engine == "whisper":
+        # faster_whisper imports ctranslate2: AMD's own ROCm libraries, when
+        # installed, must be loaded first (MCC-223).
+        from verbal_code import rocm_sdk
+
+        rocm_sdk.preload()
     try:
         importlib.import_module(module)
     except ImportError:

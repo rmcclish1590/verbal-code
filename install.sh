@@ -155,6 +155,7 @@ elif [ -n "${GPU_DESCRIPTION[1]:-}" ]; then
     warn "${GPU_DESCRIPTION[1]}"
 fi
 install_ct2_backend "$GPU_BACKEND"
+ensure_rocm_sdk
 
 # ── Config file ──
 CONFIG_CREATED=false

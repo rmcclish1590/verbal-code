@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from verbal_code import __version__, gpu, memstats
+from verbal_code import __version__, gpu, memstats, rocm_sdk
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -35,6 +35,7 @@ MEMORY_ENV_VARS = (
 )
 _CT2_PROBE_TIMEOUT_SECONDS = 60  # first import of a ROCm build can be slow
 _CT2_PROBE = (
+    "from verbal_code import rocm_sdk; rocm_sdk.preload(); "
     "import ctranslate2; print(ctranslate2.__version__); "
     "print(ctranslate2.get_cuda_device_count())"
 )
@@ -221,6 +222,8 @@ def run_doctor(
     line("Backend marker", marker or "none (installed before GPU support)")
     line("Installed build", flavor_name + (f" {flavor_version}"
                                            if flavor_version else ""))
+    if report.recommended_backend == "rocm" or rocm_sdk.installed():
+        line("AMD ROCm libraries", rocm_sdk.describe(env=env))
     if probe.imported:
         line("CUDA/HIP devices", probe.device_count)
     else:
@@ -295,6 +298,31 @@ def _print_app_memory(
         line("  Host PSS", memstats.format_bytes(snap.pss))
         if show_vram:
             line("  Process VRAM", memstats.format_bytes(snap.vram))
+
+
+def _fix_rocm_sdk(report: gpu.GpuReport, out: TextIO,
+                  ask: Callable[[str], str]) -> None:
+    """AMD's own ROCm libraries (MCC-223): install them when this GPU needs
+    them, after asking; remove them when nothing does."""
+    family = rocm_sdk.wanted(report)
+    current = rocm_sdk.installed()
+    if family is None:
+        if current is not None:
+            rocm_sdk.remove()
+            print("Removed AMD's ROCm libraries: this setup doesn't need them.",
+                  file=out)
+        return
+    if current is not None and current.family == family:
+        print(f"AMD's ROCm {rocm_sdk.VERSION} libraries are already installed.",
+              file=out)
+        return
+    if not _ask(f"Download AMD's ROCm {rocm_sdk.VERSION} libraries for "
+                f"{family.name} (~{family.download_size // 1_000_000} MB, "
+                f"~{rocm_sdk.UNPACKED_BYTES // 1_000_000_000} GB on disk) to make "
+                "Whisper on the GPU about 2x faster?", ask):
+        return
+    code, message = rocm_sdk.ensure(report)
+    print(message, file=out)
 
 
 def _ask(question: str, ask: Callable[[str], str]) -> bool:
@@ -373,6 +401,8 @@ def run_fix(
             and not report.library_problems()):
         print(report.hint, file=out)
 
+    if backend == "rocm" or rocm_sdk.installed():
+        _fix_rocm_sdk(report if backend == "rocm" else gpu.GpuReport(), out, ask)
     if gpu.write_marker(backend, wheel,
                         report.needs_ld_library_path and backend == "rocm"):
         print(f"Recorded backend: {backend}", file=out)
