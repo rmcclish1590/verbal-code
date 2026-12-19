@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 import types
@@ -7,6 +8,7 @@ import pytest
 
 from verbal_code.transcriber import (
     AVAILABLE_MODELS,
+    PARAKEET_EXPORTS,
     ParakeetTranscriber,
     SherpaOnnxTranscriber,
     TranscriberBase,
@@ -16,6 +18,7 @@ from verbal_code.transcriber import (
     create_transcriber,
     current_selection,
     installed_engines,
+    parakeet_files,
     physical_core_count,
 )
 
@@ -296,12 +299,37 @@ class _FakeParakeetModel:
 
 
 @pytest.fixture
-def fake_onnx_asr(monkeypatch):
+def fake_hub(monkeypatch, tmp_path):
+    """Stand-in huggingface_hub: snapshot_download records its calls and
+    "downloads" the requested files into a per-revision directory; with
+    ``cached`` False a local-only lookup finds nothing."""
+    hub = types.SimpleNamespace(calls=[], cached=True)
+
+    def snapshot_download(repo, *, revision, allow_patterns, local_files_only):
+        hub.calls.append((repo, revision, tuple(allow_patterns), local_files_only))
+        path = tmp_path / "hub" / repo.replace("/", "--") / revision
+        if local_files_only and not hub.cached:
+            raise FileNotFoundError(f"{repo}@{revision} is not cached")
+        if not local_files_only or not path.exists():
+            # A download, or the first look at a cache that already has it.
+            path.mkdir(parents=True, exist_ok=True)
+            for name in allow_patterns:
+                if "?" not in name:
+                    (path / name).write_text("x")
+        return str(path)
+
+    hub.snapshot_download = snapshot_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    return hub
+
+
+@pytest.fixture
+def fake_onnx_asr(monkeypatch, fake_hub):
     """Stand-in onnx_asr module recording load_model() arguments."""
     module = types.SimpleNamespace(loads=[], model=_FakeParakeetModel())
 
-    def load_model(name, **kwargs):
-        module.loads.append((name, kwargs))
+    def load_model(name, path=None, **kwargs):
+        module.loads.append((name, {"path": path, **kwargs}))
         return module.model
 
     module.load_model = load_model
@@ -380,54 +408,99 @@ class TestParakeetTranscriber:
         t.unload_model()
         assert t._model is None
 
-    def test_110m_model_loads_from_its_hugging_face_repo(self, fake_onnx_asr):
+    def test_110m_model_loads_by_type_from_its_pinned_repo(
+        self, fake_onnx_asr, fake_hub
+    ):
         # onnx-asr has no alias for the 110M model (MCC-130).
         ParakeetTranscriber("nemo-parakeet-tdt_ctc-110m", cpu_threads=2).load_model()
-        assert fake_onnx_asr.loads[0][0] == (
-            "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx"
+        name, kwargs = fake_onnx_asr.loads[0]
+        assert name == "nemo-conformer-tdt"
+        repo, revision, _, _ = fake_hub.calls[0]
+        assert (repo, revision) == (
+            "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx",
+            "40cd0e28e787fc8a2635abf5258e0f886b5304a9",
+        )
+        assert kwargs["path"].endswith(revision)
+
+
+class TestParakeetPinnedExports:
+    """Every catalog model loads from a pinned commit (MCC-222): the 0.6B
+    repos' December 2026 re-exports transcribe to empty text."""
+
+    def test_every_catalog_model_is_pinned_to_a_full_commit(self):
+        assert set(PARAKEET_EXPORTS) == set(AVAILABLE_MODELS["parakeet"])
+        for export in PARAKEET_EXPORTS.values():
+            assert len(export.revision) == 40
+            int(export.revision, 16)
+
+    def test_known_good_revisions(self):
+        assert PARAKEET_EXPORTS["nemo-parakeet-tdt-0.6b-v2"].revision.startswith(
+            "adf8a747"
+        )
+        assert PARAKEET_EXPORTS["nemo-parakeet-tdt-0.6b-v3"].revision.startswith(
+            "96a516af"
         )
 
+    def test_cached_snapshot_loads_without_network(self, fake_onnx_asr, fake_hub):
+        ParakeetTranscriber(cpu_threads=2).load_model()
+        assert [c[3] for c in fake_hub.calls] == [True]
+        name, kwargs = fake_onnx_asr.loads[0]
+        assert name == "nemo-parakeet-tdt-0.6b-v2"
+        assert kwargs["path"].endswith("adf8a747f5575a5305f17542fba5c695b2adea18")
 
-@pytest.fixture
-def fake_resolver(monkeypatch):
-    """Stand-in onnx_asr.loader whose resolver records calls and can report
-    files as missing from the local cache."""
-    loader = types.SimpleNamespace(calls=[], cached=True)
+    def test_missing_snapshot_is_downloaded_at_the_pinned_commit(
+        self, fake_onnx_asr, fake_hub
+    ):
+        fake_hub.cached = False
+        ParakeetTranscriber("nemo-parakeet-tdt-0.6b-v3", cpu_threads=2).load_model()
+        assert [(c[1], c[3]) for c in fake_hub.calls] == [
+            ("96a516af41686ac16739edcdf3f3292d8cab5789", True),
+            ("96a516af41686ac16739edcdf3f3292d8cab5789", False),
+        ]
 
-    class Resolver:
-        def __init__(self, model, offline):
-            self.model, self.offline = model, offline
+    def test_only_the_selected_quantization_is_fetched(self):
+        assert parakeet_files("int8") == [
+            "config.json", "vocab.txt",
+            "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
+            "encoder-model.int8.onnx?data", "decoder_joint-model.int8.onnx?data",
+        ]
+        assert "encoder-model.onnx" in parakeet_files(None)
 
-        def resolve_model(self, *, quantization):
-            loader.calls.append((self.model, self.offline, quantization))
-            if self.offline and not loader.cached:
-                raise FileNotFoundError("encoder-model.int8.onnx")
-            return {}
-
-    loader.create_asr_resolver = lambda model, offline=None: Resolver(model, offline)
-    monkeypatch.setitem(sys.modules, "onnx_asr", types.SimpleNamespace())
-    monkeypatch.setitem(sys.modules, "onnx_asr.loader", loader)
-    return loader
+    def test_model_outside_the_catalog_loads_by_name(self, fake_onnx_asr, fake_hub):
+        ParakeetTranscriber("nemo-parakeet-rnnt-0.6b", cpu_threads=2).load_model()
+        assert fake_onnx_asr.loads[0][0] == "nemo-parakeet-rnnt-0.6b"
+        assert fake_onnx_asr.loads[0][1]["path"] is None
+        assert fake_hub.calls == []
 
 
 class TestParakeetDownload:
-    """install.sh pre-downloads the model via these (MCC-130)."""
+    """install.sh pre-downloads the model via these (MCC-130), at the
+    pinned commit (MCC-222)."""
 
-    def test_cached_model_is_reported_downloaded_offline(self, fake_resolver):
+    def test_cached_model_is_reported_downloaded_offline(self, fake_hub):
         assert ParakeetTranscriber(cpu_threads=2).is_model_downloaded() is True
-        assert fake_resolver.calls == [("nemo-parakeet-tdt-0.6b-v2", True, "int8")]
+        assert [c[3] for c in fake_hub.calls] == [True]
 
-    def test_missing_files_mean_not_downloaded(self, fake_resolver):
-        fake_resolver.cached = False
+    def test_missing_files_mean_not_downloaded(self, fake_hub):
+        fake_hub.cached = False
         assert ParakeetTranscriber(cpu_threads=2).is_model_downloaded() is False
+        assert [c[3] for c in fake_hub.calls] == [True]
 
-    def test_download_fetches_only_the_selected_quantization(self, fake_resolver):
+    def test_incomplete_snapshot_is_not_downloaded(self, fake_hub, tmp_path):
+        t = ParakeetTranscriber(cpu_threads=2)
+        path = t._snapshot(local_files_only=True)
+        os.remove(os.path.join(path, "encoder-model.int8.onnx"))
+        assert t.is_model_downloaded() is False
+
+    def test_download_fetches_only_the_selected_quantization(self, fake_hub):
+        fake_hub.cached = False
         ParakeetTranscriber(
             "nemo-parakeet-tdt_ctc-110m", quantization="", cpu_threads=2
         ).download_model()
-        assert fake_resolver.calls == [
-            ("OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx", None, None)
-        ]
+        repo, revision, patterns, local_only = fake_hub.calls[-1]
+        assert repo == "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx"
+        assert local_only is False
+        assert patterns == tuple(parakeet_files(None))
 
 
 class TestDefaultDownload:

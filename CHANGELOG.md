@@ -216,6 +216,14 @@ below as MCC-NN).
 
 ### Fixed
 
+- Parakeet transcribed nothing after a fresh model download (MCC-222).
+  Between 12 and 17 December 2026 the upstream ONNX exports of Parakeet
+  0.6B v2 and v3 were replaced, and onnx-asr decodes the new files to
+  empty or garbled text. Each Parakeet model now downloads and loads a
+  pinned Hugging Face commit, the last good revision, so an upstream
+  change can't alter what the app runs. A model already cached at that
+  commit loads without the network.
+
 - Python 3.14, the Python of Linux Mint 27 (MCC-216). Every dependency,
   both optional engines included, installs on it, and the test suite passes.
   CI now runs on Python 3.10, 3.12 and 3.14. When an optional engine
