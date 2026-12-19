@@ -21,8 +21,8 @@ def _report(backend: str, vendor: str = "amd") -> gpu.GpuReport:
         return gpu.GpuReport()
     if backend == "cpu":
         return gpu.GpuReport(
-            vendor, [device], False, "ROCm 6.x found; ROCm 7.2+ required", "cpu",
-            hint="AMD GPU found but ROCm 6.x found; ROCm 7.2+ required.",
+            vendor, [device], False, "ROCm 6.x found; ROCm 7 required", "cpu",
+            hint="AMD GPU found but ROCm 6.x found; ROCm 7 required.",
         )
     return gpu.GpuReport(vendor, [device], True, "ROCm 7 runtime found",
                          backend, chosen=device)

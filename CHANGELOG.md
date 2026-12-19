@@ -216,6 +216,21 @@ below as MCC-NN).
 
 ### Fixed
 
+- Whisper on an AMD GPU works with Ubuntu's own ROCm packages, as on Linux
+  Mint 27 (MCC-218). GPU detection finds the ROCm libraries wherever the
+  loader does (`/usr/lib/x86_64-linux-gnu` as well as `/opt/rocm/lib`),
+  and skips loader-cache entries for files an OS upgrade removed.
+  `--doctor` and the installer name the packages for the running release:
+  Ubuntu's archive names on Mint 27 (`sudo apt install rocminfo
+  libamdhip64-7 libhipblas3 libhiprand1`), AMD's repository on Mint 21
+  and 22. Messages ask for ROCm 7, not 7.2+: the pinned CTranslate2 wheel
+  runs on Ubuntu's ROCm 7.1. `--doctor` notes that Ubuntu's rocBLAS is
+  built without hipBLASLt. On an RX 9060 XT, Whisper large-v3-turbo then
+  takes about 2.2 times as long as with AMD's ROCm 7.2 (833 ms against
+  362 ms for 3.8 s of speech) and uses about 500 MB less RAM. The
+  launcher adds `/opt/rocm/lib` to `LD_LIBRARY_PATH` only while that
+  directory holds the HIP runtime.
+
 - The `verbal-code` launcher says why it can't start (MCC-220). When its
   venv is missing, or was built for a Python the system no longer runs,
   it prints one line with the cause and the exact command that repairs

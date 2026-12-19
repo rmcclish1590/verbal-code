@@ -209,6 +209,8 @@ def run_doctor(
             print(f"    {lib.name:<{width}}{lib.describe()}", file=out)
     if report.hint:
         line("Hint", report.hint)
+    for note in report.notes:
+        line("Note", note)
     if report.fix and report.library_problems():
         line("Fix", report.fix)
     line("Recommended backend", report.recommended_backend)

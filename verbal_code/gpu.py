@@ -52,6 +52,18 @@ ROCM_OFFICIAL_TARGETS = ("gfx1100", "gfx1101", "gfx1200", "gfx1201")
 
 ROCM_LIB_DIR = "/opt/rocm/lib"
 LD_SO_CONF = "/etc/ld.so.conf"
+# Where the loader still looks after its cache (glibc's built-in path on
+# Debian/Ubuntu x86-64): a library here loads even when the cache is stale.
+# Ubuntu's own ROCm packages (26.04+, Linux Mint 27) install here (MCC-218).
+SYSTEM_LIB_DIRS = (
+    "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
+    "/lib64", "/usr/lib64", "/lib", "/usr/lib",
+)
+OS_RELEASE = "/etc/os-release"
+# Ubuntu releases whose ROCm 7 comes only from AMD's repository
+# (repo.radeon.com, under /opt/rocm): Linux Mint 21 and 22. Later ones ship
+# it in their own archive, under other package names (MCC-218).
+AMD_REPO_CODENAMES = frozenset({"jammy", "noble"})
 # The libraries the pinned wheel needs, and their packages, live beside the
 # pin: verbal_code.ct2_backend.ROCM_WHEEL_NEEDS / ROCM_LIBRARIES (MCC-201).
 # glibc and the compiler runtime are always present; never walked.
@@ -171,6 +183,9 @@ class GpuReport:
     # Every library the ROCm wheel would load, when an AMD GPU got as far
     # as the library check (MCC-201).
     libraries: list[LibraryStatus] = field(default_factory=list)
+    # Information that needs no action to keep working, e.g. a slower
+    # rocBLAS build or stale loader-cache entries (MCC-218).
+    notes: list[str] = field(default_factory=list)
 
     def library_problems(self) -> list[LibraryStatus]:
         """The libraries that would stop the ROCm wheel from importing."""
@@ -217,10 +232,49 @@ class _VendorResult:
     hint: str = ""
     fix: str = ""
     libraries: list[LibraryStatus] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 _README_FIX = "see README → GPU acceleration"
-_ROCM_FIX = "install ROCm 7.2+ (" + _README_FIX + ")"
+
+
+def _rocm_fix(source: str) -> str:
+    """How to install the ROCm runtime the wheel needs, for its source."""
+    if source == "amd":
+        return "install ROCm 7 from AMD's repository (" + _README_FIX + ")"
+    from verbal_code.ct2_backend import ROCM_UBUNTU_PACKAGES
+
+    return "sudo apt install " + " ".join(ROCM_UBUNTU_PACKAGES)
+
+
+def read_os_release(path: str = OS_RELEASE) -> dict[str, str]:
+    """/etc/os-release as a dict ({} when unreadable)."""
+    return parse_os_release(_read(path) or "")
+
+
+def parse_os_release(text: str) -> dict[str, str]:
+    release: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip():
+            release[key.strip()] = value.strip().strip('"').strip("'")
+    return release
+
+
+def rocm_package_source(
+    hip_path: str = "", release: Mapping[str, str] | None = None
+) -> str:
+    """Where this machine's ROCm comes from: "amd" (AMD's repository, under
+    /opt/rocm) or "ubuntu" (the distribution's archive). From where
+    libamdhip64 loads when it does; else from the Ubuntu release Mint is
+    based on (MCC-218)."""
+    if hip_path:
+        real = os.path.realpath(hip_path)
+        return "amd" if real.startswith("/opt/rocm") or \
+            hip_path.startswith("/opt/rocm") else "ubuntu"
+    release = read_os_release() if release is None else release
+    codename = release.get("UBUNTU_CODENAME") or release.get("VERSION_CODENAME", "")
+    return "amd" if codename in AMD_REPO_CODENAMES else "ubuntu"
 
 
 # ── Small helpers ──
@@ -358,16 +412,25 @@ def _check_rocm_libraries(
     conf_dirs: list[str],
     roots: tuple[str, ...],
     table: Mapping[str, tuple[str, tuple[str, ...]]],
-) -> list[LibraryStatus]:
-    """Every library the ROCm wheel would load, in one pass.
+    system_dirs: tuple[str, ...] = SYSTEM_LIB_DIRS,
+) -> tuple[list[LibraryStatus], set[str]]:
+    """Every library the ROCm wheel would load, in one pass, and the
+    directories of loader-cache entries that point at deleted files.
 
     Starts from the wheel's own needs (``roots``) and follows the real
-    DT_NEEDED entries of each ROCm library it finds; ``ldd`` on the wheel
-    can't do that for a library that is itself missing. For a missing
-    library, ``table``'s known dependencies are checked instead, so
-    hiprand and the rocrand behind it show up together. Distribution
-    libraries are checked but not walked.
+    DT_NEEDED entries of each ROCm library it finds, wherever it is
+    (/opt/rocm/lib for AMD's packages, the multiarch directory for
+    Ubuntu's; MCC-218); ``ldd`` on the wheel can't do that for a library
+    that is itself missing. For a missing library, ``table``'s known
+    dependencies are checked instead, so hiprand and the rocrand behind it
+    show up together. Distribution libraries are checked but not walked.
+
+    A cache entry whose file is gone (left by a removed ROCm, e.g. after an
+    OS upgrade) doesn't count: like the loader, the check then looks in the
+    system directories.
     """
+    from verbal_code.ct2_backend import DISTRIBUTION_LIBRARIES
+
     cache = _parse_ld_cache(ld_cache)
     # The cache can lag the disk only when the loader is configured for the
     # ROCm directory: then `sudo ldconfig` is the fix. Otherwise the launcher
@@ -376,6 +439,7 @@ def _check_rocm_libraries(
         _same_dir(os.path.dirname(p), rocm_lib_dir) for p in cache.values()
     )
     results: list[LibraryStatus] = []
+    stale_cache_dirs: set[str] = set()
     seen: set[str] = set()
     queue = [(name, "") for name in roots]
     while queue:
@@ -385,8 +449,16 @@ def _check_rocm_libraries(
         seen.add(name)
         package, known_needs = table.get(name, ("", ()))
         on_disk = os.path.join(rocm_lib_dir, name)
-        if name in cache:
-            status, path = LIB_OK, cache[name]
+        cached = cache.get(name, "")
+        if cached and not exists(cached):
+            stale_cache_dirs.add(os.path.dirname(cached))
+            cached = ""
+        system = next((os.path.join(d, name) for d in system_dirs
+                       if exists(os.path.join(d, name))), "")
+        if cached:
+            status, path = LIB_OK, cached
+        elif system:
+            status, path = LIB_OK, system
         elif exists(on_disk):
             status, path = (LIB_STALE if configured else LIB_LD_PATH), on_disk
         else:
@@ -394,15 +466,19 @@ def _check_rocm_libraries(
         results.append(LibraryStatus(name, status, package, path, parent))
         if status == LIB_MISSING:
             children = known_needs
-        elif _same_dir(os.path.dirname(path), rocm_lib_dir):
+        elif _same_dir(os.path.dirname(path), rocm_lib_dir) or (
+            name in table and name not in DISTRIBUTION_LIBRARIES
+        ):
             children = tuple(needed(path))
         else:
             children = ()
         queue.extend((child, name) for child in children)
-    return results
+    return results, stale_cache_dirs
 
 
-def _library_failure(problems: list[LibraryStatus]) -> tuple[str, str, str]:
+def _library_failure(
+    problems: list[LibraryStatus], source: str = "amd"
+) -> tuple[str, str, str]:
     """(detail, fix, hint) naming every problem library, the packages to
     install and whether ``sudo ldconfig`` is needed. Never runs either."""
     missing = [lib for lib in problems if lib.status == LIB_MISSING]
@@ -427,7 +503,8 @@ def _library_failure(problems: list[LibraryStatus]) -> tuple[str, str, str]:
     hint = (
         f"AMD GPU and ROCm runtime found, but CTranslate2 can't load until "
         f"you fix this. {detail}. Run: {fix}"
-        + (" (packages from AMD's ROCm repository)" if missing else "")
+        + ((" (packages from AMD's ROCm repository)" if source == "amd"
+            else " (packages from Ubuntu's archive)") if missing else "")
         + ", then rerun ./install.sh or verbal-code --doctor --fix. "
         "See README → GPU acceleration."
     )
@@ -479,6 +556,8 @@ def _detect_amd(
     rocm_lib_dir: str,
     needed: Callable[[str], list[str]],
     conf_dirs: Callable[[], list[str]],
+    release: Mapping[str, str],
+    system_dirs: tuple[str, ...] = SYSTEM_LIB_DIRS,
 ) -> _VendorResult:
     by_address: dict[str, GpuDevice] = {}
     for _vendor, pci_id, device_dir in cards:
@@ -493,16 +572,21 @@ def _detect_amd(
         )
     devices = list(by_address.values())
 
-    def failed(detail: str, fix: str = _ROCM_FIX, hint: str = "") -> _VendorResult:
+    # Before libamdhip64 is found, the release decides which packages to
+    # name (MCC-218).
+    source = rocm_package_source(release=release)
+
+    def failed(detail: str, fix: str = "", hint: str = "") -> _VendorResult:
+        fix = fix or _rocm_fix(source)
         return _VendorResult(devices, False, detail, fix=fix, hint=hint or (
-            f"AMD GPU found but {detail}. See README → GPU acceleration."
+            f"AMD GPU found but {detail}. To fix: {fix}."
         ))
 
     rocminfo = which("rocminfo") or (
         ROCMINFO_FALLBACK if exists(ROCMINFO_FALLBACK) else None
     )
     if rocminfo is None:
-        return failed("ROCm 7.2+ runtime not detected (no rocminfo)")
+        return failed("ROCm 7 runtime not detected (no rocminfo)")
     result = _probe(run, [rocminfo])
     if result is None:
         return failed("rocminfo did not run (timed out or failed to start)")
@@ -523,27 +607,38 @@ def _detect_amd(
         )
 
     ld_cache = _ld_cache(run)
+    cache = _parse_ld_cache(ld_cache)
 
-    def resolves(lib: str) -> tuple[bool, bool]:
-        """(in the linker cache, under rocm_lib_dir)."""
-        return lib in ld_cache, exists(os.path.join(rocm_lib_dir, lib))
+    def locate(lib: str) -> str:
+        """Where the loader (or LD_LIBRARY_PATH=rocm_lib_dir) finds ``lib``,
+        anywhere: a live cache entry, a system directory, or the ROCm
+        directory; "" when nowhere."""
+        candidates = [cache.get(lib, ""),
+                      *(os.path.join(d, lib) for d in system_dirs),
+                      os.path.join(rocm_lib_dir, lib)]
+        return next((c for c in candidates if c and exists(c)), "")
 
-    if not any(resolves("libamdhip64.so.7")):
-        if any(resolves("libamdhip64.so.6")):
-            return failed("ROCm 6.x found; ROCm 7.2+ required")
-        return failed("ROCm 7.2+ runtime not detected (no libamdhip64.so.7)")
+    hip = locate("libamdhip64.so.7")
+    if not hip:
+        if locate("libamdhip64.so.6"):
+            return failed("ROCm 6.x found; ROCm 7 required")
+        return failed("ROCm 7 runtime not detected (no libamdhip64.so.7)")
+    source = rocm_package_source(hip)
     # The wheel needs far more than the HIP runtime package
     # (rocm-hip-runtime) ships: check the whole chain before anyone swaps
     # the wheel in (MCC-201).
-    from verbal_code.ct2_backend import ROCM_LIBRARIES, ROCM_WHEEL_NEEDS
+    from verbal_code.ct2_backend import ROCM_WHEEL_NEEDS, rocm_libraries
 
-    libraries = _check_rocm_libraries(ld_cache, exists, rocm_lib_dir, needed,
-                                      conf_dirs(), ROCM_WHEEL_NEEDS, ROCM_LIBRARIES)
+    libraries, stale_dirs = _check_rocm_libraries(
+        ld_cache, exists, rocm_lib_dir, needed, conf_dirs(), ROCM_WHEEL_NEEDS,
+        rocm_libraries(source), system_dirs)
+    notes = _library_notes(libraries, stale_dirs, needed)
     problems = [lib for lib in libraries if lib.status in (LIB_MISSING, LIB_STALE)]
     if problems:
-        detail, fix, hint = _library_failure(problems)
+        detail, fix, hint = _library_failure(problems, source)
         result = failed(detail, fix, hint)
         result.libraries = libraries
+        result.notes = notes
         return result
     in_rocm_dir = any(lib.status == LIB_LD_PATH for lib in libraries)
 
@@ -575,15 +670,43 @@ def _detect_amd(
         result = failed(f"no GPU target the ROCm wheel supports (found {found})",
                         _README_FIX)
         result.libraries = libraries
+        result.notes = notes
         return result
     return _VendorResult(
         devices,
         True,
-        "ROCm 7 runtime and libraries found",
+        "ROCm 7 runtime and libraries found"
+        + (" (Ubuntu's packages)" if source == "ubuntu" else ""),
         chosen=chosen,
         needs_ld_library_path=in_rocm_dir,
         libraries=libraries,
+        notes=notes,
     )
+
+
+def _library_notes(
+    libraries: list[LibraryStatus],
+    stale_dirs: set[str],
+    needed: Callable[[str], list[str]],
+) -> list[str]:
+    """Things about the ROCm libraries worth knowing that need no fix."""
+    notes = []
+    rocblas = next((lib for lib in libraries
+                    if lib.name == "librocblas.so.5" and lib.path), None)
+    if rocblas is not None and "libhipblaslt.so.1" not in needed(rocblas.path):
+        notes.append(
+            "This rocBLAS is built without hipBLASLt (Ubuntu's ROCm packages): "
+            "Whisper on the GPU is about 2x slower than with AMD's ROCm 7.2 "
+            "packages, but uses ~500 MB less RAM. See README → GPU acceleration."
+        )
+    gone = sorted(d for d in stale_dirs if d)
+    if gone:
+        notes.append(
+            "The loader cache still lists ROCm libraries in "
+            + ", ".join(gone) + ", which no longer exist (an earlier ROCm "
+            "install); they load from elsewhere. sudo ldconfig clears them."
+        )
+    return notes
 
 
 # ── NVIDIA ──
@@ -718,21 +841,27 @@ def detect(
     nvidia_pip_lib_dirs: Callable[[], list[str]] = _nvidia_pip_lib_dirs,
     needed: Callable[[str], list[str]] | None = None,
     conf_dirs: Callable[[], list[str]] = ld_conf_dirs,
+    os_release: Callable[[], Mapping[str, str]] | None = None,
+    system_lib_dirs: tuple[str, ...] = SYSTEM_LIB_DIRS,
 ) -> GpuReport:
     """Detect the GPU and recommend a CTranslate2 backend. Never raises.
     ``needed`` reads a library's DT_NEEDED entries (default: elf_needed);
-    ``conf_dirs`` lists the directories the loader is configured for."""
+    ``conf_dirs`` lists the directories the loader is configured for;
+    ``os_release`` and ``system_lib_dirs`` say which release's ROCm
+    packages apply and where they install (MCC-218)."""
     env = os.environ if env is None else env
     try:
         return _detect(sysfs_root, run, env, which, kfd_path, access, exists,
                        rocm_lib_dir, nvidia_pip_lib_dirs, needed or elf_needed,
-                       conf_dirs)
+                       conf_dirs, os_release or read_os_release, system_lib_dirs)
     except Exception as exc:  # noqa: BLE001 — detection must never break callers
         return GpuReport(runtime_detail=f"detection failed: {exc}")
 
 
 def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
-            rocm_lib_dir, nvidia_pip_lib_dirs, needed, conf_dirs) -> GpuReport:
+            rocm_lib_dir, nvidia_pip_lib_dirs, needed, conf_dirs,
+            os_release=None, system_lib_dirs=SYSTEM_LIB_DIRS) -> GpuReport:
+    os_release = os_release or read_os_release
     cards = _pci_cards(sysfs_root)
     amd_cards = [c for c in cards if c[0] == AMD_VENDOR]
     nvidia_cards = [c for c in cards if c[0] == NVIDIA_VENDOR]
@@ -740,7 +869,8 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
     results: dict[str, _VendorResult] = {}
     if amd_cards:
         results["rocm"] = _detect_amd(amd_cards, run, which, kfd_path, access,
-                                      exists, rocm_lib_dir, needed, conf_dirs)
+                                      exists, rocm_lib_dir, needed, conf_dirs,
+                                      os_release(), system_lib_dirs)
     if nvidia_cards:
         results["cuda"] = _detect_nvidia(nvidia_cards, run, which, exists,
                                          nvidia_pip_lib_dirs)
@@ -752,13 +882,14 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
     )
     devices = [d for r in results.values() for d in r.devices]
     libraries = results["rocm"].libraries if "rocm" in results else []
+    notes = results["rocm"].notes if "rocm" in results else []
     working = {b: r for b, r in results.items() if r.runtime_ok}
 
     override = (env.get(OVERRIDE_ENV) or "").strip().lower()
     if override == "cpu":
         return GpuReport(vendor, devices, False,
                          f"{OVERRIDE_ENV}=cpu forces the CPU backend", "cpu",
-                         libraries=libraries)
+                         libraries=libraries, notes=notes)
     if override in ("rocm", "cuda"):
         if override not in working:
             detail = (results[override].detail if override in results
@@ -767,7 +898,7 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
             return GpuReport(vendor, devices, False,
                              f"{OVERRIDE_ENV}={override}, but {detail}", "cpu",
                              hint=failure.hint, fix=failure.fix or _README_FIX,
-                             libraries=libraries)
+                             libraries=libraries, notes=notes)
         backend = override
     elif working:
         # Both usable: the one with more VRAM wins.
@@ -780,7 +911,8 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
         # A GPU exists but nothing works: report the first failure's hint.
         first = next(iter(results.values()))
         return GpuReport(vendor, devices, False, first.detail, "cpu",
-                         hint=first.hint, fix=first.fix, libraries=libraries)
+                         hint=first.hint, fix=first.fix, libraries=libraries,
+                         notes=notes)
 
     chosen_result = working[backend]
     return GpuReport(
@@ -792,6 +924,7 @@ def _detect(sysfs_root, run, env, which, kfd_path, access, exists,
         chosen=chosen_result.chosen,
         needs_ld_library_path=chosen_result.needs_ld_library_path,
         libraries=libraries,
+        notes=notes,
     )
 
 

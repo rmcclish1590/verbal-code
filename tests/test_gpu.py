@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 
@@ -98,9 +99,15 @@ class FakeRun:
 
 
 def _detect(tmp_path, outputs, *, kfd_ok=True, env=None, which=None,
-            files=(), pip_dirs=(), needs=None, conf_dirs=()):
+            files=(), pip_dirs=(), needs=None, conf_dirs=(), gone=(),
+            release=None):
     run = FakeRun(outputs)
-    present = set(files) | ({"/dev/kfd"} if kfd_ok is not None else set())
+    # Every library the fake loader cache lists exists on disk, unless the
+    # test says otherwise through `gone`.
+    ld = outputs.get("ldconfig")
+    cached = set(re.findall(r"=> (\S+)", ld)) if isinstance(ld, str) else set()
+    present = (set(files) | cached | ({"/dev/kfd"} if kfd_ok is not None else set())) \
+        - set(gone)
     report = gpu.detect(
         sysfs_root=str(tmp_path),
         run=run,
@@ -114,6 +121,7 @@ def _detect(tmp_path, outputs, *, kfd_ok=True, env=None, which=None,
         nvidia_pip_lib_dirs=lambda: list(pip_dirs),
         needed=lambda path: list((needs or {}).get(path, [])),
         conf_dirs=lambda: list(conf_dirs),
+        os_release=lambda: release or {"UBUNTU_CODENAME": "noble"},
     )
     return report, run
 
@@ -177,7 +185,7 @@ class TestAmd:
     def test_rocm6_only_means_cpu_with_version_hint(self, amd):
         report, _ = _detect(amd, {"rocminfo": _rocminfo(DGPU), "ldconfig": LD_ROCM6})
         assert report.recommended_backend == "cpu"
-        assert "ROCm 6.x found; ROCm 7.2+ required" in report.runtime_detail
+        assert "ROCm 6.x found; ROCm 7 required" in report.runtime_detail
 
     def test_rocm_libs_outside_ld_cache_need_ld_library_path(self, amd):
         report, _ = _detect(amd, {"rocminfo": _rocminfo(DGPU), "ldconfig": ""},
@@ -208,7 +216,7 @@ class TestAmd:
     def test_rocminfo_missing_means_cpu(self, amd):
         report, _ = _detect(amd, {"ldconfig": LD_ROCM7})
         assert report.recommended_backend == "cpu"
-        assert "ROCm 7.2+ runtime not detected" in report.hint
+        assert "ROCm 7 runtime not detected" in report.hint
 
     def test_rocminfo_fallback_path_is_used(self, amd):
         report, run = _detect(
@@ -367,6 +375,126 @@ class TestRocmLibraries:
         assert report.libraries
 
 
+# Ubuntu 26.04's own ROCm 7.1 (Linux Mint 27; readelf -d / dpkg -S on
+# ryan-dev after the upgrade), trimmed like CHAIN (MCC-218).
+MULTIARCH = "/usr/lib/x86_64-linux-gnu"
+UBUNTU_CHAIN = {
+    f"{MULTIARCH}/libamdhip64.so.7": ["libhsa-runtime64.so.1", "libc.so.6"],
+    f"{MULTIARCH}/libhsa-runtime64.so.1": ["libnuma.so.1"],
+    f"{MULTIARCH}/libhipblas.so.3": ["librocsolver.so.0", "librocblas.so.5"],
+    f"{MULTIARCH}/librocsolver.so.0": ["librocblas.so.5", "libamdhip64.so.7"],
+    f"{MULTIARCH}/librocblas.so.5": ["libroctx64.so.4", "libamdhip64.so.7"],
+    f"{MULTIARCH}/libroctx64.so.4": [],
+    f"{MULTIARCH}/libhiprand.so.1": ["librocrand.so.1"],
+    f"{MULTIARCH}/librocrand.so.1": ["libamdhip64.so.7"],
+}
+UBUNTU_ROCM = [path.rsplit("/", 1)[1] for path in UBUNTU_CHAIN]
+RESOLUTE = {"UBUNTU_CODENAME": "resolute", "VERSION_CODENAME": "zara"}
+
+
+class TestUbuntuArchiveRocm:
+    """ROCm from Ubuntu's archive, in the multiarch directory (MCC-218)."""
+
+    def _detect(self, amd, ld, files=(), gone=(), needs=None, release=RESOLUTE,
+                conf_dirs=()):
+        return _detect(amd, {"rocminfo": _rocminfo(DGPU), "ldconfig": ld},
+                       files=set(files), gone=gone, release=release,
+                       needs=UBUNTU_CHAIN if needs is None else needs,
+                       conf_dirs=conf_dirs)[0]
+
+    def test_multiarch_libraries_mean_rocm_without_ld_library_path(self, amd):
+        report = self._detect(amd, _ld(*UBUNTU_ROCM, directory=MULTIARCH) + LD_NUMA)
+        assert report.recommended_backend == "rocm"
+        assert report.library_problems() == []
+        assert not report.needs_ld_library_path
+        assert "Ubuntu's packages" in report.runtime_detail
+        packages = {lib.name: lib.package for lib in report.libraries}
+        assert packages["libhipblas.so.3"] == "libhipblas3"
+        assert packages["librocsolver.so.0"] == "librocsolver0"
+
+    def test_rocblas_without_hipblaslt_is_a_note_not_a_problem(self, amd):
+        report = self._detect(amd, _ld(*UBUNTU_ROCM, directory=MULTIARCH) + LD_NUMA)
+        assert report.recommended_backend == "rocm"
+        assert any("without hipBLASLt" in note for note in report.notes)
+
+    def test_rocblas_with_hipblaslt_has_no_note(self, amd):
+        needs = {**CHAIN, f"{ROCM}/librocblas.so.5": [
+            "libamdhip64.so.7", "libhipblaslt.so.1"]}
+        report = _detect(amd, {"rocminfo": _rocminfo(DGPU),
+                               "ldconfig": _ld(*ALL_ROCM, "libhipblaslt.so.1")
+                               + LD_NUMA}, needs=needs, conf_dirs=(ROCM,))[0]
+        assert report.recommended_backend == "rocm"
+        assert report.notes == []
+
+    def test_upgrade_leftover_cache_entries_are_skipped(self, amd):
+        """ryan-dev after Mint 22 -> 27: the cache still lists 7.2.1's
+        /opt/rocm/lib, which is gone; the libraries load from the multiarch
+        directory instead, as the loader does."""
+        stale = _ld(*ALL_ROCM)  # /opt/rocm/lib/...
+        files = {f"{MULTIARCH}/{n}" for n in UBUNTU_ROCM}
+        report = self._detect(amd, stale + LD_NUMA, files=files,
+                              gone={f"{ROCM}/{n}" for n in ALL_ROCM},
+                              conf_dirs=(ROCM,))
+        assert report.recommended_backend == "rocm", report.runtime_detail
+        assert not report.needs_ld_library_path
+        assert all(lib.path.startswith(MULTIARCH) for lib in report.libraries
+                   if lib.name != "libnuma.so.1")
+        assert any("/opt/rocm/lib" in note and "sudo ldconfig" in note
+                   for note in report.notes)
+
+    def test_no_rocm_names_ubuntus_packages(self, amd):
+        report = _detect(amd, {"ldconfig": LD_NUMA}, release=RESOLUTE)[0]
+        assert report.recommended_backend == "cpu"
+        assert report.fix == ("sudo apt install rocminfo libamdhip64-7 "
+                              "libhipblas3 libhiprand1")
+        assert report.fix in report.hint
+
+    def test_no_rocm_on_noble_points_to_amds_repository(self, amd):
+        report = _detect(amd, {"ldconfig": LD_NUMA})[0]
+        assert "AMD's repository" in report.fix
+
+    def test_missing_hiprand_names_its_ubuntu_packages(self, amd):
+        present = [n for n in UBUNTU_ROCM
+                   if n not in ("libhiprand.so.1", "librocrand.so.1")]
+        report = self._detect(amd, _ld(*present, directory=MULTIARCH) + LD_NUMA)
+        assert report.recommended_backend == "cpu"
+        assert report.fix == "sudo apt install libhiprand1 librocrand1 && sudo ldconfig"
+        assert "Ubuntu's archive" in report.hint
+
+    def test_uncached_multiarch_libraries_still_count(self, amd):
+        """The loader searches the system directories after its cache."""
+        files = {f"{MULTIARCH}/{n}" for n in UBUNTU_ROCM}
+        report = self._detect(amd, LD_NUMA, files=files)
+        assert report.recommended_backend == "rocm"
+        assert not report.needs_ld_library_path
+
+
+class TestRocmPackageSource:
+    @pytest.mark.parametrize("path,source", [
+        ("/opt/rocm/lib/libamdhip64.so.7", "amd"),
+        ("/opt/rocm-7.2.1/lib/libamdhip64.so.7", "amd"),
+        ("/usr/lib/x86_64-linux-gnu/libamdhip64.so.7", "ubuntu"),
+    ])
+    def test_from_where_hip_loads(self, path, source):
+        assert gpu.rocm_package_source(path, release={}) == source
+
+    @pytest.mark.parametrize("release,source", [
+        ({"UBUNTU_CODENAME": "noble"}, "amd"),      # Mint 22
+        ({"UBUNTU_CODENAME": "jammy"}, "amd"),      # Mint 21
+        (RESOLUTE, "ubuntu"),                       # Mint 27
+        ({"VERSION_CODENAME": "resolute"}, "ubuntu"),  # Ubuntu itself
+    ])
+    def test_from_the_release_without_hip(self, release, source):
+        assert gpu.rocm_package_source(release=release) == source
+
+    def test_os_release_parsing(self):
+        text = ('NAME="Linux Mint"\nVERSION_CODENAME=zara\n'
+                "UBUNTU_CODENAME='resolute'\n# comment\n\n")
+        assert gpu.parse_os_release(text) == {
+            "NAME": "Linux Mint", "VERSION_CODENAME": "zara",
+            "UBUNTU_CODENAME": "resolute"}
+
+
 def test_ld_conf_dirs_follows_includes(tmp_path):
     (tmp_path / "ld.so.conf.d").mkdir()
     (tmp_path / "ld.so.conf").write_text(
@@ -385,13 +513,15 @@ def test_ld_cache_prefers_64_bit_entries():
     assert gpu._parse_ld_cache(text) == {"libz.so.1": "/lib/x86_64-linux-gnu/libz.so.1"}
 
 
-def test_library_table_lives_beside_the_pin():
+@pytest.mark.parametrize("source", ["amd", "ubuntu"])
+def test_library_table_lives_beside_the_pin(source):
     from verbal_code import ct2_backend
 
-    assert set(ct2_backend.ROCM_WHEEL_NEEDS) <= set(ct2_backend.ROCM_LIBRARIES)
-    for _name, (package, needs) in ct2_backend.ROCM_LIBRARIES.items():
+    table = ct2_backend.rocm_libraries(source)
+    assert set(ct2_backend.ROCM_WHEEL_NEEDS) <= set(table)
+    for _name, (package, needs) in table.items():
         assert package
-        assert set(needs) <= set(ct2_backend.ROCM_LIBRARIES)
+        assert set(needs) <= set(table)
 
 
 @pytest.fixture
