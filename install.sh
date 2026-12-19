@@ -47,17 +47,46 @@ add_indicator_package
 install_missing_apt_packages
 
 # ── Python venv ──
-if [ -d "$VENV_DIR" ]; then
-    info "Venv already exists at $VENV_DIR"
-else
-    info "Creating Python venv at $VENV_DIR..."
-    mkdir -p "$(dirname "$VENV_DIR")"
-    python3 -m venv --system-site-packages "$VENV_DIR"
-    ok "Venv created"
-fi
-
-# Upgrade pip
-"$PYTHON" -m pip install --upgrade pip --quiet
+# A venv left on the Python an OS upgrade removed (MCC-217) is set aside
+# and rebuilt: its extras become the menu's default below, and a failed
+# install puts it back.
+check_venv
+PREVIOUS_VENV="$VC_DATA_DIR/venv.previous"
+VENV_SET_ASIDE=false
+INSTALL_DONE=false
+restore_previous_venv() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$VENV_SET_ASIDE" = true ] && [ "$INSTALL_DONE" != true ]; then
+        rm -rf "$VENV_DIR"
+        mv "$PREVIOUS_VENV" "$VENV_DIR"
+        warn "The install failed; the previous venv is back at ${VENV_DIR/#$HOME/\~}, unchanged."
+    fi
+    exit "$status"
+}
+case "$VENV_STATE" in
+    healthy)
+        info "Venv already exists at $VENV_DIR"
+        PREVIOUS_EXTRAS=$(detect_extras)
+        "$PYTHON" -m pip install --upgrade pip --quiet
+        ;;
+    stale)
+        warn "$VENV_STALE_NOTE Rebuilding it for Python $PY_VERSION."
+        PREVIOUS_EXTRAS=$(detect_extras)
+        rm -rf "$PREVIOUS_VENV"
+        mv "$VENV_DIR" "$PREVIOUS_VENV"
+        VENV_SET_ASIDE=true
+        trap restore_previous_venv EXIT
+        info "Creating Python venv at $VENV_DIR..."
+        create_venv
+        ok "Venv created"
+        ;;
+    *)
+        PREVIOUS_EXTRAS=""
+        info "Creating Python venv at $VENV_DIR..."
+        create_venv
+        ok "Venv created"
+        ;;
+esac
 
 # ── Optional STT engines ──
 # parakeet, sherpa and whisper are core dependencies in pyproject.toml and
@@ -70,8 +99,15 @@ echo "  2) moonshine (fast English-only, CPU/onnxruntime, no torch)"
 echo "  3) vosk (lightweight streaming, ~40MB, lower accuracy)"
 echo "  4) both"
 echo ""
-read -rp "Enter choice [1]: " STT_CHOICE
-STT_CHOICE="${STT_CHOICE:-1}"
+# Enter keeps the extras already installed.
+case "$PREVIOUS_EXTRAS" in
+    "[moonshine]") EXTRAS_DEFAULT=2 ;;
+    "[vosk]") EXTRAS_DEFAULT=3 ;;
+    "[moonshine,vosk]") EXTRAS_DEFAULT=4 ;;
+    *) EXTRAS_DEFAULT=1 ;;
+esac
+read -rp "Enter choice [$EXTRAS_DEFAULT]: " STT_CHOICE
+STT_CHOICE="${STT_CHOICE:-$EXTRAS_DEFAULT}"
 
 case "$STT_CHOICE" in
     1) EXTRAS="" ;;
@@ -233,6 +269,11 @@ ok "Launcher: $LAUNCHER"
 ok "Desktop entry and icon installed"
 write_stamp "$(source_version "$SCRIPT_DIR")" "$(source_commit "$SCRIPT_DIR")" \
     "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
+INSTALL_DONE=true
+if [ "$VENV_SET_ASIDE" = true ]; then
+    rm -rf "$PREVIOUS_VENV"
+    ok "Rebuilt for Python $PY_VERSION; the old venv was removed"
+fi
 
 # ── PATH check ──
 case ":$PATH:" in

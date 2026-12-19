@@ -216,6 +216,20 @@ below as MCC-NN).
 
 ### Fixed
 
+- `update.sh` and `install.sh` repair an install that an OS upgrade broke
+  (MCC-217). After Linux Mint 22 → 27, the venv was still built for Python
+  3.12 while the system had only 3.14, so nothing in it imported.
+  `update.sh` reported "No Verbal Code installation found", and
+  `install.sh` reused the broken venv. Both now say what they found ("The
+  existing install was built for Python 3.12, which this system no longer
+  has. Rebuilding it for Python 3.14.") and rebuild the venv. The rebuild
+  keeps the installed optional engines and the recorded GPU backend, never
+  touches user data, and puts the old venv back if it fails. If the ROCm
+  build can't be put back during a rebuild, Whisper falls back to the CPU
+  with a warning instead of rolling back to a venv that can't run. A cached
+  CTranslate2 wheel for the old Python isn't reused, and directories in the
+  wheel cache no longer break its cleanup.
+
 - Parakeet transcribed nothing after a fresh model download (MCC-222).
   Between 12 and 17 December 2026 the upstream ONNX exports of Parakeet
   0.6B v2 and v3 were replaced, and onnx-asr decodes the new files to

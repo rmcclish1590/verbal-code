@@ -38,13 +38,25 @@ for arg in "$@"; do
 done
 
 # ── Preflight ──
-if [ ! -x "$PYTHON" ]; then
+check_venv
+if [ "$VENV_STATE" = missing ]; then
     fail "No Verbal Code installation found at ${VENV_DIR/#$HOME/\~}. Run ./install.sh to install it first."
+fi
+# A venv left on the Python an OS upgrade removed is rebuilt, not reused
+# (MCC-217): extras and the GPU backend carry over from what it records.
+REBUILD=false
+if [ "$VENV_STATE" = stale ]; then
+    REBUILD=true
+    if [ "$DRY_RUN" = true ]; then
+        warn "$VENV_STALE_NOTE An update rebuilds it for Python $SYSTEM_PYTHON."
+    else
+        warn "$VENV_STALE_NOTE Rebuilding it for Python $SYSTEM_PYTHON."
+    fi
 fi
 
 OLD_VERSION=$(read_stamp version)
 OLD_COMMIT=$(read_stamp commit)
-if [ -z "$OLD_VERSION" ]; then
+if [ -z "$OLD_VERSION" ] && [ "$REBUILD" != true ]; then
     # Installed before update stamps existed: the venv's metadata still
     # records the version.
     OLD_VERSION=$("$PYTHON" -m pip show verbal-code 2>/dev/null | sed -n 's/^Version: //p')
@@ -77,19 +89,28 @@ if [ "$DRY_RUN" = true ]; then
     fi
     info "Installed:  $OLD_VERSION ($OLD_COMMIT)"
     info "This build: $(source_version "$SCRIPT_DIR") ($NEW_COMMIT)"
-    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-    info "Extras kept: ${EXTRAS:-none}"
     mapfile -t MISSING < <(missing_apt_packages)
-    info "System packages to install: ${MISSING[*]:-none}"
-    if PLANNED=$(resolve_package "$SCRIPT_DIR" "$EXTRAS"); then
-        info "Python packages to install or upgrade: ${PLANNED:-none}"
-        if [ "$PULL" = true ]; then
-            info "(resolved for the current checkout, before --pull)"
-        fi
+    if [ "$REBUILD" = true ]; then
+        # The stale venv can't run pip, so nothing can be resolved yet.
+        info "Extras to reinstall: ${EXTRAS:-none}"
+        info "System packages to install: ${MISSING[*]:-none}"
+        info "Python packages: a new venv on Python $SYSTEM_PYTHON, with every dependency"
+        GPU_MARKER=$(read_stamp gpu_backend)
+        info "GPU backend: ${GPU_MARKER:-none} (set up again in the new venv)"
     else
-        warn "Dependencies do not resolve for this checkout; a real run would stop here."
+        EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
+        info "Extras kept: ${EXTRAS:-none}"
+        info "System packages to install: ${MISSING[*]:-none}"
+        if PLANNED=$(resolve_package "$SCRIPT_DIR" "$EXTRAS"); then
+            info "Python packages to install or upgrade: ${PLANNED:-none}"
+            if [ "$PULL" = true ]; then
+                info "(resolved for the current checkout, before --pull)"
+            fi
+        else
+            warn "Dependencies do not resolve for this checkout; a real run would stop here."
+        fi
+        info "GPU backend: $(ct2_backend_plan)"
     fi
-    info "GPU backend: $(ct2_backend_plan)"
     # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
     if [ "$(read_stamp gpu_backend)" = rocm ]; then
         ROCM_LD_PATH=$(read_stamp rocm_ld_path)
@@ -222,8 +243,11 @@ NEW_COMMIT=$(source_commit "$SCRIPT_DIR")
 
 # ── Build ──
 install_missing_apt_packages
-EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-build_package "$SCRIPT_DIR" "$EXTRAS"
+# A stale venv can't build anything; it is rebuilt after the backup below.
+if [ "$REBUILD" != true ]; then
+    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
+    build_package "$SCRIPT_DIR" "$EXTRAS"
+fi
 
 # ── Back up ──
 snapshot_user_data > "$WORK_DIR/user-data.before"
@@ -239,12 +263,26 @@ done
 mv "$UPDATE_BACKUP_DIR.partial" "$UPDATE_BACKUP_DIR"
 BACKED_UP=true
 
+# ── Rebuild a stale venv (MCC-217) ──
+# The old venv is in the backup: any failure from here puts it back.
+if [ "$REBUILD" = true ]; then
+    info "Creating a new venv on Python $SYSTEM_PYTHON..."
+    rm -rf "$VENV_DIR"
+    create_venv
+    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
+    build_package "$SCRIPT_DIR" "$EXTRAS"
+fi
+
 # ── Deploy ──
 info "Deploying verbal-code${EXTRAS:+ with extras $EXTRAS}..."
 deploy_package "$SCRIPT_DIR" "$EXTRAS"
 # Before the health check: a GPU backend that can't be put back fails the
 # update, and the rollback restores the working install (MCC-196).
-ensure_ct2_backend \
+CT2_MODE=""
+if [ "$REBUILD" = true ]; then
+    CT2_MODE=lenient
+fi
+ensure_ct2_backend ${CT2_MODE:+"$CT2_MODE"} \
     || fail "Could not keep the ROCm build of CTranslate2 (see above). If the ROCm runtime is gone, switch to CPU with verbal-code --doctor --fix, then update again."
 install_app_files "$SCRIPT_DIR"
 health_check || fail "The updated Verbal Code failed its health check: it must start, list its models, and have consistent dependencies (see above)."

@@ -186,13 +186,89 @@ read_stamp() {  # key
     return 0
 }
 
+# ── The venv's Python (MCC-217) ──
+# An OS upgrade replaces the system Python (3.12 on Linux Mint 22, 3.14 on
+# Mint 27), and the venv stays bound to the old one: its interpreter
+# symlink dangles, or it now starts the new python3, which can't see the
+# packages under the venv's old lib/python3.X. Either way nothing in it
+# imports, and the venv can only be rebuilt.
+
+# Prints "3.14" for interpreter $1, or nothing when it doesn't run.
+python_minor() {
+    "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true
+}
+
+# Prints the Python version the venv was built for, from its pyvenv.cfg.
+venv_built_python() {
+    sed -n -E 's/^version(_info)?[[:space:]]*=[[:space:]]*([0-9]+\.[0-9]+).*/\2/p' \
+        "$VENV_DIR/pyvenv.cfg" 2>/dev/null | head -n 1
+}
+
+# Sets VENV_STATE: missing (no venv directory), healthy, or stale (the
+# directory is there, but its interpreter doesn't run, or runs another
+# Python than the one its pyvenv.cfg says it was built for). For stale,
+# VENV_STALE_NOTE says why in one sentence. SYSTEM_PYTHON is the version a
+# rebuild would use (system_python3).
+check_venv() {
+    local built runs
+    VENV_STATE=healthy
+    VENV_STALE_NOTE=""
+    SYSTEM_PYTHON=$(python_minor "$(system_python3)")
+    if [ ! -d "$VENV_DIR" ]; then
+        VENV_STATE=missing
+        return 0
+    fi
+    built=$(venv_built_python)
+    runs=$(python_minor "$PYTHON")
+    if [ -z "$runs" ]; then
+        VENV_STATE=stale
+        VENV_STALE_NOTE="The existing install's Python${built:+ $built} is gone (${PYTHON/#$HOME/\~} does not run)."
+    elif [ -n "$built" ] && [ "$built" != "$runs" ]; then
+        # e.g. venv/bin/python -> /usr/bin/python3, now a newer Python than
+        # the one whose site-packages the venv holds.
+        VENV_STATE=stale
+        VENV_STALE_NOTE="The existing install was built for Python $built, which this system no longer has."
+    fi
+    # A venv whose interpreter runs the Python it was built for works,
+    # whatever python3 is first on PATH (pyenv, conda): never rebuild it.
+    return 0
+}
+
+# The distribution's Python, which python3-gi (the tray) is built for; not
+# whatever python3 a pyenv or conda shell puts first on PATH.
+# VC_SYSTEM_PYTHON3 overrides it (the script tests use a fake).
+system_python3() {
+    if [ -n "${VC_SYSTEM_PYTHON3:-}" ]; then
+        echo "$VC_SYSTEM_PYTHON3"
+    elif [ -x /usr/bin/python3 ]; then
+        echo /usr/bin/python3
+    else
+        echo python3
+    fi
+}
+
+# A new venv on the system's Python, with an up-to-date pip.
+create_venv() {
+    mkdir -p "$(dirname "$VENV_DIR")"
+    "$(system_python3)" -m venv --system-site-packages "$VENV_DIR"
+    "$PYTHON" -m pip install --upgrade pip --quiet
+}
+
 # ── Python package ──
 # Prints the extras spec ("[vosk]", "[moonshine,vosk]" or nothing) matching
-# the optional engines already in the venv, so an update keeps them.
+# the optional engines already in the venv, so an update keeps them. A
+# stale venv (check_venv) can't run pip, so for it the answer comes from
+# the distribution directories under its old site-packages.
 detect_extras() {
-    local found=() extra
+    local found=() extra dist
     for extra in $(printf '%s\n' "${!EXTRA_PACKAGES[@]}" | sort); do
-        if "$PYTHON" -m pip show --quiet "${EXTRA_PACKAGES[$extra]}" &>/dev/null; then
+        if [ "${VENV_STATE:-healthy}" = stale ]; then
+            dist=${EXTRA_PACKAGES[$extra]//-/_}
+            if compgen -G "$VENV_DIR/lib/python*/site-packages/${dist}-*.dist-info" \
+                >/dev/null; then
+                found+=("$extra")
+            fi
+        elif "$PYTHON" -m pip show --quiet "${EXTRA_PACKAGES[$extra]}" &>/dev/null; then
             found+=("$extra")
         fi
     done
@@ -433,9 +509,15 @@ install_ct2_backend() {  # rocm|cuda|cpu [strict]
 # new Python tag), so the venv's actual build is checked, not the marker.
 # Sets CT2_BACKEND, CT2_WHEEL and ROCM_LD_PATH for write_stamp; returns 1
 # when the ROCm build can't be put back, so the update rolls back instead
-# of silently dropping to CPU. Never switches backends.
-ensure_ct2_backend() {
-    local marker
+# of silently dropping to CPU. Never switches backends. With "lenient" ($1,
+# a venv rebuilt after an OS upgrade, MCC-217) a ROCm build that can't be
+# put back warns and leaves Whisper on the CPU instead: the rollback would
+# restore a venv that can't run at all.
+ensure_ct2_backend() {  # [lenient]
+    local marker mode=strict
+    if [ "${1:-}" = lenient ]; then
+        mode=""
+    fi
     marker=$(read_stamp gpu_backend)
     CT2_BACKEND=$marker
     CT2_WHEEL=$(read_stamp ct2_wheel)
@@ -443,7 +525,7 @@ ensure_ct2_backend() {
     GPU_LD_PATH=${GPU_LD_PATH:-0}
     ROCM_LD_PATH=$GPU_LD_PATH
     case "$marker" in
-        rocm) install_ct2_backend rocm strict || return 1 ;;
+        rocm) install_ct2_backend rocm ${mode:+"$mode"} || return 1 ;;
         cuda)
             # The PyPI build is the CUDA build; nothing to reinstall. A
             # driver problem isn't the update's to fix, so only warn.
