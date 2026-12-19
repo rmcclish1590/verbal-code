@@ -164,10 +164,14 @@ source_commit() {
 # rocm|cuda|cpu, and for rocm the wheel file and whether the launcher must
 # put /opt/rocm/lib on LD_LIBRARY_PATH. Without a backend argument the
 # marker lines are left out, as on installs that predate GPU support.
+# repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220).
 write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
     mkdir -p "$VC_DATA_DIR"
     {
         printf 'version=%s\ncommit=%s\ninstalled=%s\n' "$1" "$2" "$(date -Is)"
+        if [ -n "${SCRIPT_DIR:-}" ]; then
+            printf 'repo=%s\n' "$SCRIPT_DIR"
+        fi
         if [ -n "${3:-}" ]; then
             printf 'gpu_backend=%s\n' "$3"
         fi
@@ -559,15 +563,57 @@ doctor_verdict() {
 }
 
 # ── Launcher, desktop entry and icon ──
+# Before it starts the app, the launcher checks in plain bash (no Python:
+# every Python in the venv may be broken) that the venv can run. A venv an
+# OS upgrade left on a removed Python otherwise fails where nobody sees it,
+# since the desktop entry discards stderr. It then prints what is wrong and
+# the command that repairs it, also as a desktop notification when there is
+# no terminal, and exits 1 (MCC-220). The healthy path adds one readlink.
+#
 # With ROCM_LD_PATH=1 (the ROCm backend, whose libraries resolve only from
 # /opt/rocm/lib because ROCm was installed without an ld.so.conf.d entry;
 # detected at install time and kept in the stamp) the launcher puts that
-# directory on LD_LIBRARY_PATH. Everyone else gets the plain launcher
-# (MCC-198).
+# directory on LD_LIBRARY_PATH. Everyone else gets no such line (MCC-198).
 # shellcheck disable=SC2016  # the $-expressions belong to the launcher
-render_launcher() {
+render_launcher() {  # repo
     echo '#!/usr/bin/env bash'
     echo 'VENV="$HOME/.local/share/verbal-code/venv"'
+    echo '# The checkout this was installed from: ./update.sh there repairs it.'
+    printf 'REPO=%q\n' "$1"
+    cat << 'LAUNCHER_EOF'
+cannot_start() {  # problem fix-script
+    local message
+    if [ -d "$REPO" ]; then
+        message="$1 To repair it, run: cd $(printf %q "$REPO") && $2"
+    else
+        message="$1 The Verbal Code checkout it was installed from ($REPO) is gone: clone the repository again and run $2 there."
+    fi
+    echo "verbal-code: $message" >&2
+    if [ ! -t 2 ] && command -v notify-send >/dev/null 2>&1; then
+        notify-send --app-name="Verbal Code" --icon=verbal-code \
+            "Verbal Code can't start" "$message" 2>/dev/null || true
+    fi
+    exit 1
+}
+built_python() {  # the version in pyvenv.cfg, for the message
+    sed -n 's/^version[_a-z]* *= *\([0-9]*\.[0-9]*\).*/\1/p' "$VENV/pyvenv.cfg" 2>/dev/null
+}
+if [ ! -d "$VENV" ]; then
+    cannot_start "Verbal Code is not installed ($VENV is missing)." ./install.sh
+fi
+if [ ! -x "$VENV/bin/python" ]; then
+    built=$(built_python)
+    cannot_start "Verbal Code can't start: the Python${built:+ $built} it was installed with is gone, probably after an OS upgrade." ./update.sh
+fi
+# The interpreter the venv's python resolves to must have its packages:
+# after an upgrade, python3 can be a newer Python the venv wasn't built for.
+python_path=$(readlink -f "$VENV/bin/python")
+python_version=${python_path##*/python}
+if [[ "$python_version" =~ ^[0-9]+\.[0-9]+$ ]] && [ ! -d "$VENV/lib/python$python_version" ]; then
+    built=$(built_python)
+    cannot_start "Verbal Code can't start: it was installed for Python${built:+ $built}, and this system now runs Python $python_version, probably after an OS upgrade." ./update.sh
+fi
+LAUNCHER_EOF
     if [ "${ROCM_LD_PATH:-0}" = 1 ]; then
         echo '# The ROCm build of CTranslate2 loads its HIP libraries from here.'
         echo 'export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
@@ -598,7 +644,7 @@ install_app_files() {  # repo [check]
     APP_FILES_CHANGED=()
     APP_FILES_UNCHANGED=()
     staging=$(mktemp -d)
-    render_launcher > "$staging/launcher"
+    render_launcher "$repo" > "$staging/launcher"
     render_desktop_entry > "$staging/desktop"
     _place_file "$staging/launcher" "$LAUNCHER" launcher 755 "$mode"
     _place_file "$staging/desktop" "$DESKTOP_FILE" "desktop entry" 644 "$mode"

@@ -216,6 +216,15 @@ below as MCC-NN).
 
 ### Fixed
 
+- The `verbal-code` launcher says why it can't start (MCC-220). When its
+  venv is missing, or was built for a Python the system no longer runs,
+  it prints one line with the cause and the exact command that repairs
+  it (`cd <checkout> && ./update.sh`, or `./install.sh`) and exits 1.
+  Without a terminal, as when started from the menu or at login, the same
+  message appears as a desktop notification. The check is plain bash and
+  adds no noticeable delay. The install stamp now also records the
+  checkout (`repo=`).
+
 - `update.sh` and `install.sh` repair an install that an OS upgrade broke
   (MCC-217). After Linux Mint 22 → 27, the venv was still built for Python
   3.12 while the system had only 3.14, so nothing in it imported.
