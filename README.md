@@ -928,10 +928,11 @@ systemctl --user enable --now ydotool
 ```
 
 The scripts print a line for each step still missing. They don't join the
-group or enable the service themselves. While the daemon isn't running,
-Verbal Code types with `xdotool` and logs how to start it. If the hotkey
-can't read the keyboard, the tray shows the error state and a notification
-gives the `usermod` command.
+group or enable the service themselves. While the daemon isn't running, a
+dictation shows the error state and a notification with the `systemctl`
+command; it types again as soon as the daemon runs, without restarting
+Verbal Code. If the hotkey can't read the keyboard, the tray shows the
+error state and a notification gives the `usermod` command.
 
 ## Troubleshooting
 
