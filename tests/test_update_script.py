@@ -108,6 +108,19 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.ct2_backend ]; then
     esac
     exit 0
 fi
+# AMD's ROCm libraries (MCC-223): FAKE_ROCM_SDK=install|fail|need-not.
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.rocm_sdk ]; then
+    echo "rocm_sdk ${*:3}" >> "$FAKE_LOG"
+    case "${3:-}:${FAKE_ROCM_SDK:-need-not}" in
+        ensure:install) echo "installed AMD ROCm 7.13.0 (gfx120X-all)" ;;
+        ensure:fail) echo "AMD's ROCm libraries not installed: download failed"
+                     exit 3 ;;
+        ensure:*) echo "not needed" ;;
+        plan:install) echo "download 1476 MB" ;;
+        plan:*) echo none ;;
+    esac
+    exit 0
+fi
 # install.sh reads the configured model through the app's own code.
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
     echo "parakeet nemo-parakeet-tdt-0.6b-v2"
@@ -1009,3 +1022,55 @@ def test_wayland_ready_prints_no_hints(sandbox):
     assert result.returncode == 0, _output(result)
     out = _output(result)
     assert "usermod" not in out and "enable --now ydotool" not in out
+
+
+# ── AMD's ROCm libraries (MCC-223) ──
+
+def _sdk_calls(sandbox) -> list[str]:
+    return [c for c in sandbox.calls() if c.startswith("rocm_sdk ")]
+
+
+def test_update_installs_amd_rocm_libraries_after_deploying(sandbox):
+    sandbox.install_gpu()
+    result = sandbox.run(FAKE_ROCM_SDK="install")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
+    assert _sdk_calls(sandbox) == ["rocm_sdk ensure"]
+    # Only once the update is deployed and its backup gone.
+    assert out.index("Deployed") < out.index("installed AMD ROCm")
+
+
+def test_failed_amd_rocm_download_never_rolls_the_update_back(sandbox):
+    sandbox.install_gpu()
+    result = sandbox.run(FAKE_ROCM_SDK="fail")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "AMD's ROCm libraries not installed: download failed" in out
+    assert "rolling back" not in out
+    assert (sandbox.venv / "deployed-marker").exists()
+
+
+def test_quiet_when_amd_rocm_libraries_are_not_needed(sandbox):
+    sandbox.install()
+    result = sandbox.run()
+    assert result.returncode == 0, _output(result)
+    assert "not needed" not in _output(result)
+    assert _sdk_calls(sandbox) == ["rocm_sdk ensure"]
+
+
+def test_dry_run_reports_the_amd_rocm_plan(sandbox):
+    sandbox.install_gpu()
+    result = sandbox.run("--dry-run", FAKE_ROCM_SDK="install")
+    assert result.returncode == 0, _output(result)
+    assert "AMD's ROCm libraries: download 1476 MB" in _output(result)
+    assert _sdk_calls(sandbox) == ["rocm_sdk plan"]
+
+
+def test_install_sets_up_amd_rocm_libraries(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_ROCM_SDK="install")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
+    assert "rocm_sdk ensure" in sandbox.calls()

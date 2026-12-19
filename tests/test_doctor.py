@@ -283,3 +283,18 @@ def test_cli_gpu_detect_prints_one_line(tmp_path):
     assert result.returncode == 0
     lines = result.stdout.strip().splitlines()
     assert len(lines) == 1 and lines[0].startswith("backend=")
+
+
+class TestAmdRocmLibraries:
+    """Which ROCm libraries Whisper loads (MCC-223)."""
+
+    def test_rocm_shows_the_system_libraries_by_default(self):
+        _, out = _run(report=_report("rocm"), probe=OK, flavor=("rocm", "4.9.1"),
+                      marker="rocm")
+        assert "AMD ROCm libraries" in out
+        assert "not installed (the system's ROCm is used)" in out
+
+    def test_cpu_without_an_install_says_nothing(self):
+        _, out = _run(report=_report("cpu", vendor="none"), probe=OK,
+                      flavor=("pypi", "4.9.1"), marker=None)
+        assert "AMD ROCm libraries" not in out

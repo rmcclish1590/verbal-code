@@ -416,6 +416,8 @@ class TestUbuntuArchiveRocm:
         report = self._detect(amd, _ld(*UBUNTU_ROCM, directory=MULTIARCH) + LD_NUMA)
         assert report.recommended_backend == "rocm"
         assert any("without hipBLASLt" in note for note in report.notes)
+        # What selects AMD's own ROCm libraries (MCC-223).
+        assert report.rocblas_hipblaslt is False
 
     def test_rocblas_with_hipblaslt_has_no_note(self, amd):
         needs = {**CHAIN, f"{ROCM}/librocblas.so.5": [
@@ -425,6 +427,7 @@ class TestUbuntuArchiveRocm:
                                + LD_NUMA}, needs=needs, conf_dirs=(ROCM,))[0]
         assert report.recommended_backend == "rocm"
         assert report.notes == []
+        assert report.rocblas_hipblaslt is True
 
     def test_upgrade_leftover_cache_entries_are_skipped(self, amd):
         """ryan-dev after Mint 22 -> 27: the cache still lists 7.2.1's

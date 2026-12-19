@@ -588,6 +588,29 @@ ct2_backend_plan() {
     esac
 }
 
+# ── AMD's ROCm libraries (MCC-223) ──
+# Ubuntu's rocBLAS (Mint 27) has no hipBLASLt and only generic kernels for
+# RDNA4, which makes Whisper about 2x slower. For such a GPU, Whisper loads
+# AMD's own ROCm libraries instead: two pinned, hash-verified wheels (~1.4 GB
+# download, ~4.6 GB unpacked) in $VC_DATA_DIR/rocm-sdk, outside the venv
+# (verbal_code/rocm_sdk.py). Removed again when nothing needs them. Never
+# fatal: if they can't be installed, Whisper keeps the system's ROCm.
+ensure_rocm_sdk() {
+    local message
+    if message=$(cd / && "$PYTHON" -m verbal_code.rocm_sdk ensure); then
+        if [ "$message" != "not needed" ]; then
+            ok "$message"
+        fi
+    else
+        warn "${message:-the AMD ROCm libraries were not installed}"
+    fi
+}
+
+# What ensure_rocm_sdk would do, for update.sh --dry-run. Changes nothing.
+rocm_sdk_plan() {
+    (cd / && "$PYTHON" -m verbal_code.rocm_sdk plan 2>/dev/null) || echo unknown
+}
+
 # The doctor's one-line verdict (R9.6), or nothing if it can't run.
 doctor_verdict() {
     (cd / && "$PYTHON" -m verbal_code --doctor 2>/dev/null) \

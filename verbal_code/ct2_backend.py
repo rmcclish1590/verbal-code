@@ -77,7 +77,8 @@ _ZIP_MEMBER_DIR = "temp-linux"
 # - ROCM_LIBRARIES_UBUNTU: Ubuntu's own archive from 26.04 (Linux Mint 27),
 #   ROCm 7.1 in /usr/lib/x86_64-linux-gnu. The pinned wheel (built against
 #   7.2.0) loads and runs on it: the sonames match. Its rocBLAS is built
-#   without hipBLASLt, so Whisper is about 2x slower there than on AMD's.
+#   without hipBLASLt, so Whisper is about 2x slower there than on AMD's;
+#   for RDNA4, rocm_sdk.py loads AMD's own ROCm libraries instead (MCC-223).
 #
 # Each maps a library reached from the wheel's needs to its package and to
 # the libraries it needs in turn (readelf -d on each). Detection reads the

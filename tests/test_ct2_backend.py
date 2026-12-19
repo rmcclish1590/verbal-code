@@ -11,7 +11,7 @@ import zipfile
 import pytest
 
 from verbal_code import ct2_backend as cb
-from verbal_code import doctor, gpu
+from verbal_code import doctor, gpu, rocm_sdk
 
 VERSION = "9.9.9"
 
@@ -449,3 +449,43 @@ class TestDoctorFix:
         doctor.run_fix({}, out=out, ask=lambda q: "y", report=rocm_report)
         assert "gpu_backend=cpu" in stamp.read_text()
         assert "sees no GPU" in out.getvalue()
+
+
+class TestDoctorFixRocmSdk:
+    """--doctor --fix and AMD's own ROCm libraries (MCC-223)."""
+
+    @pytest.fixture
+    def slow_rocm(self, monkeypatch, tmp_path):
+        device = gpu.GpuDevice(vendor="amd", name="RX 9060 XT", pci_id="1002:7590",
+                               target="gfx1200", index=0, supported=True)
+        path = tmp_path / "installed-version"
+        path.write_text("version=0.1.0\ncommit=abc\ngpu_backend=rocm\n")
+        monkeypatch.setattr(gpu, "STAMP_FILE", str(path))
+        monkeypatch.setattr(doctor, "run_doctor", lambda *a, **k: 0)
+        monkeypatch.setattr(gpu, "installed_ct2_flavor",
+                            lambda: ("rocm", cb.ROCM_VERSION))
+        return gpu.GpuReport("amd", [device], True, "ROCm 7 runtime found",
+                             "rocm", chosen=device, rocblas_hipblaslt=False)
+
+    def test_asks_then_installs(self, slow_rocm, monkeypatch):
+        calls = []
+        monkeypatch.setattr(rocm_sdk, "ensure",
+                            lambda report: calls.append(report) or (0, "installed it"))
+        questions = []
+        out = io.StringIO()
+        doctor.run_fix({}, out=out, report=slow_rocm,
+                       ask=lambda q: questions.append(q) or "y")
+        assert calls == [slow_rocm]
+        assert "installed it" in out.getvalue()
+        assert "ROCm 7.13.0 libraries for gfx120X-all" in questions[-1]
+        assert "MB" in questions[-1] and "GB on disk" in questions[-1]
+
+    def test_declining_downloads_nothing(self, slow_rocm, monkeypatch):
+        monkeypatch.setattr(rocm_sdk, "ensure", lambda report: pytest.fail("ran"))
+        doctor.run_fix({}, out=io.StringIO(), report=slow_rocm, ask=lambda q: "n")
+
+    def test_not_offered_with_amds_rocm(self, slow_rocm, monkeypatch):
+        slow_rocm.rocblas_hipblaslt = True
+        monkeypatch.setattr(rocm_sdk, "ensure", lambda report: pytest.fail("ran"))
+        doctor.run_fix({}, out=io.StringIO(), report=slow_rocm,
+                       ask=lambda q: pytest.fail(f"asked {q}"))
