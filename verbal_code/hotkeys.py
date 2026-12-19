@@ -21,8 +21,12 @@ def create_hotkey_listener(
     key: str,
     on_activate: Callable[[], None],
     on_deactivate: Callable[[], None],
+    on_error: Callable[[str], None] | None = None,
 ):
     """Return the hotkey listener implementation for the current session.
+
+    ``on_error`` receives a one-line message when the Wayland listener can
+    read no keyboard (the user isn't in the ``input`` group).
 
     X11 uses the pynput listener.  Wayland compositors do not expose global
     keyboard events to X11 clients, so there the evdev listener (which reads
@@ -41,7 +45,8 @@ def create_hotkey_listener(
                 "likely not work. Falling back to the X11 listener."
             )
         else:
-            return EvdevHotkeyListener(modifiers, key, on_activate, on_deactivate)
+            return EvdevHotkeyListener(modifiers, key, on_activate,
+                                       on_deactivate, on_error=on_error)
     return HotkeyListener(modifiers, key, on_activate, on_deactivate)
 
 _MODIFIER_MAP: dict[str, set[Key]] = {

@@ -65,6 +65,7 @@ OLD_VERSION=${OLD_VERSION:-unknown}
 OLD_COMMIT=${OLD_COMMIT:-unknown}
 EXTRAS=$(detect_extras)
 add_indicator_package
+add_wayland_packages
 
 APP_WAS_RUNNING=false
 if app_running; then
@@ -347,6 +348,7 @@ VERDICT=$(doctor_verdict)
 if [ -n "$VERDICT" ]; then
     info "GPU: $VERDICT"
 fi
+wayland_hints
 
 if [ "$STOPPED" = true ]; then
     if [ "$RESTART" = true ]; then

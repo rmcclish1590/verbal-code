@@ -11,6 +11,7 @@ from verbal_code.injector import (
     YdotoolInjector,
     _build_candidate_list,
     create_injector,
+    ydotool_socket,
 )
 
 
@@ -66,9 +67,24 @@ class TestCreateInjector:
 
 class TestWaylandAutoOrder:
     @patch("verbal_code.injector.shutil.which")
-    def test_auto_prefers_ydotool_on_wayland(self, mock_which, monkeypatch):
+    def test_auto_prefers_ydotool_on_wayland(self, mock_which, monkeypatch, tmp_path):
         monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        socket = tmp_path / "ydotool.sock"
+        socket.touch()
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(socket))
         mock_which.return_value = "/usr/bin/anything"  # everything available
+        injector = create_injector({"injection": {"method": "auto"}})
+        assert isinstance(injector, YdotoolInjector)
+
+    @patch("verbal_code.injector.shutil.which")
+    def test_ydotool_is_chosen_before_its_daemon_runs(
+        self, mock_which, monkeypatch, tmp_path
+    ):
+        """The daemon is often started after the app; xdotool would type
+        nothing into native Wayland windows for the whole session."""
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(tmp_path / "missing.sock"))
+        mock_which.return_value = "/usr/bin/anything"
         injector = create_injector({"injection": {"method": "auto"}})
         assert isinstance(injector, YdotoolInjector)
 
@@ -127,13 +143,13 @@ class TestInjectionFailuresRaise:
             XdotoolInjector().inject("hello")
 
     @patch("verbal_code.injector.subprocess.run")
-    def test_ydotool_nonzero_exit_raises(self, mock_run):
+    def test_ydotool_nonzero_exit_raises(self, mock_run, ydotoold):
         mock_run.return_value = _completed(returncode=1, stderr="no uinput")
         with pytest.raises(InjectionError, match="no uinput"):
             YdotoolInjector().inject("hello")
 
     @patch("verbal_code.injector.subprocess.run")
-    def test_ydotool_missing_binary_raises(self, mock_run):
+    def test_ydotool_missing_binary_raises(self, mock_run, ydotoold):
         mock_run.side_effect = FileNotFoundError("ydotool")
         with pytest.raises(InjectionError, match="not installed"):
             YdotoolInjector().inject("hello")
@@ -285,3 +301,49 @@ class TestHybridInjector:
         mock_which.return_value = "/usr/bin/anything"
         injector = create_injector({"injection": {"method": "xdotool"}})
         assert isinstance(injector, XdotoolInjector)
+
+
+class TestYdotoolSocket:
+    def test_explicit_socket_wins(self):
+        assert ydotool_socket({"YDOTOOL_SOCKET": "/x/s",
+                               "XDG_RUNTIME_DIR": "/run/user/1"}) == "/x/s"
+
+    def test_runtime_dir(self):
+        assert ydotool_socket({"XDG_RUNTIME_DIR": "/run/user/1"}) == \
+            "/run/user/1/.ydotool_socket"
+
+    def test_tmp_fallback(self):
+        assert ydotool_socket({}) == "/tmp/.ydotool_socket"
+
+
+@pytest.fixture
+def ydotoold(monkeypatch, tmp_path):
+    """A listening ydotool daemon, as far as the injector can tell."""
+    socket = tmp_path / "ydotool.sock"
+    socket.touch()
+    monkeypatch.setenv("YDOTOOL_SOCKET", str(socket))
+    return socket
+
+
+class TestYdotoolDaemon:
+    """ydotool's daemon is checked on every dictation (MCC-219)."""
+
+    @patch("verbal_code.injector.subprocess.run")
+    def test_no_daemon_raises_with_the_fix(self, mock_run, monkeypatch, tmp_path):
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(tmp_path / "missing.sock"))
+        fix = "systemctl --user enable --now ydotool"
+        with pytest.raises(InjectionError, match=fix):
+            YdotoolInjector().inject("hello")
+        mock_run.assert_not_called()
+
+    @patch("verbal_code.injector.subprocess.run")
+    def test_types_once_the_daemon_starts(self, mock_run, monkeypatch, tmp_path):
+        socket = tmp_path / "ydotool.sock"
+        monkeypatch.setenv("YDOTOOL_SOCKET", str(socket))
+        injector = YdotoolInjector()
+        with pytest.raises(InjectionError):
+            injector.inject("hello")
+        socket.touch()  # systemctl --user enable --now ydotool
+        mock_run.return_value = _completed()
+        injector.inject("hello")
+        assert mock_run.call_args.args[0] == ["ydotool", "type", "--", "hello"]

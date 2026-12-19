@@ -85,6 +85,38 @@ add_indicator_package() {
     fi
 }
 
+# ── Wayland (MCC-219) ──
+# Same test as hotkeys.is_wayland_session().
+is_wayland_session() {
+    [ "${XDG_SESSION_TYPE:-}" = wayland ] || [ -n "${WAYLAND_DISPLAY:-}" ]
+}
+
+# On Wayland, xdotool only reaches XWayland windows: typing needs ydotool
+# (its daemon ships as a systemd user service in the same package). It is
+# left out on X11, where xdotool works and nothing uses it.
+add_wayland_packages() {
+    if is_wayland_session; then
+        APT_PACKAGES+=(ydotool)
+    fi
+}
+
+# Prints, on Wayland, one line per thing still missing for the hotkey and
+# typing: the 'input' group (evdev hotkeys and ydotoold's /dev/uinput) and
+# the running ydotool daemon. Changes nothing: joining a group and enabling
+# a service are the user's call.
+wayland_hints() {
+    if ! is_wayland_session; then
+        return 0
+    fi
+    if ! id -nG | tr ' ' '\n' | grep -qx input; then
+        warn "Wayland: the hotkey and typing need the 'input' group. Run: sudo usermod -aG input \$USER, then log out and back in."
+    fi
+    if command -v ydotool >/dev/null 2>&1 \
+        && ! systemctl --user is-active --quiet ydotool 2>/dev/null; then
+        warn "Wayland: dictation types through the ydotool daemon, which isn't running. Run: systemctl --user enable --now ydotool"
+    fi
+}
+
 # Prints the APT_PACKAGES that aren't installed, one per line.
 missing_apt_packages() {
     local pkg

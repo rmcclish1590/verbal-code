@@ -216,6 +216,19 @@ below as MCC-NN).
 
 ### Fixed
 
+- Wayland sessions, now fully supported by Cinnamon on Linux Mint 27, are
+  set up and explained (MCC-219). Run from a Wayland session, `install.sh`
+  and `update.sh` install `ydotool`, which types into native Wayland
+  windows (`xdotool` reaches only XWayland ones). They also print a line
+  for anything still missing: the `input` group (`sudo usermod -aG input
+  $USER`) and the ydotool daemon (`systemctl --user enable --now
+  ydotool`). While the ydotool daemon isn't running, a dictation
+  now fails with a notification that gives the command to start it,
+  instead of a generic error. It types again as soon as the daemon runs,
+  without restarting Verbal Code. When the Wayland hotkey can't read the
+  keyboard, the tray turns to the error state and a desktop notification
+  names the group and the command, instead of a log line nobody sees.
+
 - Whisper on an AMD GPU works with Ubuntu's own ROCm packages, as on Linux
   Mint 27 (MCC-218). GPU detection finds the ROCm libraries wherever the
   loader does (`/usr/lib/x86_64-linux-gnu` as well as `/opt/rocm/lib`),

@@ -22,6 +22,11 @@ INPUT_GROUP_HINT = (
     "  sudo usermod -aG input $USER\n"
     "then log out and back in."
 )
+# The same as one line, for a desktop notification (MCC-219).
+INPUT_GROUP_NOTICE = (
+    "The hotkey can't work on Wayland until you are in the 'input' group: "
+    "run sudo usermod -aG input $USER, then log out and back in."
+)
 
 # evdev key-code names → canonical modifier names (matching hotkeys.py).
 _EVDEV_MODIFIER_NAMES: dict[str, str] = {
@@ -125,10 +130,14 @@ class EvdevHotkeyListener:
         key: str,
         on_activate,
         on_deactivate,
+        on_error=None,
     ):
         self._combo = ComboState(modifiers, key)
         self._on_activate = on_activate
         self._on_deactivate = on_deactivate
+        # Called with a one-line message when no keyboard can be read, so
+        # the app can tell the user; a log line alone goes unseen (MCC-219).
+        self._on_error = on_error
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._label = "+".join([*modifiers, key])
@@ -180,12 +189,14 @@ class EvdevHotkeyListener:
             devices = self._keyboards()
         except PermissionError:
             logger.error(INPUT_GROUP_HINT)
+            self._report(INPUT_GROUP_NOTICE)
             return
         if not devices:
             logger.error(
                 "No readable keyboard devices found under /dev/input. %s",
                 INPUT_GROUP_HINT,
             )
+            self._report(INPUT_GROUP_NOTICE)
             return
 
         fd_map = {device.fd: device for device in devices}
@@ -205,6 +216,14 @@ class EvdevHotkeyListener:
         finally:
             for device in fd_map.values():
                 device.close()
+
+    def _report(self, message: str) -> None:
+        if self._on_error is None:
+            return
+        try:
+            self._on_error(message)
+        except Exception:
+            logger.exception("Hotkey error callback failed")
 
     def start(self) -> None:
         """Start the device-reading thread."""
