@@ -149,3 +149,41 @@ def test_app_shows_the_notice_in_the_tray():
     app.tray.set_state.assert_called_once_with(TrayState.ERROR)
     title, message = app.tray.notify.call_args.args
     assert "hotkey" in title and message == "join the input group"
+
+
+def test_stopped_ydotool_daemon_is_shown_with_its_fix():
+    """MCC-219: a dictation without ydotoold says how to start it."""
+    from unittest.mock import MagicMock
+
+    from verbal_code.app import VerbalCode
+    from verbal_code.injector import YDOTOOLD_HINT, InjectionError
+    from verbal_code.tray import TrayState
+
+    app = object.__new__(VerbalCode)
+    app._TrayState = TrayState
+    app.tray = MagicMock()
+    app.injector = MagicMock()
+    app.injector.inject.side_effect = InjectionError(YDOTOOLD_HINT)
+    app._postprocess = lambda text: text
+    app._inject_stream_text("hello")
+    app.tray.set_state.assert_called_once_with(TrayState.ERROR)
+    assert app.tray.notify.call_args.args[1] == YDOTOOLD_HINT
+
+
+def test_batch_injection_without_ydotoold_shows_the_fix(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from verbal_code import app as app_module
+    from verbal_code.app import VerbalCode
+    from verbal_code.injector import YDOTOOLD_HINT, InjectionError
+    from verbal_code.tray import TrayState
+
+    monkeypatch.setattr(app_module, "_PRE_INJECT_DELAY_SECONDS", 0)
+    app = object.__new__(VerbalCode)
+    app._TrayState = TrayState
+    app.tray = MagicMock()
+    app.injector = MagicMock()
+    app.injector.inject.side_effect = InjectionError(YDOTOOLD_HINT)
+    assert app._inject_text("hello") is False
+    app.tray.set_state.assert_called_once_with(TrayState.ERROR)
+    assert app.tray.notify.call_args.args[1] == YDOTOOLD_HINT

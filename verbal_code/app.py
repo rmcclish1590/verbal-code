@@ -587,6 +587,14 @@ def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> N
     )
 
 
+
+def _is_ydotoold_missing(exc: BaseException) -> bool:
+    """The injector's fixed message for a stopped ydotool daemon: safe to
+    show, it never contains dictated text."""
+    from verbal_code.injector import YDOTOOLD_HINT, InjectionError
+
+    return isinstance(exc, InjectionError) and str(exc) == YDOTOOLD_HINT
+
 class VerbalCode:
     """Top-level application object that wires together all subsystems.
 
@@ -1166,6 +1174,9 @@ class VerbalCode:
             self.injector.inject(text)
         except Exception as exc:
             logger.error("Live injection failed: %s", exc)
+            if _is_ydotoold_missing(exc):
+                self.tray.set_state(self._TrayState.ERROR)
+                self.tray.notify("Verbal Code: can't type", str(exc))
 
     def _on_dictation_stop(self) -> None:
         # Timer for the release→text-on-screen latency metric; this handler
@@ -1547,9 +1558,13 @@ class VerbalCode:
         except Exception as exc:
             logger.error("Injection failed: %s", exc)
             self.tray.set_state(self._TrayState.ERROR)
-            self.tray.notify(
-                "Verbal Code", "Injection failed \u2014 check logs for details"
-            )
+            if _is_ydotoold_missing(exc):
+                # The fix itself, not "check logs" (MCC-219).
+                self.tray.notify("Verbal Code: can't type", str(exc))
+            else:
+                self.tray.notify(
+                    "Verbal Code", "Injection failed \u2014 check logs for details"
+                )
             return False
 
 

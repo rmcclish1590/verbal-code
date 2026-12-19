@@ -222,9 +222,10 @@ below as MCC-NN).
   windows (`xdotool` reaches only XWayland ones). They also print a line
   for anything still missing: the `input` group (`sudo usermod -aG input
   $USER`) and the ydotool daemon (`systemctl --user enable --now
-  ydotool`). The app no longer picks ydotool while its daemon isn't
-  running, which made every dictation fail. It falls back to xdotool and
-  logs how to start the daemon. When the Wayland hotkey can't read the
+  ydotool`). While the ydotool daemon isn't running, a dictation
+  now fails with a notification that gives the command to start it,
+  instead of a generic error. It types again as soon as the daemon runs,
+  without restarting Verbal Code. When the Wayland hotkey can't read the
   keyboard, the tray turns to the error state and a desktop notification
   names the group and the command, instead of a log line nobody sees.
 

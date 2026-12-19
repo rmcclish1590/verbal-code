@@ -241,7 +241,7 @@ def ydotool_socket(env: dict[str, str] | None = None) -> str:
 
 
 YDOTOOLD_HINT = (
-    "ydotool is installed but its daemon isn't running, so it can't type. "
+    "ydotool's daemon isn't running, so nothing can be typed. "
     "Start it with: systemctl --user enable --now ydotool (it needs the "
     "'input' group: sudo usermod -aG input $USER, then log out and back in)."
 )
@@ -250,13 +250,17 @@ YDOTOOLD_HINT = (
 class YdotoolInjector(InjectorBase):
     """Injects text via ydotool (works under Wayland without X11).
 
-    ydotool 1.0 only talks to its daemon, ydotoold; without it every
-    ``ydotool type`` fails, so the injector counts as available only when
-    the daemon's socket exists (MCC-219).
+    ydotool 1.0 only talks to its daemon, ydotoold. Its socket is checked
+    on every ``inject``, not when the injector is chosen: the daemon is
+    often started after the app (README → Wayland), and falling back to
+    xdotool for the session would type nothing into native Wayland windows
+    without an error (MCC-219, MCC-39).
     """
 
     def inject(self, text: str) -> None:
         """Type ``text`` using ``ydotool type``."""
+        if not os.path.exists(ydotool_socket()):
+            raise InjectionError(YDOTOOLD_HINT)
         try:
             result = subprocess.run(
                 ["ydotool", "type", "--", text],
@@ -274,13 +278,9 @@ class YdotoolInjector(InjectorBase):
             raise InjectionError(f"ydotool failed: {result.stderr.strip()}")
 
     def is_available(self) -> bool:
-        """Return True when ydotool is on PATH and its daemon is listening."""
-        if shutil.which("ydotool") is None:
-            return False
-        if not os.path.exists(ydotool_socket()):
-            logger.warning(YDOTOOLD_HINT)
-            return False
-        return True
+        """Return True when ydotool is on PATH (the daemon is checked per
+        dictation, in ``inject``)."""
+        return shutil.which("ydotool") is not None
 
 
 class HybridInjector(InjectorBase):
