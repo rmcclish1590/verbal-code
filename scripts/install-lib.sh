@@ -573,7 +573,8 @@ doctor_verdict() {
 # With ROCM_LD_PATH=1 (the ROCm backend, whose libraries resolve only from
 # /opt/rocm/lib because ROCm was installed without an ld.so.conf.d entry;
 # detected at install time and kept in the stamp) the launcher puts that
-# directory on LD_LIBRARY_PATH. Everyone else gets no such line (MCC-198).
+# directory on LD_LIBRARY_PATH, if it still holds libamdhip64 (MCC-218).
+# Everyone else gets no such line (MCC-198).
 # shellcheck disable=SC2016  # the $-expressions belong to the launcher
 render_launcher() {  # repo
     echo '#!/usr/bin/env bash'
@@ -615,8 +616,12 @@ if [[ "$python_version" =~ ^[0-9]+\.[0-9]+$ ]] && [ ! -d "$VENV/lib/python$pytho
 fi
 LAUNCHER_EOF
     if [ "${ROCM_LD_PATH:-0}" = 1 ]; then
-        echo '# The ROCm build of CTranslate2 loads its HIP libraries from here.'
-        echo 'export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
+        echo '# The ROCm build of CTranslate2 loads its HIP libraries from here,'
+        echo "# while they are there: after an OS upgrade they can come from the"
+        echo "# distribution instead (MCC-218)."
+        echo 'if [ -e /opt/rocm/lib/libamdhip64.so.7 ]; then'
+        echo '    export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
+        echo 'fi'
     fi
     echo 'exec "$VENV/bin/python" -m verbal_code "$@"'
 }

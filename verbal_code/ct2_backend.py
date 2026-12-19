@@ -68,15 +68,25 @@ _ZIP_MEMBER_DIR = "temp-linux"
 #
 # ROCM_WHEEL_NEEDS is libctranslate2's own DT_NEEDED list, minus glibc and
 # the toolchain runtime (readelf -d on the wheel's libctranslate2).
-# ROCM_LIBRARIES maps each library reached from those to the Ubuntu 24.04
-# package that ships it (dpkg -S, ROCm 7.2.1 from repo.radeon.com) and to
+# ROCm comes from one of two sources, with different package names
+# (MCC-218); gpu.rocm_package_source() says which applies:
+#
+# - ROCM_LIBRARIES: AMD's repository (repo.radeon.com), installed under
+#   /opt/rocm. Ubuntu 22.04/24.04, so Linux Mint 21/22. Package names from
+#   dpkg -S on ROCm 7.2.1.
+# - ROCM_LIBRARIES_UBUNTU: Ubuntu's own archive from 26.04 (Linux Mint 27),
+#   ROCm 7.1 in /usr/lib/x86_64-linux-gnu. The pinned wheel (built against
+#   7.2.0) loads and runs on it: the sonames match. Its rocBLAS is built
+#   without hipBLASLt, so Whisper is about 2x slower there than on AMD's.
+#
+# Each maps a library reached from the wheel's needs to its package and to
 # the libraries it needs in turn (readelf -d on each). Detection reads the
 # real DT_NEEDED entries of every library it finds, so the "needs" column
 # matters only for a library that is itself missing: it names that
 # library's dependencies in the same pass. Note that the hiprand package
 # does not depend on rocrand.
 #
-# Review both whenever the pin changes (CLAUDE.md): readelf -d the new
+# Review the tables whenever the pin changes (CLAUDE.md): readelf -d the new
 # wheel's libctranslate2, then `ldd` each ROCm library it names.
 ROCM_WHEEL_NEEDS = ("libamdhip64.so.7", "libhipblas.so.3", "libhiprand.so.1")
 ROCM_LIBRARIES: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -102,6 +112,39 @@ ROCM_LIBRARIES: dict[str, tuple[str, tuple[str, ...]]] = {
     "libz.so.1": ("zlib1g", ()),
     "libzstd.so.1": ("libzstd1", ()),
 }
+ROCM_LIBRARIES_UBUNTU: dict[str, tuple[str, tuple[str, ...]]] = {
+    "libamdhip64.so.7": ("libamdhip64-7", ("libhsa-runtime64.so.1", "libnuma.so.1")),
+    "libhsa-runtime64.so.1": ("libhsa-runtime64-1", (
+        "libelf.so.1", "libhsakmt.so.1", "libdrm.so.2", "libdrm_amdgpu.so.1")),
+    "libhsakmt.so.1": ("libhsakmt1", ("libdrm.so.2", "libdrm_amdgpu.so.1")),
+    "libhipblas.so.3": ("libhipblas3", ("librocsolver.so.0", "librocblas.so.5")),
+    "librocsolver.so.0": ("librocsolver0", ("librocblas.so.5", "libfmt.so.10")),
+    "librocblas.so.5": ("librocblas5", ("libroctx64.so.4", "libamdhip64.so.7")),
+    "libroctx64.so.4": ("libroctx64-4", ()),
+    "libhiprand.so.1": ("libhiprand1", ("librocrand.so.1",)),
+    "librocrand.so.1": ("librocrand1", ("libamdhip64.so.7",)),
+    # Distribution libraries the ROCm ones link.
+    "libnuma.so.1": ("libnuma1", ()),
+    "libelf.so.1": ("libelf1t64", ()),
+    "libdrm.so.2": ("libdrm2", ()),
+    "libdrm_amdgpu.so.1": ("libdrm-amdgpu1", ()),
+    "libfmt.so.10": ("libfmt10", ()),
+    "libz.so.1": ("zlib1g", ()),
+    "libzstd.so.1": ("libzstd1", ()),
+}
+# The distribution libraries in both tables: checked, never walked.
+DISTRIBUTION_LIBRARIES = frozenset({
+    "libnuma.so.1", "libelf.so.1", "libdrm.so.2", "libdrm_amdgpu.so.1",
+    "libfmt.so.10", "libz.so.1", "libzstd.so.1",
+})
+# What a machine on Ubuntu's archive installs for the wheel: rocminfo for
+# detection, plus the packages of ROCM_WHEEL_NEEDS (apt pulls in the rest).
+ROCM_UBUNTU_PACKAGES = ("rocminfo", "libamdhip64-7", "libhipblas3", "libhiprand1")
+
+
+def rocm_libraries(source: str) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """The library table for a ROCm source: "amd" or "ubuntu"."""
+    return ROCM_LIBRARIES if source == "amd" else ROCM_LIBRARIES_UBUNTU
 
 # Inside the app's data dir, not ~/.cache/verbal-code: update.sh checksums
 # the cache dirs as user data and must not see its own wheel there
@@ -282,7 +325,7 @@ def missing_library_note(error: str) -> str:
     if match is None:
         return ""
     lib = match.group(1)
-    package = ROCM_LIBRARIES.get(lib, ("", ()))[0]
+    package = rocm_libraries(gpu.rocm_package_source()).get(lib, ("", ()))[0]
     if package:
         return (f"{lib} is in the {package} package: sudo apt install {package}, "
                 "then sudo ldconfig")

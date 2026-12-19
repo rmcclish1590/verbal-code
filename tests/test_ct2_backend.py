@@ -318,6 +318,13 @@ class TestMissingLibraryNote:
         assert note == ("librocrand.so.1 is in the rocrand package: "
                         "sudo apt install rocrand, then sudo ldconfig")
 
+    def test_on_ubuntus_rocm_the_archive_package_is_named(self, monkeypatch):
+        monkeypatch.setattr(cb.gpu, "read_os_release",
+                            lambda path=None: {"UBUNTU_CODENAME": "resolute"})
+        note = cb.missing_library_note(
+            "ImportError: librocrand.so.1: cannot open shared object file")
+        assert "sudo apt install librocrand1" in note
+
     def test_unknown_library_points_to_apt_file(self):
         note = cb.missing_library_note(
             "ImportError: libfoo.so.2: cannot open shared object file")
