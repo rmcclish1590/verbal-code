@@ -108,6 +108,11 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.ct2_backend ]; then
     esac
     exit 0
 fi
+# install.sh reads the configured model through the app's own code.
+if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
+    echo "parakeet nemo-parakeet-tdt-0.6b-v2"
+    exit 0
+fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
     case "${3:-}" in
         --gpu-detect)
@@ -137,6 +142,24 @@ LIVE_LAUNCHER = (
     'exec "$HOME/.local/share/verbal-code/venv/bin/python" -m verbal_code "$@"\n'
 )
 
+# python3 -m venv makes a venv around the stub interpreter above (a rebuild,
+# MCC-217); every other python3 call goes to the real one.
+FAKE_SYSTEM_PYTHON3 = r"""
+if [ "${1:-}" = -m ] && [ "${2:-}" = venv ]; then
+    dest="${!#}"
+    echo "venv created" >> "$FAKE_LOG"
+    [ "${FAKE_FAIL:-}" = venv ] && exit 1
+    mkdir -p "$dest/bin"
+    cp "$FAKE_VENV_PYTHON" "$dest/bin/python"
+    chmod +x "$dest/bin/python"
+    version=$("$FAKE_REAL_PYTHON3" -c \
+        'import sys; print("%d.%d.%d" % sys.version_info[:3])')
+    printf 'home = /usr/bin\nversion = %s\n' "$version" > "$dest/pyvenv.cfg"
+    exit 0
+fi
+exec "$FAKE_REAL_PYTHON3" "$@"
+"""
+
 # System tools the scripts call that must not touch the real machine.
 FAKE_TOOLS = {
     "dpkg": "exit 0",  # every system package "installed"
@@ -144,7 +167,14 @@ FAKE_TOOLS = {
     "sudo": 'echo "sudo must not run in tests: $*" >&2; exit 1',
     "gtk-update-icon-cache": "exit 0",
     "update-desktop-database": "exit 0",
+    "python3": FAKE_SYSTEM_PYTHON3,
 }
+
+REAL_PYTHON3 = shutil.which("python3") or sys.executable
+SYSTEM_MINOR = subprocess.run(
+    [REAL_PYTHON3, "-c", 'import sys; print("%d.%d" % sys.version_info[:2])'],
+    capture_output=True, text=True, check=True,
+).stdout.strip()
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -193,7 +223,7 @@ class Sandbox:
         self.fakebin = tmp / "fakebin"
         self.extra_env: dict[str, str] = {}
 
-        for rel in ("update.sh", "scripts/install-lib.sh", "config.yaml",
+        for rel in ("update.sh", "install.sh", "scripts/install-lib.sh", "config.yaml",
                     "assets/verbal-code.svg", "verbal_code/__init__.py"):
             dest = self.repo / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +234,8 @@ class Sandbox:
 
         for name, body in FAKE_TOOLS.items():
             _write_exe(self.fakebin / name, f"#!/usr/bin/env bash\n{body}\n")
+        self.venv_python = tmp / "fake-venv-python"
+        _write_exe(self.venv_python, FAKE_PYTHON)
         self.log.touch()
 
     # ── State helpers ──
@@ -236,6 +268,23 @@ class Sandbox:
         )
         (self.venv / "ct2-flavor").write_text(flavor + "\n")
 
+    def make_stale(self, built: str = "3.1.5", dangling: bool = False,
+                   extras: tuple[str, ...] = ()) -> None:
+        """The venv as an OS upgrade leaves it (MCC-217): built for another
+        Python, its interpreter symlink possibly dangling, with the extras'
+        distributions under its old site-packages."""
+        minor = ".".join(built.split(".")[:2])
+        (self.venv / "pyvenv.cfg").write_text(
+            f"home = /usr/bin\nversion = {built}\n")
+        if dangling:
+            (self.venv / "bin/python").unlink()
+            (self.venv / "bin/python").symlink_to(f"/nonexistent/python{minor}")
+        site = self.venv / f"lib/python{minor}/site-packages"
+        site.mkdir(parents=True)
+        for dist in extras:
+            (site / f"{dist}-1.0.dist-info").mkdir()
+        (self.venv / "old-venv-marker").touch()
+
     def flavor(self) -> str:
         return (self.venv / "ct2-flavor").read_text().strip()
 
@@ -265,6 +314,8 @@ class Sandbox:
             "FAKE_LOG": str(self.log),
             "FAKE_WHEEL": FAKE_WHEEL,
             "FAKE_REAL_PYTHON": sys.executable,
+            "FAKE_REAL_PYTHON3": REAL_PYTHON3,
+            "FAKE_VENV_PYTHON": str(self.venv_python),
             "DISPLAY": ":test",
             **self.extra_env,
         }
@@ -752,3 +803,145 @@ def test_dry_run_ignores_unrelated_conflicts(sandbox):
     result = sandbox.run("--dry-run", FAKE_PIP_CHECK=MINT_CONFLICT)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "ERROR:" not in result.stdout + result.stderr
+
+
+# ── A venv left on an old Python by an OS upgrade (MCC-217) ──
+
+def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
+    sandbox.install_gpu()
+    sandbox.make_stale(built="3.1.5", dangling=True,
+                       extras=("useful_moonshine_onnx", "vosk"))
+    before = sandbox.user_data()
+    commit = _git(sandbox.repo, "rev-parse", "--short", "HEAD")
+    new_wheel = FAKE_WHEEL.replace("cp312", "cp314")
+
+    result = sandbox.run(FAKE_WHEEL=new_wheel)
+
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "No Verbal Code installation found" not in out
+    assert "The existing install's Python 3.1 is gone" in out
+    assert f"Rebuilding it for Python {SYSTEM_MINOR}." in out
+    assert "venv created" in sandbox.calls()
+    assert not (sandbox.venv / "old-venv-marker").exists()
+    assert f"version = {SYSTEM_MINOR}." in (sandbox.venv / "pyvenv.cfg").read_text()
+    # The extras read from the old site-packages are installed again.
+    assert f"pip install --quiet -e {sandbox.repo}[moonshine,vosk]" in sandbox.calls()
+    # The ROCm backend the stamp records is put into the new venv.
+    assert sandbox.flavor() == "rocm 4.9.1"
+    stamp = sandbox.stamp.read_text()
+    assert f"commit={commit}" in stamp
+    assert f"ct2_wheel={new_wheel}" in stamp
+    assert sandbox.user_data() == before
+    assert not sandbox.backup.exists()
+
+
+def test_venv_built_for_another_python_is_rebuilt(sandbox):
+    sandbox.install()
+    sandbox.make_stale(built="3.1.5")
+    result = sandbox.run()
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert (
+        "The existing install was built for Python 3.1, which this system no "
+        f"longer has. Rebuilding it for Python {SYSTEM_MINOR}."
+    ) in out
+    assert "venv created" in sandbox.calls()
+    assert not (sandbox.venv / "old-venv-marker").exists()
+
+
+def test_failed_rebuild_puts_the_previous_venv_back(sandbox):
+    sandbox.install()
+    sandbox.make_stale(built="3.1.5", dangling=True)
+    before = sandbox.user_data()
+
+    result = sandbox.run(FAKE_FAIL="build")
+
+    out = _output(result)
+    assert result.returncode != 0
+    assert "Build failed" in out
+    assert "rolling back" in out
+    assert (sandbox.venv / "old-venv-marker").exists()
+    assert "version = 3.1.5" in (sandbox.venv / "pyvenv.cfg").read_text()
+    assert (sandbox.venv / "bin/python").is_symlink()
+    assert sandbox.stamp.read_text() == "version=0.0.9\ncommit=0ldc0de\n"
+    assert sandbox.user_data() == before
+    assert not sandbox.backup.exists()
+
+
+def test_rebuild_without_rocm_falls_back_to_cpu_instead_of_rolling_back(sandbox):
+    # Rolling back would restore a venv that can't run at all.
+    sandbox.install_gpu()
+    sandbox.make_stale(built="3.1.5", dangling=True)
+    result = sandbox.run(FAKE_FAIL="backend")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "Whisper will run on CPU" in out
+    assert "gpu_backend=cpu" in sandbox.stamp.read_text()
+    assert not (sandbox.venv / "old-venv-marker").exists()
+
+
+def test_dry_run_on_a_stale_venv_changes_nothing(sandbox):
+    sandbox.install()
+    sandbox.make_stale(built="3.1.5", dangling=True, extras=("vosk",))
+    result = sandbox.run("--dry-run")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert f"An update rebuilds it for Python {SYSTEM_MINOR}." in out
+    assert "Extras to reinstall: [vosk]" in out
+    assert "venv created" not in sandbox.calls()
+    assert (sandbox.venv / "old-venv-marker").exists()
+
+
+def test_healthy_venv_is_not_rebuilt(sandbox):
+    sandbox.install()
+    (sandbox.venv / "pyvenv.cfg").write_text(
+        f"home = /usr/bin\nversion = {SYSTEM_MINOR}.0\n")
+    result = sandbox.run()
+    assert result.returncode == 0, _output(result)
+    assert "Rebuilding" not in _output(result)
+    assert "venv created" not in sandbox.calls()
+
+
+# ── install.sh on a stale venv (MCC-217) ──
+
+def _install(sandbox, answers: str, **env: str) -> subprocess.CompletedProcess[str]:
+    sandbox.extra_env.update(env)
+    return subprocess.run(
+        ["bash", str(sandbox.repo / "install.sh")],
+        input=answers,
+        env=sandbox.env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_install_rebuilds_a_stale_venv_and_keeps_its_extras(sandbox):
+    sandbox.install()
+    sandbox.make_stale(built="3.1.5", dangling=True, extras=("vosk",))
+    before = sandbox.user_data()
+
+    # Enter at both menus: the extras default is what was installed.
+    result = _install(sandbox, "\n\n")
+
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert (
+        "The existing install's Python 3.1 is gone"
+    ) in out and f"Rebuilding it for Python {SYSTEM_MINOR}." in out
+    assert f"pip install --quiet -e {sandbox.repo}[vosk]" in sandbox.calls()
+    assert not (sandbox.venv / "old-venv-marker").exists()
+    assert not (sandbox.venv.parent / "venv.previous").exists()
+    assert sandbox.user_data() == before
+
+
+def test_failed_install_puts_the_stale_venv_back(sandbox):
+    sandbox.install()
+    sandbox.make_stale(built="3.1.5", dangling=True)
+    result = _install(sandbox, "\n\n", FAKE_FAIL="build")
+    out = _output(result)
+    assert result.returncode != 0
+    assert "the previous venv is back" in out
+    assert (sandbox.venv / "old-venv-marker").exists()
+    assert not (sandbox.venv.parent / "venv.previous").exists()

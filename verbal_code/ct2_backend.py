@@ -230,9 +230,14 @@ def obtain_wheel(
     with tempfile.TemporaryDirectory(dir=_ensure(cache_dir)) as work:
         zip_path = fetch(work)
         wheel = extract_wheel(zip_path, tag, cache_dir, wheel_hashes, version)
+    # Only wheel files: anything else there (a directory a manual unpack
+    # left, MCC-217) isn't this module's to delete, and os.remove would
+    # fail on it after the new wheel is already in place.
     for entry in os.listdir(cache_dir):
-        if entry.startswith("ctranslate2-") and entry != name:
-            _remove(os.path.join(cache_dir, entry))
+        path = os.path.join(cache_dir, entry)
+        if entry.startswith("ctranslate2-") and entry != name \
+                and os.path.isfile(path) and not os.path.islink(path):
+            _remove(path)
     return wheel
 
 

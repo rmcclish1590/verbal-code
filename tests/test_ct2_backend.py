@@ -144,6 +144,30 @@ class TestObtainWheel:
         ]  # no 277 MB zip, no stale pin left behind
         assert wheel.endswith(cb.wheel_filename("cp312", VERSION))
 
+    def test_wheel_for_another_python_is_replaced_and_dirs_are_left(
+        self, fake_release
+    ):
+        # After an OS upgrade (MCC-217): the cp312 wheel is cached, the new
+        # venv needs cp314, and a manual unpack left directories that share
+        # the prefix. The new tag downloads; the old wheel goes; the
+        # directories stay and don't break the cleanup.
+        r = fake_release
+        calls: list[str] = []
+        r["cache"].mkdir()
+        old = r["cache"] / cb.wheel_filename("cp311", VERSION)
+        old.write_bytes(b"old python")
+        (r["cache"] / f"ctranslate2-{VERSION}.dist-info").mkdir()
+        (r["cache"] / "ctranslate2.libs").mkdir()
+        wheel = cb.obtain_wheel("cp312", str(r["cache"]), self._fetch(r, calls),
+                                r["wheel_sha"], VERSION)
+        assert len(calls) == 1
+        assert cb.sha256_file(wheel) == r["wheel_sha"]["cp312"]
+        assert sorted(p.name for p in r["cache"].iterdir()) == sorted([
+            cb.wheel_filename("cp312", VERSION),
+            f"ctranslate2-{VERSION}.dist-info",
+            "ctranslate2.libs",
+        ])
+
     def test_corrupt_cached_wheel_is_replaced(self, fake_release):
         r = fake_release
         calls: list[str] = []
