@@ -273,6 +273,19 @@ class TestTranscribe:
         assert t.transcribe_batch(np.zeros(16000, np.float32))
         assert len(fake_tc.loaded) == 1
 
+    def test_pieces_of_up_to_30_s(self, fake_tc, model_file):
+        # MCC-243: a 26-29 s dictation stays whole (cutting it at 25 s lost
+        # words); a longer one is cut at a quiet point into pieces <= 30 s.
+        t = _transcriber()
+        t.load_model()
+        fake_tc.runs.clear()
+        t.transcribe_batch(np.full(int(16000 * 29.5), 0.1, np.float32))
+        assert fake_tc.runs == [int(16000 * 29.5)]
+        fake_tc.runs.clear()
+        t.transcribe_batch(np.full(16000 * 70, 0.1, np.float32))
+        assert len(fake_tc.runs) == 3 and max(fake_tc.runs) <= 16000 * 30
+        assert sum(fake_tc.runs) == 16000 * 70
+
     def test_too_short_is_empty(self, fake_tc, model_file):
         t = _transcriber()
         t.load_model()
@@ -639,7 +652,7 @@ class TestFootprintAndVram:
 
         host, vram = model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
                                      on_gpu=True)
-        assert host == 150 * MIB and vram == (770 + 128) * MIB
+        assert host == 150 * MIB and vram == (910 + 128) * MIB
         # Off the GPU it's the onnx Parakeet fallback.
         assert model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
                                on_gpu=False) == \
@@ -649,7 +662,7 @@ class TestFootprintAndVram:
         from verbal_code.transcriber import footprint_label
 
         assert footprint_label("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                               True) == "~160 MB RAM, ~940 MB VRAM"
+                               True) == "~160 MB RAM, ~1.1 GB VRAM"
 
     def test_too_little_free_vram_falls_back_naming_both_amounts(
             self, fake_tc, model_file, fake_cpu):
@@ -660,7 +673,7 @@ class TestFootprintAndVram:
         assert t.device == "cpu" and t.fallback_notify
         assert t.fallback_reason.startswith(
             "not enough free VRAM for Parakeet on the GPU (600 MiB free, "
-            "~898 MiB needed)")
+            "~1038 MiB needed)")
 
     def test_gpu_required_stops_with_the_same_message(
             self, fake_tc, model_file, fake_cpu):

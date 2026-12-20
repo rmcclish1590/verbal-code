@@ -772,3 +772,40 @@ class TestBadModelFile:
         assert app.injector.injected == []
         assert app.tray.states[-1] == "error"
         assert "failed its check" in app.tray.notifications[-1]
+
+
+class TestPreInjectDelay:
+    """The settle delay counts from the hotkey release (MCC-243): it is
+    there for the modifiers, which a slow transcription already outlasted."""
+
+    @pytest.fixture
+    def slept(self, monkeypatch):
+        import verbal_code.app as app_module
+
+        calls = []
+        monkeypatch.setattr(app_module.time, "sleep", calls.append)
+        return calls
+
+    def test_no_wait_once_the_release_is_older_than_the_delay(self, slept):
+        import time
+
+        app = _make_app(_speech(), _FakeTranscriber())
+        assert app._inject_text("hi", released_at=time.monotonic() - 0.2)
+        assert slept == [] and app.injector.injected == ["hi"]
+
+    def test_waits_out_the_rest_of_the_delay(self, slept):
+        import time
+
+        from verbal_code.app import _PRE_INJECT_DELAY_SECONDS
+
+        app = _make_app(_speech(), _FakeTranscriber())
+        app._inject_text("hi", released_at=time.monotonic() - 0.01)
+        assert len(slept) == 1
+        assert 0 < slept[0] <= _PRE_INJECT_DELAY_SECONDS - 0.01 + 1e-3
+
+    def test_without_a_release_time_the_whole_delay(self, slept):
+        from verbal_code.app import _PRE_INJECT_DELAY_SECONDS
+
+        app = _make_app(_speech(), _FakeTranscriber())
+        app._inject_text("hi")
+        assert slept == [_PRE_INJECT_DELAY_SECONDS]

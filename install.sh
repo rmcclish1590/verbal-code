@@ -232,7 +232,7 @@ if [ "$HAVE_GPU" = true ]; then
     echo "  7) Whisper $GPU_WHISPER_MODEL on your GPU ($CT2_BACKEND) - $GPU_MODEL_NOTE, recommended"
 fi
 if [ "$HAVE_TCPP" = true ]; then
-    echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB; uses ~160 MB RAM, ~940 MB VRAM)"
+    echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB; uses ~160 MB RAM, ~1.1 GB VRAM)"
 elif [ "$HAVE_TCPP" = cpu ]; then
     echo "  8) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU until you install $VULKAN_MISSING (~730 MB)"
 fi
