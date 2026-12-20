@@ -336,6 +336,16 @@ across the app and its worker process. The release ends the worker, so the
 GPU gets every byte back. The reload times are Gate 0's: a fresh worker
 with the model file in the page cache, and with it cold.
 
+The reload hides behind your speech (MCC-237).
+`scripts/benchmark_cpu.py --from-released` unloads the model, starts the
+reload, plays the clip in real time, then transcribes. It reports the time
+from the end of speech to text against a warm run. For transcribe_cpp, 5
+runs each: 56 against 52 ms on the 3.8 s clip (+4 ms), and 129 against
+123 ms on a 21 s dictation (+6 ms). The budget is 300 ms. A dictation
+shorter than the reload waits for it and keeps all of its audio. A reload
+that fails falls back to Parakeet on the CPU, which transcribes that
+dictation.
+
 On the GPU a release mostly frees VRAM. The GPU runtime keeps its host
 memory and about 340–540 MiB of VRAM until the app exits. Most of the reload
 is hidden behind your speech, because it starts when you press the hotkey.
