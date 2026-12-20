@@ -89,7 +89,7 @@ class TestPackagesAndMesa:
             package, fmt = cmd[-1], cmd[-2]
             if package not in installed:
                 return _proc(returncode=1)
-            return _proc("install ok installed" if fmt == "${Status}"
+            return _proc("install ok installed\n" if fmt == "${Status}\n"
                          else installed[package])
         return run
 
@@ -103,6 +103,19 @@ class TestPackagesAndMesa:
         assert vulkan.missing_packages(run) == ["mesa-vulkan-drivers"]
         assert vulkan.install_hint(["mesa-vulkan-drivers"]).endswith(
             "sudo apt install mesa-vulkan-drivers")
+
+    def test_multiarch_lists_each_architecture_on_its_own_line(self):
+        # libvulkan1 and mesa-vulkan-drivers installed for amd64 and i386.
+        def run(cmd, **kwargs):
+            if cmd[1] == "--version":
+                return _proc("Debian dpkg-query 1.22")
+            assert cmd[-2].endswith("\n")
+            if cmd[-2].startswith("${Status}"):
+                return _proc("install ok installed\ninstall ok installed\n")
+            return _proc("26.2.4-1ubuntu1\n26.2.4-1ubuntu1\n")
+
+        assert vulkan.missing_packages(run) == []
+        assert vulkan.mesa_version(run) == "26.2.4-1ubuntu1"
 
     def test_no_dpkg_means_nothing_known_missing(self):
         def run(cmd, **kwargs):
@@ -135,7 +148,7 @@ class TestDoctor:
             if cmd[1] == "--version":
                 return _proc("dpkg")
             fmt = cmd[-2]
-            return _proc("install ok installed" if fmt == "${Status}"
+            return _proc("install ok installed\n" if fmt == "${Status}\n"
                          else "26.2.4-1ubuntu1")
 
         with open(vulkan.STAMP_FILE, "w") as f:

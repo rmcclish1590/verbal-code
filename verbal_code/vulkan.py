@@ -150,21 +150,26 @@ def detect(run: Runner | None = None, timeout: float = DETECT_TIMEOUT_S,
     return VulkanReport(devices=devices)
 
 
-def _dpkg_field(package: str, fmt: str, run: Runner | None) -> str | None:
+def _dpkg_lines(package: str, fmt: str, run: Runner | None) -> list[str]:
+    """One line per installed architecture of ``package``: with i386 enabled
+    (Steam pulls in ``libvulkan1:i386``), dpkg-query prints the format once
+    per architecture, so the format ends in a newline and each line counts."""
     run = run or _default_run
     try:
-        result = run(["dpkg-query", "-W", "-f", fmt, package],
+        result = run(["dpkg-query", "-W", "-f", fmt + "\n", package],
                      capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return []
     if result.returncode != 0:
-        return None
-    return (result.stdout or "").strip() or None
+        return []
+    return [line.strip() for line in (result.stdout or "").splitlines()
+            if line.strip()]
 
 
 def mesa_version(run: Runner | None = None) -> str | None:
     """The installed mesa-vulkan-drivers version, or None."""
-    return _dpkg_field("mesa-vulkan-drivers", "${Version}", run)
+    lines = _dpkg_lines("mesa-vulkan-drivers", "${Version}", run)
+    return lines[0] if lines else None
 
 
 def missing_packages(run: Runner | None = None) -> list[str]:
@@ -177,7 +182,7 @@ def missing_packages(run: Runner | None = None) -> list[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     return [p for p in REQUIRED_PACKAGES
-            if _dpkg_field(p, "${Status}", run) != "install ok installed"]
+            if "install ok installed" not in _dpkg_lines(p, "${Status}", run)]
 
 
 def stamp_device(stamp_file: str | None = None) -> str | None:
