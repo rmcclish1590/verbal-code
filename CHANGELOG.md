@@ -19,7 +19,9 @@ below as MCC-NN).
   [MCC-228](https://linear.app/mcclish-products/issue/MCC-228),
   [MCC-229](https://linear.app/mcclish-products/issue/MCC-229)). Parakeet
   passes the spike's go criteria at 54 / 116 ms, 136 MB of RAM and 707 MiB
-  of VRAM. Granite is faster but writes no punctuation or capitals. Nothing in
+  of VRAM. On the recorded personal set it types 3.2% of words wrong,
+  against 4.7% for Parakeet on the CPU. Granite is faster but writes no
+  punctuation or capitals, and types 6.4% wrong. Nothing in
   the app changes yet; `scripts/spike_transcribe_cpp.py` reruns the
   measurements.
 

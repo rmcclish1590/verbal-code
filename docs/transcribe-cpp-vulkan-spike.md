@@ -1,11 +1,11 @@
 # Spike: transcribe.cpp on the RX 9060 XT through Vulkan (MCC-227, MCC-228, MCC-229)
 
-**Decision (2026-12-19): recommended go, awaiting Ryan's confirmation in
-MCC-229. Default model: Parakeet TDT 0.6B v2 Q8_0 on Vulkan.** Go rules 1–3
-pass by a wide margin. Rule 4, accuracy on the personal set, can't be checked
-until the set is recorded (MCC-226), so the go is conditional on it. Granite
-Speech 5.0 TurboCTC is faster but writes no punctuation or capitals, so it
-can't be the default.
+**Decision (2026-12-20): recommended go, awaiting Ryan's confirmation in
+MCC-229. Default model: Parakeet TDT 0.6B v2 Q8_0 on Vulkan.** All four go
+rules pass. On Ryan's recorded set (MCC-226), Parakeet on Vulkan types 3.2% of
+words wrong, against 4.7% for Parakeet on the CPU. Granite Speech 5.0
+TurboCTC is faster, but it writes no punctuation or capitals and is the least
+accurate on the set (6.4%), so it can't be the default.
 
 Parakeet TDT 0.6B v2 (MCC-227) and Granite Speech 5.0 TurboCTC (MCC-228,
 [below](#granite-speech-50-turboctc-mcc-228)) were measured with the same
@@ -20,25 +20,35 @@ harness. Gate 0 (MCC-229) turns the measurements into the decision.
 | 1. Faster than Parakeet on the CPU, both clips | 54 / 116 ms vs 173 / 449 ms (3.2x / 3.9x) | pass |
 | 2. 0 failures in 100 mixed-length dictations, memory growth under 5% | 0 of 100; PSS +0.5%; soak +0.0% | pass |
 | 3. Host RAM in use 500 MB or less | 136 MB PSS | pass |
-| 4. Personal-set WER no worse than Parakeet on the CPU | **not measured**: the set isn't recorded. Synthetic set: 6.9% vs 6.1% raw, 5.4% vs 5.0% typed | pending |
+| 4. Personal-set WER no worse than Parakeet on the CPU | typed 3.2% vs 4.7% (14 vs 15 of 50 utterances typed wrong); raw 7.0% vs 6.6% | pass |
 
-All four must hold. The synthetic set is a single espeak-ng voice, and the two
-models' transcripts differ on 13 of its 50 utterances, in both directions. So
-it can't settle rule 4 either way. Phase 1 should start only once the
-recordings exist and rule 4 is checked:
+All four must hold. Rule 4 is judged on typed WER, the text that reaches the
+window. Raw WER is 3 words worse on Vulkan (51 vs 48 of 724), but that's
+because transcribe.cpp's Parakeet writes more spoken commands as the
+punctuation itself: "comma" comes out as ",". That happened to 14 command
+words on Vulkan and 4 on the CPU. Verbal Code's text processing would have
+typed the same mark, so the typed text doesn't change. Leaving those out,
+Vulkan made 37 word errors and the CPU 44. For example, Vulkan got "makes sure
+the error reaches the caller", where the CPU heard "make sure that. air
+reaches the collar", and "Claude", where the CPU wrote "Claud". The raw
+transcripts are identical for 27 of the 50 recordings. The partial-result rule
+doesn't apply: the GPU wins on both clips.
+
+Commands (one speaker, 50 recordings, 5.8 minutes of audio):
 
 ```bash
 P=~/.local/share/verbal-code/venv/bin/python
-$P scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set --engines parakeet --models nemo-parakeet-tdt-0.6b-v2
-$P scripts/spike_transcribe_cpp.py set --set-dir ~/.local/share/verbal-code-dictation-set
+SET=~/.local/share/verbal-code-dictation-set
+$P scripts/benchmark_cpu.py --set-dir $SET --engines parakeet --models nemo-parakeet-tdt-0.6b-v2
+$P scripts/benchmark_cpu.py --set-dir $SET --engines whisper --models large-v3-turbo --device cuda
+$P scripts/spike_transcribe_cpp.py set --set-dir $SET
+$P scripts/spike_transcribe_cpp.py set --set-dir $SET --variants granite-speech-5.0-470m-turboctc,granite-speech-5.0-470m-turboctc-nc
 ```
-
-If transcribe.cpp's Q8_0 comes out worse, try its F16 GGUF before a no-go.
-The partial-result rule doesn't apply: the GPU wins on both clips.
 
 **Default model:** Parakeet TDT 0.6B v2. Granite is 1.7–2.2x faster, but it
 fails the punctuation-and-capitals condition and drops the spoken word "dot".
-Its personal-set accuracy is unmeasured too.
+On the personal set it is also the least accurate: 6.4% typed WER, all 8
+address prompts wrong.
 
 ### Comparison
 
@@ -53,7 +63,8 @@ Benchmark process alone, 5 s idle gap, medians for the 3.8 s / 15.3 s clips.
 | CPU s per dictation | 1.39 / 1.56 | 1.47 / 3.13 | **0.20 / 0.53** (0.06 / 0.16 with `n_threads=2`) | 0.03 / 0.05 |
 | GPU busy ms per dictation | 288* / 378* | 0 | **18 / 32** | 16 / 28 |
 | WER, benchmark clips | 0% / 0% | 0% / 0% | **0% / 0%** | 0% / 0% (no punctuation or capitals) |
-| WER, personal set | not measured | not measured | **not measured** | not measured |
+| WER, personal set, raw / typed | 8.0% / 2.9% | 6.6% / 4.7% | **7.0% / 3.2%** | 7.2% / 6.4% |
+| Personal set, utterances typed wrong (addresses) | 13 of 50 (2 of 8) | 15 (3 of 8) | **14 (2 of 8)** | 24 (8 of 8) |
 | Synthetic WER, raw / typed | 6.5% / 2.9% | 6.1% / 5.0% | **6.9% / 5.4%** | 7.7% / 6.5% |
 
 \* Whole-GPU busy time; ROCm has no per-process counter (MCC-224).
@@ -66,13 +77,13 @@ Benchmark process alone, 5 s idle gap, medians for the 3.8 s / 15.3 s clips.
 | Latency, 15 s clip | 250 ms or less | 116 ms | met |
 | Host RAM in use after a dictation | 300 MB or less | 136 MB (benchmark process; the daemon's own share is measured in Phase 1, O3) | met |
 | VRAM in use | 1,000 MiB or less | 707 MiB (770 peak) | met |
-| Host RAM after idle release | 80 MB or less | not measured: it depends on the Phase 1 worker. An in-process unload keeps the library and the Vulkan device (95 MB, harness included), so the worker process (P1) is needed to meet this | not measured |
+| Host RAM after idle release | 80 MB or less | An in-process unload keeps the library and the Vulkan device: 95 MB, harness included. Only a worker that exits (P1) can return it, and that worker doesn't exist yet | revised: kept at 80 MB, measured in Phase 1 as P2's acceptance criterion, because only the P1 worker can meet it |
 | VRAM after idle release | 0 MiB | 0 after process exit (card back to 3,371 MiB). An in-process unload leaves 6 MiB | met with a worker |
 | CPU time per 15 s dictation | under 0.5 core-seconds | 0.53 s with the library's default threads; **0.16 s with `n_threads=2`** (latency 122 vs 118 ms) | met with a setting |
 | CPU when idle | under 0.5% of one core | 0.000% over 60 s with the model loaded | met |
 | GPU busy time per 15 s dictation | half of Whisper's (189 ms) or less | 32 ms | met |
 | Accuracy, benchmark clips | no worse than Parakeet on the CPU | 0% / 0% | met |
-| Accuracy, personal set | no worse than Parakeet on the CPU | not recorded yet | not measured |
+| Accuracy, personal set | no worse than Parakeet on the CPU | typed WER 3.2% vs 4.7% | met |
 | Reliability, 100 mixed-length dictations | 0 failures, growth under 5% | 0 failures, +0.5% | met |
 | GPU download at install | 800 MB or less | 753 MB: 22.9 MB native wheel, 0.05 MB Python wheel, 729.6 MB model | met |
 
@@ -295,14 +306,17 @@ Against the PRD targets:
    same numbers, so nothing accumulates. When the process exits, the card's
    VRAM use returns to exactly where it was before (3,371 MiB).
 
-**Accuracy on the personal set (MCC-226):** not measured. The 50 recordings
-don't exist yet. On the synthetic espeak-ng reading of the same 50 prompts,
+**Accuracy on the personal set (MCC-226):** recorded on 2026-12-20, after this
+spike. Raw WER is 7.0% and typed WER 3.2%, with 14 of 50 typed wrong. The onnx
+export on the CPU scores 6.6% and 4.7%, with 15 wrong (see Gate 0, go rule 4).
+Before the recordings existed, the comparison ran on the synthetic espeak-ng
+reading of the same 50 prompts.
+On that set,
 transcribe.cpp's Q8_0 Parakeet scores 6.9% raw and 5.4% typed WER (18 of 50
 typed wrong). The shipping onnx INT8 export scores 6.1% and 5.0% (17 of 50).
 The transcripts are identical for 37 of 50 utterances, and the differences
 run both ways ("Fig Slogin" vs "Fix Login", but "launch" where onnx heard
-"lunch"). This voice is synthetic, so the comparison has to be repeated on
-the personal set.
+"lunch").
 
 **Settings needed on this card:** none. `GGML_VK_DISABLE_COOPMAT` is not
 needed (answer 2). Notes for Phase 1:
@@ -319,9 +333,10 @@ needed (answer 2). Notes for Phase 1:
   text, which is what the RX 9070 XT report saw. Re-run
   `spike_transcribe_cpp.py samples` and `bench` after any Mesa upgrade, with
   and without `GGML_VK_DISABLE_COOPMAT=1`.
-- The personal set (MCC-226). If transcribe.cpp's Q8_0 Parakeet is clearly
-  less accurate than the onnx INT8 export on real speech, try its F16 GGUF
-  (1.24 GB) before rejecting the engine.
+- A second speaker or microphone. The personal set is one voice. If Q8_0
+  Parakeet turns out clearly less accurate than the onnx INT8 export for
+  someone else, try transcribe.cpp's F16 GGUF (1.24 GB) before rejecting the
+  engine.
 - Re-test with the same commands:
 
   ```bash
@@ -352,13 +367,13 @@ Time spent: about half an hour.
 | Condition | Result | |
 |---|---|---|
 | Faster than Parakeet on this card, both clips | 29 / 55 ms vs 54 / 116 ms | ✓ |
-| WER on the personal set no worse than Parakeet's | **not measured**: the set isn't recorded yet (MCC-226). On the synthetic set it is worse: 7.7% vs 6.9% raw, 6.5% vs 5.4% typed | — |
+| WER on the personal set no worse than Parakeet's | worse: typed 6.4% vs 3.2%, 24 vs 14 utterances typed wrong (raw 7.2% vs 7.0%) | ✗ |
 | Punctuation and capitals without a second model or pass | none produced, in either variant, with any setting | ✗ |
 | 0 failures in 100 mixed-length dictations | 0 of 100, both variants | ✓ |
 
-All four had to hold, so this is a fail. The accuracy comparison is
-incomplete until the personal set exists, but it can't change the answer:
-the punctuation condition already fails.
+All four had to hold, so this is a fail on two conditions. The personal set
+was recorded on 2026-12-20, after this section was first written; it confirms
+the answer.
 
 ### Models
 
@@ -403,9 +418,16 @@ From `handy-computer/granite-speech-5.0-470m-turboctc-gguf` at commit
    | Set prompt 15 ("can you send me the slides from yesterday question mark") | Can you send me the slides from yesterday question mark? | can you send me the slides from yesterday question mark | can you send me the slides from yesterday question mark |
    | Set prompt 39 ("send it to jane dot doe at example dot com period") | Send it to jane.go at example.com period. | send it to jane doe example com period | send it to jane example com period |
 
-6. **Accuracy:** not measured on the personal set, which isn't recorded yet,
-   so this comparison is incomplete. On the synthetic espeak-ng reading of the
-   50 prompts:
+6. **Accuracy:** on the personal set (Ryan's voice, 50 recordings):
+
+   | Model | Raw WER | Typed WER | Typed wrong | Of which addresses |
+   |---|---|---|---|---|
+   | Parakeet, transcribe.cpp Vulkan | 7.0% | 3.2% | 14 | 2 of 8 |
+   | Granite TurboCTC | 7.2% | 6.4% | 24 | 8 of 8 |
+   | Granite TurboCTC-nc | 7.2% | 6.7% | 24 | 8 of 8 |
+
+   Before the recordings existed, on the synthetic espeak-ng reading of the
+   same prompts:
 
    | Model | Raw WER | Typed WER | Typed wrong | Of which addresses |
    |---|---|---|---|---|
