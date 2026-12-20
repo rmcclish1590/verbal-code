@@ -951,6 +951,10 @@ class VerbalCode:
             self.capture.stop()
         if self._tray_enabled:
             self.tray.stop()
+        # Release the model: for transcribe_cpp this ends the worker process
+        # now rather than when the daemon exits (MCC-242).
+        with self._lifecycle_lock:
+            _unload_quietly(self.transcriber)
         logger.info("Shutting down")
 
     def _on_tray_quit(self) -> None:

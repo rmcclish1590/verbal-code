@@ -130,6 +130,12 @@ class WorkerEngine:
         return self.device is not None and self._proc is not None
 
     @property
+    def alive(self) -> bool:
+        """The worker process is still running (it may have been killed
+        while idle, by the OOM killer for example)."""
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
     def pid(self) -> int | None:
         return self._proc.pid if self._proc is not None else None
 

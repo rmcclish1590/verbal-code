@@ -1583,6 +1583,13 @@ class TranscribeCppTranscriber(TranscriberBase):
         """Transcribe ``audio``. A GPU failure retries this same audio on the
         CPU, so the dictation isn't lost."""
         with self._load_lock:
+            if self._engine is not None and not getattr(self._engine, "alive", True):
+                # It died between dictations (MCC-242): not a failure of
+                # this dictation, so start a new one rather than fall back.
+                logger.warning("The transcribe.cpp worker exited while idle; "
+                               "starting a new one")
+                self._release()
+                self._memory_event("after worker crash")
             if self._engine is None and self._cpu is None:
                 self.load_model()
             if self._engine is not None:
