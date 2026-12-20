@@ -1003,7 +1003,8 @@ has no per-process counters; see below).
 | Whisper `large-v3-turbo` (GPU default) | GPU float16 | 2.7 | 378 / 497 | 1.39 / 1.56 | 288* / 378* | 1819 | 391 | 1102 | 2752 | 2838 | 0% / 0% |
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` | CPU INT8 | 2.3 | 173 / 449 | 1.47 / 3.13 | 0 / 0 | 956 | 741 | 954 | 0 | 0 | 0% / 0% |
 | sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 58 / 86 | 1.33 / 5.18 | 0 / 0 | 185 | 157 | 184 | 0 | 0 | 0% / 41.5% |
-| transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
+| transcribe_cpp, model in a worker process (MCC-235; benchmark process + worker) | Vulkan Q8_0 | 0.5 | 55 / 117 | 0.07 / 0.20 | 18 / 32 | 203 | 180 | 202 | 707 | 770 | – / 0% |
 
 **transcribe_cpp memory-maps the model** (MCC-239). The 730 MB GGUF is
 mapped, not copied: its pages pass through the shared page cache on the
@@ -1012,6 +1013,21 @@ against a 300 MB target. About 56 MB of that is the library and Vulkan
 start-up. The engine never passes `no_mmap=True`. The
 `TRANSCRIBE_NO_MMAP` environment variable would copy the weights into RAM,
 so the app logs a warning when it is set and `--doctor` flags it.
+
+**transcribe_cpp's model runs in a worker process** (MCC-235): the app
+starts `python -m verbal_code.tcpp_worker` when the model loads and stops
+it when the model unloads, which hands back all of the worker's RAM and
+VRAM. An in-process unload left ~72 MB and 6 MiB behind. The app itself never loads
+the library, so a crash in it can't take the app down. A crashed worker
+counts as a GPU failure: the dictation is retried with Parakeet on the
+CPU, and the GPU is tried again with a new worker after it. Audio and text
+pass over a pipe, never a file. The worker exits when the app does, even
+if the app is killed. On the 3.8 s clip it costs 0.5 ms (46.7 against
+46.2 ms, medians of 30 runs, twice each way). The benchmark now counts its
+own process and the worker together: 202 MB in use. That is two Python
+interpreters, which is why the in-process row is lower. (The first clip
+in the worker row is the 3.8 s sample resampled to 16 kHz, without a
+reference text.)
 
 **The idle gap makes no difference to Whisper on ROCm.** With 10 timed runs
 per clip, run twice each way, `large-v3-turbo` took 395–399 / 513–525 ms

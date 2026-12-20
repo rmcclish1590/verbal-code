@@ -136,6 +136,22 @@ class FakeCpuParakeet:
 
 
 @pytest.fixture(autouse=True)
+def in_process_engine(monkeypatch):
+    """These tests run tcpp_engine.Engine in-process against the fake
+    library; tests/test_tcpp_worker.py covers the worker process."""
+    import importlib
+
+    from verbal_code.transcriber import TranscribeCppTranscriber
+
+    def engine(*args, **kwargs):
+        return importlib.import_module("verbal_code.tcpp_engine").Engine(
+            *args, **kwargs)
+
+    monkeypatch.setattr(TranscribeCppTranscriber, "engine_factory",
+                        staticmethod(engine))
+
+
+@pytest.fixture(autouse=True)
 def fake_cpu(monkeypatch):
     import verbal_code.transcriber as transcriber_module
 

@@ -309,3 +309,41 @@ class TestDeviceBusy:
         assert memstats.device_busy_percent("0000:12:00.0", sys_root) is None
         sys_root = _sys(tmp_path / "h", busy="250")
         assert memstats.device_busy_percent("0000:12:00.0", sys_root) is None
+
+
+class TestProcessTree:
+    """The benchmark counts a row's worker process with it (MCC-235)."""
+
+    def test_finds_children_and_grandchildren(self):
+        import subprocess
+        import sys
+
+        from verbal_code import memstats
+
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess, sys, time; "
+             "p = subprocess.Popen(['sleep', '30']); print(p.pid, flush=True); "
+             "time.sleep(30)"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            grandchild = int(child.stdout.readline())
+            found = memstats.descendants()
+            assert child.pid in found and grandchild in found
+            assert memstats.tree_cpu_seconds() >= memstats.cpu_seconds()
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+            subprocess.run(["kill", str(grandchild)], check=False)
+
+    def test_tree_snapshot_sums_known_values(self, monkeypatch):
+        from verbal_code import memstats
+
+        snaps = {1: memstats.MemorySnapshot(rss=10, pss=8, vram=None),
+                 2: memstats.MemorySnapshot(rss=5, pss=4, vram=700)}
+        monkeypatch.setattr(memstats, "descendants", lambda pid, root: [2])
+        monkeypatch.setattr(memstats, "snapshot",
+                            lambda pid, root, **kw: snaps[pid])
+        tree = memstats.tree_snapshot(1)
+        assert (tree.rss, tree.pss, tree.vram) == (15, 12, 700)

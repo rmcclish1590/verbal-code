@@ -12,6 +12,17 @@ below as MCC-NN).
 
 ### Added
 
+- transcribe_cpp runs its model in a worker process
+  ([MCC-235](https://linear.app/mcclish-products/issue/MCC-235)). The app
+  never imports the library. Unloading ends the worker and returns all of
+  its memory and VRAM. A crash in the library ends only the worker and
+  counts as a GPU failure: the dictation is retried with Parakeet on the
+  CPU, and a new worker is tried after it. With `gpu_required`, the crash
+  shows the error state and the next dictation starts a new worker. Audio
+  and text pass over a pipe. The worker's log goes to the app's log, and it
+  exits when the app exits, even on SIGKILL. It adds 0.5 ms on a 3.8 s clip.
+  The benchmark counts a row's worker processes with it.
+
 - transcribe_cpp checks free VRAM before it loads, and its model switches
   never hold two models
   ([MCC-241](https://linear.app/mcclish-products/issue/MCC-241)). With less

@@ -1374,10 +1374,12 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     Batch only, like the onnx Parakeet engine: one pass on hotkey release.
     It loads only allow-listed GGUF files that passed their size and SHA-256
-    check (``gguf_models``, MCC-230). ``transcribe_cpp`` is imported only
-    when a model loads (``tcpp_engine``), so selecting another engine never
-    imports it. Measured in the MCC-227 spike on an RX 9060 XT: 54 / 116 ms
-    on 3.8 / 15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
+    check (``gguf_models``, MCC-230). The model runs in a worker process
+    (``tcpp_worker``, MCC-235): the app itself never imports
+    ``transcribe_cpp``, a crash in it is a GPU failure (CPU fallback), and
+    unloading ends the worker, which returns all of its RAM and VRAM.
+    Measured in the MCC-227 spike on an RX 9060 XT: 54 / 116 ms on 3.8 /
+    15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
 
     CPU fallback (MCC-233), Whisper's pattern (MCC-206): no usable Vulkan
     device, a failed load, or a failure during a dictation moves to the onnx
@@ -1391,6 +1393,10 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     #: How the app names this engine in fallback notifications.
     display_name = "Parakeet"
+    #: Builds the Vulkan engine. None: tcpp_worker.WorkerEngine, the model
+    #: in a worker process (MCC-235). Tests put tcpp_engine.Engine here to
+    #: run it in-process against a fake library.
+    engine_factory: Any = None
 
     def __init__(
         self,
@@ -1424,7 +1430,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         # The GPU in use came back through retry_gpu(): if it fails again,
         # stay on the CPU until the model reloads instead of flapping.
         self._retried = False
-        self._engine: Any = None  # tcpp_engine.Engine on Vulkan
+        self._engine: Any = None  # tcpp_worker.WorkerEngine on Vulkan
         self._cpu: Any = None  # ParakeetTranscriber on the CPU fallback
         self._lock = threading.Lock()
         # Held across "is a model loaded?" and the use of it, and while the
@@ -1438,14 +1444,18 @@ class TranscribeCppTranscriber(TranscriberBase):
         from verbal_code import gguf_models
 
         path = gguf_models.ensure_downloaded(self.model_name)
-        try:
-            from verbal_code import tcpp_engine
-        except ImportError as exc:
-            raise RuntimeError(f"transcribe.cpp is not installed ({exc}); run "
-                               "./update.sh") from exc
-        engine = tcpp_engine.Engine(path, n_threads=self.n_threads,
-                                    device_uuid=self.device_uuid,
-                                    vram_need=tcpp_vram_need(self.model_name))
+        factory = self.engine_factory
+        if factory is None:
+            import importlib.util
+
+            # Checked here, without importing it: the worker imports it.
+            if importlib.util.find_spec("transcribe_cpp") is None:
+                raise RuntimeError("transcribe.cpp is not installed; run "
+                                   "./update.sh")
+            from verbal_code.tcpp_worker import WorkerEngine as factory
+        engine = factory(path, n_threads=self.n_threads,
+                         device_uuid=self.device_uuid,
+                         vram_need=tcpp_vram_need(self.model_name))
         try:
             engine.load()
         except BaseException:
@@ -1455,7 +1465,7 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     @staticmethod
     def _gpu_failure(exc: BaseException, what: str) -> _Fallback:
-        name = type(exc).__name__
+        name = getattr(exc, "kind", None) or type(exc).__name__
         reason = (str(exc) if getattr(exc, "plain_reason", False)
                   else f"{what} ({name}: {_first_line(exc)})")
         return _Fallback(reason, warn=True, retry=True)
