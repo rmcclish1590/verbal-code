@@ -312,9 +312,12 @@ transcription. `rocm_hipblaslt: false` avoids it at twice the latency.
 `MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`. Each engine's library is
 imported only when that engine is selected.
 
-**Idle release.** `stt.release_after_idle_seconds` (default `null`, never)
-unloads the model after that many seconds without a dictation, for every
-engine. The memory goes back to the system and, on the GPU, to other apps
+**Idle release.** `stt.release_after_idle_seconds` unloads the model after
+that many seconds without a dictation, for every engine. The default,
+`"auto"`, means 60 s for transcribe_cpp and never for the other engines
+(MCC-236), whose reload takes 1.5–2.1 s. A number, `null` or `0` in your
+config always wins, so an existing config that says `null` keeps the model
+loaded. The memory goes back to the system and, on the GPU, to other apps
 such as Ollama. The tray's status line then says "released (reloads when you
 dictate)". The next hotkey press starts the reload at once, while you speak,
 and no audio is lost: a live-streaming engine buffers it until the
@@ -326,6 +329,12 @@ recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
 | Whisper `distil-small.en` (GPU) | 1028 MB RAM, 1272 MiB VRAM | 966 MB RAM, 534 MiB VRAM | 0.5 s |
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
 | sherpa Kroko (CPU) | 181 MB RAM | 52 MB RAM | 2.1 s |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` (Vulkan, MCC-236) | 51 + 126 MB RAM, 705 MiB VRAM (app + worker) | **50 MB RAM, 0 MiB VRAM** | 0.35 s (0.58 s cold) |
+
+The transcribe_cpp row was measured on the running app, tray included,
+across the app and its worker process. The release ends the worker, so the
+GPU gets every byte back. The reload times are Gate 0's: a fresh worker
+with the model file in the page cache, and with it cold.
 
 On the GPU a release mostly frees VRAM. The GPU runtime keeps its host
 memory and about 340–540 MiB of VRAM until the app exits. Most of the reload

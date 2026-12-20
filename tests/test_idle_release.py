@@ -50,7 +50,8 @@ class _Engine:
 def _app(engine, seconds=60):
     app = _make_app(_speech(), engine)
     app.config = {"audio": {"sample_rate": 16000},
-                  "stt": {"engine": "parakeet"}}
+                  "stt": {"engine": "parakeet",
+                          "release_after_idle_seconds": seconds}}
     app._idle_release_seconds = seconds
     app._model_switch_lock = threading.Lock()
     app._hotkey_mode = "hold"
@@ -358,3 +359,52 @@ def test_trim_runs_after_a_switch_unload(trims, monkeypatch, tmp_path):
                         lambda config: _Engine())
     app._switch_model("whisper", "distil-small.en")
     assert trims
+
+
+class TestAutoDefault:
+    """MCC-236: 60 s for transcribe_cpp unless the config says otherwise."""
+
+    @pytest.mark.parametrize(("stt", "expected"), [
+        ({"engine": "transcribe_cpp"}, 60),
+        ({"engine": "transcribe_cpp", "release_after_idle_seconds": "auto"}, 60),
+        ({"engine": "parakeet"}, 0),
+        ({"engine": "whisper", "release_after_idle_seconds": "auto"}, 0),
+        ({}, 0),
+        # An explicit value always wins, null and 0 included.
+        ({"engine": "transcribe_cpp", "release_after_idle_seconds": None}, 0),
+        ({"engine": "transcribe_cpp", "release_after_idle_seconds": 0}, 0),
+        ({"engine": "transcribe_cpp", "release_after_idle_seconds": 300}, 300),
+        ({"engine": "parakeet", "release_after_idle_seconds": 600}, 600),
+    ])
+    def test_seconds(self, stt, expected):
+        from verbal_code.app import idle_release_seconds
+
+        assert idle_release_seconds({"stt": stt}) == expected
+
+    def test_auto_is_valid(self):
+        validate_config({"stt": {"engine": "whisper",
+                                 "release_after_idle_seconds": "auto"}})
+
+    def test_the_template_says_auto(self):
+        import os
+
+        import yaml
+
+        path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                            "config.yaml")
+        with open(path) as f:
+            assert yaml.safe_load(f)["stt"]["release_after_idle_seconds"] == "auto"
+
+    def test_a_switch_follows_the_engine(self, monkeypatch, tmp_path):
+        import verbal_code.transcriber as transcriber_module
+
+        app = _app(_Engine(), seconds=0)
+        app.config["stt"]["release_after_idle_seconds"] = "auto"
+        app._config_path = str(tmp_path / "config.yaml")
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda config: _Engine())
+        app._switch_model("transcribe_cpp", "parakeet-tdt-0.6b-v2")
+        assert app._idle_release_seconds == 60 and app._idle_timer is not None
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+        assert app._idle_release_seconds == 0
+        app._cancel_idle_timer()
