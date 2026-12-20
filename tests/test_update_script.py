@@ -1166,15 +1166,17 @@ def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
     assert "8) Parakeet TDT 0.6B v2 on your GPU (Vulkan)" in out
 
 
-def test_install_without_vulkan_packages_names_them_and_hides_the_option(sandbox):
+def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
     sandbox.install()
     result = _install(sandbox, "\n\n", FAKE_TCPP="install",
-                      FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} "
+                      FAKE_VULKAN_LINE="vulkan_device=none "
                                        "missing=mesa-vulkan-drivers")
     out = _output(result)
     assert result.returncode == 0, out
     assert "sudo apt install mesa-vulkan-drivers" in out
-    assert "8) Parakeet" not in out
+    assert ("8) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU "
+            "until you install mesa-vulkan-drivers") in out
+    assert "on your GPU (Vulkan)" not in out
 
 
 def test_install_without_a_vulkan_gpu_records_none(sandbox):

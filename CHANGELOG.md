@@ -42,8 +42,8 @@ below as MCC-NN).
   process with a timeout. `--doctor` gains a Vulkan section: the devices,
   the one in use (description, UUID, PCI address) and the Mesa version.
   The installer checks for `libvulkan1` and `mesa-vulkan-drivers`, names
-  any that are missing with the install command, and doesn't offer the
-  engine without them.
+  any that are missing with the install command, and without them offers
+  the engine on its CPU fallback only (MCC-233).
 
 - A new engine, `transcribe_cpp`: Parakeet TDT 0.6B v2 on the GPU through
   Vulkan ([MCC-231](https://linear.app/mcclish-products/issue/MCC-231)).

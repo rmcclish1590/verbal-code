@@ -385,7 +385,8 @@ not found". `./update.sh` re-detects the device. `verbal-code --doctor`
 lists the Vulkan devices, the one in use (description, UUID, PCI address)
 and the Mesa version. The installer also checks for the Vulkan loader and
 Mesa's drivers (`libvulkan1`, `mesa-vulkan-drivers`): when one is missing it
-prints the `sudo apt install` command and doesn't offer the engine.
+prints the `sudo apt install` command and offers the engine on the CPU
+fallback only, until the package is installed.
 
 Known driver bugs are worked around automatically (MCC-234). A table in
 `verbal_code/vulkan_workarounds.py` lists ggml settings by GPU (PCI IDs) and

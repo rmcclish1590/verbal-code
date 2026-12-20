@@ -203,12 +203,15 @@ elif [ "$HAVE_GPU" = true ]; then
 else
     MODEL_DEFAULT=1
 fi
-# Parakeet on the GPU through Vulkan (MCC-231): offered when the
-# transcribe.cpp wheels installed and a Vulkan GPU was found with the
-# loader and Mesa's drivers in place (MCC-232). Not the default yet
-# (Phase 2 of the efficiency plan).
+# Parakeet on the GPU through Vulkan (MCC-231): offered when a Vulkan GPU
+# was found with the loader and Mesa's drivers in place (MCC-232). With
+# either package missing it is offered on the CPU fallback only (MCC-233):
+# the engine runs Parakeet on the CPU until the package is installed. Not
+# the default yet (Phase 2 of the efficiency plan).
 HAVE_TCPP=false
-if [ -n "$VULKAN_DEVICE" ] && [ -z "$VULKAN_MISSING" ]; then
+if [ -n "$VULKAN_MISSING" ]; then
+    HAVE_TCPP=cpu
+elif [ -n "$VULKAN_DEVICE" ]; then
     HAVE_TCPP=true
 fi
 PARAKEET_NOTE="~660 MB"
@@ -230,6 +233,8 @@ if [ "$HAVE_GPU" = true ]; then
 fi
 if [ "$HAVE_TCPP" = true ]; then
     echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB)"
+elif [ "$HAVE_TCPP" = cpu ]; then
+    echo "  8) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU until you install $VULKAN_MISSING (~730 MB)"
 fi
 echo ""
 # `|| true`: a piped install (e.g. `echo 1 | ./install.sh`) hits EOF here
@@ -272,7 +277,7 @@ case "$MODEL_CHOICE" in
         fi
         ;;
     8)
-        if [ "$HAVE_TCPP" = true ]; then
+        if [ "$HAVE_TCPP" != false ]; then
             MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
         else
             warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
