@@ -89,7 +89,8 @@ class TestRelease:
         assert not app._model_ready.is_set()
         assert app.tray.device == "released"
         assert trims  # malloc_trim after the unload
-        assert any(r.getMessage().startswith("Memory after unload: engine=parakeet")
+        assert any(r.getMessage().startswith(
+                   "Memory after idle release: engine=parakeet")
                    for r in caplog.records)
         app._on_idle_timeout()  # already released: nothing more
         assert engine.unloads == 1

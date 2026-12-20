@@ -711,3 +711,53 @@ class TestSysfsFreeVram:
         assert vulkan.free_vram("0000:12:00.0") == 1000 * MIB
         assert vulkan.free_vram("0000:03:00.0") is None
         assert vulkan.free_vram(None) is None
+
+
+class TestMemoryEvents:
+    """MCC-240: worker start and crash write the "Memory …" line."""
+
+    def test_start_and_retry_report(self, fake_tc, model_file, fake_cpu):
+        events = []
+        t = _transcriber()
+        t.on_memory_event = events.append
+        t.load_model()
+        assert events == ["after worker start"]
+        fake_tc.fail_transcribe = RuntimeError("lost")
+        t.transcribe_batch(np.ones(16000, np.float32))
+        assert events == ["after worker start"]  # not a crash: no line
+        fake_tc.fail_transcribe = None
+        t.retry_gpu()
+        assert events == ["after worker start"] * 2
+
+    def test_a_crash_reports(self, fake_tc, model_file, fake_cpu):
+        class Crashed(RuntimeError):
+            crashed = True
+
+        events = []
+        t = _transcriber()
+        t.on_memory_event = events.append
+        t.load_model()
+        fake_tc.fail_transcribe = Crashed("the transcribe.cpp worker stopped")
+        t.transcribe_batch(np.ones(16000, np.float32))
+        assert events == ["after worker start", "after worker crash"]
+
+    def test_a_failing_listener_never_fails_the_load(self, fake_tc, model_file):
+        def boom(event):
+            raise RuntimeError("no /proc")
+
+        t = _transcriber()
+        t.on_memory_event = boom
+        t.load_model()
+        assert t.device == "vulkan"
+
+    def test_the_app_wires_the_line(self, fake_tc, model_file, caplog):
+        from verbal_code.app import watch_memory
+
+        caplog.set_level("INFO", logger="verbal_code")
+        t = _transcriber()
+        watch_memory(t, ("transcribe_cpp", "parakeet-tdt-0.6b-v2"))
+        t.load_model()
+        line = next(r.getMessage() for r in caplog.records
+                    if r.getMessage().startswith("Memory after worker start"))
+        assert "engine=transcribe_cpp" in line and "device=vulkan daemon pss=" in line
+        assert "| worker" in line

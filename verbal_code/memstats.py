@@ -464,22 +464,50 @@ def is_app_cmdline(argv: list[str]) -> bool:
     return True
 
 
-def find_app_pids(
-    proc_root: str = PROC_ROOT,
-    uid: int | None = None,
-    exclude: int | None = None,
-) -> list[int]:
-    """Pids of this user's running Verbal Code apps, lowest first.
-    ``exclude`` defaults to the calling process."""
+_WORKER_MODULE = "verbal_code.tcpp_worker"
+
+
+def worker_parent(argv: list[str]) -> int | None:
+    """The daemon pid a speech worker's command line names
+    (``python -m verbal_code.tcpp_worker --parent PID …``, MCC-235), or
+    None when ``argv`` isn't a worker."""
+    if len(argv) < 3 or not os.path.basename(argv[0]).startswith("python") \
+            or argv[1:3] != ["-m", _WORKER_MODULE]:
+        return None
+    try:
+        return int(argv[argv.index("--parent", 3) + 1])
+    except (ValueError, IndexError):
+        return None
+
+
+def find_worker_pids(app_pid: int, proc_root: str = PROC_ROOT,
+                     uid: int | None = None) -> list[int]:
+    """Pids of the speech workers the app ``app_pid`` started, lowest
+    first (MCC-240). Never raises."""
     uid = os.getuid() if uid is None else uid
-    exclude = os.getpid() if exclude is None else exclude
-    pids = []
+    return sorted(pid for pid, argv in _user_cmdlines(proc_root, uid)
+                  if worker_parent(argv) == app_pid)
+
+
+def describe_workers(pids: list[int], proc_root: str = PROC_ROOT,
+                     measure: Callable[[int], MemorySnapshot] | None = None) -> str:
+    """``worker pid 812 pss=131 MiB rss=… vram=…`` per worker, or
+    ``worker none`` when none runs, for the "Memory …" line."""
+    if not pids:
+        return "worker none"
+    measure = measure or (lambda pid: snapshot(pid, proc_root))
+    return "; ".join(f"worker pid {pid} {measure(pid).describe()}"
+                     for pid in pids)
+
+
+def _user_cmdlines(proc_root: str, uid: int):
+    """(pid, argv) of every process of ``uid``."""
     try:
         entries = os.listdir(proc_root)
     except OSError:
-        return []
+        return
     for entry in entries:
-        if not entry.isdigit() or int(entry) == exclude:
+        if not entry.isdigit():
             continue
         path = os.path.join(proc_root, entry)
         try:
@@ -489,7 +517,18 @@ def find_app_pids(
                 raw = f.read()
         except OSError:
             continue
-        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
-        if is_app_cmdline(argv):
-            pids.append(int(entry))
-    return sorted(pids)
+        yield int(entry), [a.decode("utf-8", "replace")
+                           for a in raw.split(b"\0") if a]
+
+
+def find_app_pids(
+    proc_root: str = PROC_ROOT,
+    uid: int | None = None,
+    exclude: int | None = None,
+) -> list[int]:
+    """Pids of this user's running Verbal Code apps, lowest first.
+    ``exclude`` defaults to the calling process."""
+    uid = os.getuid() if uid is None else uid
+    exclude = os.getpid() if exclude is None else exclude
+    return sorted(pid for pid, argv in _user_cmdlines(proc_root, uid)
+                  if pid != exclude and is_app_cmdline(argv))

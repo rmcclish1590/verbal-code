@@ -12,6 +12,14 @@ below as MCC-NN).
 
 ### Added
 
+- The "Memory …" log line and `--doctor` report the app and its speech
+  worker separately
+  ([MCC-240](https://linear.app/mcclish-products/issue/MCC-240)). Each line
+  shows PSS, RSS and VRAM for the `daemon` and for each worker, or says
+  `worker none`. Lines are also written when transcribe_cpp's worker starts
+  or crashes, and an idle release now logs `Memory after idle release`.
+  The app finds a worker by the `--parent <pid>` on its command line.
+
 - transcribe_cpp runs its model in a worker process
   ([MCC-235](https://linear.app/mcclish-products/issue/MCC-235)). The app
   never imports the library. Unloading ends the worker and returns all of
