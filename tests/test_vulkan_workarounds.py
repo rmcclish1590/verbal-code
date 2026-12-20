@@ -153,6 +153,11 @@ class TestDoctor:
                 in text)
         assert "not a conformant" in text
 
+    def test_no_mmap_is_warned_about(self):
+        text = self._section({"TRANSCRIBE_NO_MMAP": "1"}, [])
+        assert "Warning" in text and "TRANSCRIBE_NO_MMAP=1 is set" in text
+        assert "Warning" not in self._section({"TRANSCRIBE_NO_MMAP": "0"}, [])
+
     def test_none_needed(self):
         text = self._section({}, [])
         assert "none (no workaround needed" in text

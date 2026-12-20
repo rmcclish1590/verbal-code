@@ -40,6 +40,7 @@ class FakeTc:
         self.max_concurrent = 0
         self.text = "Hello from the GPU."
         self.fail_load: Exception | None = None
+        self.no_mmap: list[bool] = []
         self.fail_transcribe: Exception | None = None
         fake = self
 
@@ -64,10 +65,11 @@ class FakeTc:
                 fake.closed.append("session")
 
         class Model:
-            def __init__(self, path, *, backend, device):
+            def __init__(self, path, *, backend, device, no_mmap=False):
                 if fake.fail_load is not None:
                     raise fake.fail_load
                 fake.loaded.append((path, backend, device))
+                fake.no_mmap.append(no_mmap)
                 self.device = types.SimpleNamespace(
                     kind=fake.load_kind, description=device.description,
                     name=device.name, device_id=device.device_id,
@@ -169,6 +171,17 @@ class TestLoad:
         assert (path, backend) == (model_file, "vulkan")
         assert device.device_type == "gpu" and "9060" in device.description
         assert t.device == "vulkan"
+
+    def test_weights_are_memory_mapped(self, fake_tc, model_file):
+        # MCC-239: passed explicitly, and never True.
+        _transcriber().load_model()
+        assert fake_tc.no_mmap == [False]
+
+    def test_no_mmap_in_the_environment_is_warned_about(
+            self, fake_tc, model_file, monkeypatch, caplog):
+        monkeypatch.setenv("TRANSCRIBE_NO_MMAP", "1")
+        _transcriber().load_model()
+        assert "TRANSCRIBE_NO_MMAP is set" in caplog.text
 
     def test_sessions_use_two_threads_by_default(self, fake_tc, model_file):
         _transcriber().load_model()

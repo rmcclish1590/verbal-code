@@ -301,6 +301,10 @@ def _print_vulkan(line: Callable[[str, object], None], out: TextIO,
         line("Note", "Mesa prints \"radv is not a conformant Vulkan "
              "implementation\" for GFX12 cards; it is informational and "
              "harmless here")
+    no_mmap = (env if env is not None else os.environ).get("TRANSCRIBE_NO_MMAP", "")
+    if no_mmap not in ("", "0"):
+        line("Warning", f"TRANSCRIBE_NO_MMAP={no_mmap} is set: the model is "
+             "copied into RAM (~730 MB more) instead of memory-mapped; unset it")
     settings = vulkan_workarounds.plan(env, workarounds)
     if not settings:
         line("ggml settings", "none (no workaround needed for this GPU and "
