@@ -218,6 +218,10 @@ write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
         if [ -n "${VULKAN_DEVICE:-}" ]; then
             printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"
         fi
+        # The Mesa version the shaders were last warmed with (MCC-238).
+        if [ -n "${MESA_VERSION:-}" ]; then
+            printf 'mesa_version=%s\n' "$MESA_VERSION"
+        fi
     } > "$STAMP_FILE.new"
     mv -f "$STAMP_FILE.new" "$STAMP_FILE"
 }
@@ -622,6 +626,24 @@ ensure_transcribe_cpp() {
     else
         warn "${message:-transcribe.cpp was not installed}"
     fi
+}
+
+# Warm Mesa's Vulkan shader cache for transcribe_cpp (MCC-238): one
+# warm-up with the installed model, after the deploy and write_stamp, so the
+# first dictation doesn't compile shaders. It records the Mesa version in
+# the stamp, which the app compares at start to warm again after a Mesa
+# update. Skipped with a note without a Vulkan GPU or the model; never fatal.
+warm_shaders() {
+    local line
+    info "Warming the GPU's shaders for Parakeet on Vulkan..."
+    line=$(cd / && timeout 180 "$PYTHON" -m verbal_code.shader_warmup --record 2>/dev/null) \
+        || line="failed: the warm-up did not finish"
+    case "$line" in
+        warmed*)  ok "Shaders $line" ;;
+        skipped*) info "Shader warm-up $line" ;;
+        *)        warn "Shader warm-up ${line:-failed}; the first dictation compiles them instead" ;;
+    esac
+    return 0
 }
 
 # The Vulkan device transcribe_cpp should open (MCC-232), chosen by

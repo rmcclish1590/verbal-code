@@ -218,6 +218,8 @@ if [ "$DICT_CHOICE" = purge ]; then
 fi
 
 # ── Remove cache (sherpa-onnx, vosk and GGUF models, icons) ──
+# Mesa's shader caches (~/.cache/mesa_shader_cache*), which the install
+# warms (MCC-238), stays: every Vulkan program on the machine shares it.
 if [ -d "$CACHE_DIR" ]; then
     rm -rf "$CACHE_DIR"
     ok "Removed cache: ~/.cache/verbal-code/"

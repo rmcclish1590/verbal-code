@@ -108,6 +108,16 @@ class TestNonInteractive:
         assert ("Kept your dictionary: ~/.config/verbal-code/dictionary.json "
                 "(2 entries, last changed") in _out(result)
 
+    def test_mesas_shared_shader_cache_is_left_alone(self, box):
+        # MCC-238 warms it, but every Vulkan program shares it.
+        box.install()
+        mesa = box.home / ".cache" / "mesa_shader_cache_db"
+        mesa.mkdir(parents=True)
+        (mesa / "marker").write_text("x")
+        result = box.run("--force")
+        assert result.returncode == 0, _out(result)
+        assert (mesa / "marker").read_text() == "x"
+
     @pytest.mark.parametrize("flag", ["--purge-dictionary", "--purge"])
     def test_purge_dictionary_deletes_it(self, box, flag):
         box.install()

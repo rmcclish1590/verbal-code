@@ -135,6 +135,20 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.tcpp_wheels ]; then
     esac
     exit 0
 fi
+# The shader warm-up (MCC-238): FAKE_WARMUP = skip (default), warm, fail.
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.shader_warmup ]; then
+    echo "warmup ${*:3}" >> "$FAKE_LOG"
+    case "${FAKE_WARMUP:-skip}" in
+        warm) stamp="$HOME/.local/share/verbal-code/installed-version"
+              { grep -v '^mesa_version=' "$stamp"
+                echo "mesa_version=26.2.4-1ubuntu1"; } > "$stamp.new"
+              mv "$stamp.new" "$stamp"
+              echo "warmed in 0.5 s (Mesa 26.2.4-1ubuntu1)" ;;
+        fail) echo "boom" >&2; exit 1 ;;
+        *) echo "skipped: no Vulkan GPU found" ;;
+    esac
+    exit 0
+fi
 # The Vulkan device (MCC-232): FAKE_VULKAN_LINE.
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
     echo "vulkan" >> "$FAKE_LOG"
@@ -1202,3 +1216,46 @@ def test_update_records_a_newly_found_device(sandbox):
     assert result.returncode == 0, _output(result)
     assert _stamp(sandbox).count(f"vulkan_device={RX_UUID}") == 1
     assert "Vulkan device recorded" in _output(result)
+
+
+# ── Shader warm-up (MCC-238) ──
+
+
+def test_install_warms_the_shaders_and_records_mesa(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install", FAKE_WARMUP="warm",
+                      FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "Shaders warmed in 0.5 s (Mesa 26.2.4-1ubuntu1)" in out
+    assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
+
+
+def test_install_without_a_gpu_skips_the_warm_up_with_a_note(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "Shader warm-up skipped: no Vulkan GPU found" in out
+
+
+def test_a_failed_warm_up_never_fails_the_update(sandbox):
+    sandbox.install()
+    result = sandbox.run(FAKE_WARMUP="fail")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "Shader warm-up failed" in out
+
+
+def test_update_warms_after_the_deploy_and_keeps_the_recorded_mesa(sandbox):
+    sandbox.install()
+    stamp = sandbox.home / ".local/share/verbal-code/installed-version"
+    stamp.write_text(stamp.read_text() + "mesa_version=26.1.0\n")
+    result = sandbox.run()  # warm-up skipped: the old record stays
+    assert result.returncode == 0, _output(result)
+    assert "mesa_version=26.1.0" in _stamp(sandbox)
+    calls = sandbox.log.read_text()
+    assert calls.rindex("vulkan") < calls.rindex("warmup --record")
+    result = sandbox.run(FAKE_WARMUP="warm")
+    assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
+    assert "mesa_version=26.1.0" not in _stamp(sandbox)

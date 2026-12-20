@@ -1659,6 +1659,24 @@ class TranscribeCppTranscriber(TranscriberBase):
         self._memory_event("after worker start")
         return True
 
+    def warm_shaders(self) -> bool:
+        """Transcribe noise of every shader_warmup.WARM_SECONDS length on
+        the loaded Vulkan model, so Mesa's on-disk cache holds every
+        pipeline a dictation needs (MCC-238). Each length takes the lock on
+        its own, so a dictation that arrives meanwhile waits for one at
+        most. False when no Vulkan model is loaded."""
+        from verbal_code.shader_warmup import warm_signals
+
+        t0 = time.monotonic()
+        for signal in warm_signals():
+            with self._load_lock:
+                if self._engine is None:
+                    return False
+                with self._lock:
+                    self._engine.transcribe(signal)
+        logger.info("Vulkan shaders warmed in %.2fs", time.monotonic() - t0)
+        return True
+
     def reset(self) -> None:
         """No per-session state."""
         return
