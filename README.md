@@ -852,9 +852,9 @@ verbal-code --help               # Show all options
 ## Benchmarking engines
 
 `scripts/benchmark_cpu.py` compares every installed engine/model on your own
-hardware: cold-load time, latency, real-time factor (RTF), memory (peak RSS,
-peak and idle host PSS, peak process VRAM), and, given a reference
-transcript, word error rate.
+hardware: cold-load time, latency, real-time factor (RTF), CPU seconds and
+GPU busy time per dictation, memory (peak RSS, peak and idle host PSS, peak
+process VRAM), and, given a reference transcript, word error rate.
 
 ```bash
 VENV=~/.local/share/verbal-code/venv/bin
@@ -877,6 +877,18 @@ flagging growth over 5%. Measured with `--soak 50`: Whisper `large-v3-turbo`
 on the GPU +0.1% (1017 → 1019 MB, VRAM flat), Parakeet +0.1% (1389 → 1390
 MB), sherpa Kroko 0.0% (180 MB).
 
+*CPU s* is the CPU time of every thread of the benchmark process during
+one timed dictation, from `/proc/<pid>/stat`. *GPU ms* is GPU busy time over
+the same window. It comes from the process's own DRM `fdinfo` engine counters
+(`drm-engine-gfx` plus `drm-engine-compute`), so a CPU-only engine shows 0.
+ROCm work bypasses those counters: HIP submits through `/dev/kfd`, which the
+kernel doesn't count per process. For a ROCm row the column is the whole GPU's
+`gpu_busy_percent`, sampled every 5 ms and integrated above its idle level,
+and is marked `*`. Keep the GPU otherwise idle while it runs. A value that
+can't be read shows `unread`, and the run carries on.
+`--app-idle-cpu [SECONDS]` measures the running app instead: its CPU use over
+60 s (by default) as a percentage of one core.
+
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
 engines latency is the transcription on release; for live engines (sherpa,
 vosk) it is the final flush on release, and RTF covers all streaming compute.
@@ -884,40 +896,62 @@ Each model runs in its own process, so memory is per model and an engine that
 isn't installed or fails to load is listed as skipped. Models download on
 first use.
 
-**Baseline** (MCC-207). Measured on a Ryzen 5 5600G with an RX 9060 XT 16 GB
-(ROCm 7.2), 3 timed runs per clip. The clips are the 3.8 s JFK sample that
-ships with the sherpa Kroko model and a 15.4 s espeak-ng dictation. Latency is
-the median for the 3.8 s / 15.4 s clip. Memory is in MB. *Idle* is read after
-load and warm-up, *used* after the timed runs: that is what a running app
-sits at between dictations.
+**Baseline** (Mint 27, MCC-224). Measured on 2026-12-19 on a Ryzen 5 5600G
+with an RX 9060 XT 16 GB (Linux Mint 27, kernel 7.0, Whisper on AMD's ROCm
+7.13 libraries), 3 timed runs per clip, runs back to back. The clips are the
+3.8 s JFK sample that ships with the sherpa Kroko model (`test_wavs/0.wav`)
+and a 15.3 s espeak-ng dictation, made with:
 
-| Engine / model | Device | Load s | Latency ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
-|---|---|---|---|---|---|---|---|---|---|
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` (current default) | CPU INT8 | 2.3 | 174 / 483 | 1364 | 1163 | 1364 | 0 | 0 | 0% / 0% |
-| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 67 / 65 | 180 | 157 | 180 | 0 | 0 | 0% / 7% |
-| Whisper `distil-small.en` | GPU float16 | 0.9 | 144 / 224 | 1027 | 316 | 1027 | 1274 | 1326 | 0% / 0% |
-| Whisper `distil-large-v3.5` | GPU float16 | 2.3 | 304 / 415 | 1637 | 298 | 1017 | 2589 | 2675 | 0% / 0% |
-| Whisper `large-v3-turbo` | GPU float16 | 2.1 | 362 / 469 | 1743 | 299 | 1017 | 2759 | 2845 | 0% / 0% |
-| Whisper `distil-small.en` | CPU int8 | 0.9 | 1173 / 1367 | 564 | 362 | 461 | 0 | 0 | 0% / 0% |
+```bash
+espeak-ng -v en-us -s 142 -w dictation.wav "Please send the quarterly report \
+to the team by Friday. The build failed again because the test runner could \
+not find the configuration file, so check the path in the settings and run it \
+one more time before the review meeting."
+```
+
+Each cell with two numbers is for the 3.8 s / 15.3 s clip: latency and CPU
+seconds are medians, and memory is in MB. *Idle* is read after load and
+warm-up, and *used* after the timed runs: that is what a running app sits at
+between dictations. *GPU ms* marked `*` is the whole GPU's busy time (ROCm
+has no per-process counters; see below).
+
+| Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Whisper `large-v3-turbo` (GPU default) | GPU float16 | 2.5 | 395 / 528 | 1.42 / 1.61 | 290* / 380* | 1857 | 391 | 1100 | 2752 | 2838 | 0% / 0% |
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` | CPU INT8 | 2.2 | 178 / 462 | 1.57 / 3.41 | 0 / 0 | 964 | 741 | 952 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 1.9 | 65 / 72 | 1.64 / 5.56 | 0 / 0 | 185 | 157 | 184 | 0 | 0 | 0% / 41.5% |
+
+A running app that isn't dictating (`--app-idle-cpu`, Whisper loaded on the
+GPU) used **0.02% of one core** over 60 s.
+
+The earlier Mint 22 baseline (MCC-207, ROCm 7.2) measured Whisper
+`large-v3-turbo` at 362 / 469 ms, `distil-large-v3.5` at 304 / 415 ms,
+`distil-small.en` at 144 / 224 ms on the GPU and 1173 / 1367 ms on the CPU,
+on a different 15.4 s espeak-ng clip.
 
 What it shows:
 
 - **On the GPU the weights live in VRAM, but the GPU runtime costs host
-  RAM.** A GPU Whisper model idles at ~300 MB until its first real
+  RAM.** A GPU Whisper model idles at about 390 MB until its first real
   transcription. That transcription makes the ROCm stack allocate about
-  650 MB of host memory, which it keeps, so a running app sits at about
-  1 GB whichever model it uses. Parakeet sits at 1.36 GB. The memory is
+  700 MB of host memory, which it keeps, so a running app sits at about
+  1.1 GB. Parakeet sits at 0.95 GB. The memory is
   stable after that first dictation (it doesn't grow), and it is what the
   host-RAM tuning work (MCC-211) targets. The host peak during load
-  (1.0–1.7 GB) is CTranslate2 reading the weights into RAM before copying
+  (1.9 GB for `large-v3-turbo`) is CTranslate2 reading the weights into RAM before copying
   them to the card.
 - **The HIP runtime costs about 620 MiB of VRAM** on top of the weights
   (idle VRAM minus the float16 weights), and decoding at `batch_size: 8`
   adds another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
-- **GPU Whisper latency is close to Parakeet's on CPU.** `distil-small.en`
-  is faster than Parakeet. The large models are within about 2x on short
-  clips and about the same on 15 s clips. Whisper on CPU is 3–7x slower.
-- **sherpa is the lightest engine** at 180 MB, on CPU only.
+- **Parakeet on the CPU is faster than Whisper `large-v3-turbo` on the
+  GPU:** 2.2x on the short clip and 14% on the 15 s clip. On Mint 22,
+  `distil-small.en` on the GPU was faster than Parakeet, and Whisper on the
+  CPU was 3–7x slower.
+- **sherpa is the lightest engine** at 185 MB, on CPU only. It is also the
+  least accurate on the synthetic voice (41.5% WER on the espeak-ng clip).
+- **A GPU dictation still costs CPU time.** Whisper on the GPU uses 1.4–1.6
+  CPU seconds per dictation, about as much as Parakeet does on the CPU for
+  the short clip: the CPU side stays busy while the GPU works.
 - A released GPU model doesn't return all its memory: with
   `large-v3-turbo` unloaded, 343 MiB of VRAM stays allocated to the HIP
   context and the runtime stays mapped.

@@ -8,10 +8,15 @@
   ``/proc/<pid>/fdinfo/*``, counted once per DRM client: a dup'd file
   descriptor reports the same ``drm-client-id`` again.
 * VRAM on NVIDIA: ``nvidia-smi --query-compute-apps``.
+* CPU time (MCC-224): user plus system ticks from ``/proc/<pid>/stat``.
+* GPU time (MCC-224): the ``drm-engine-gfx`` / ``drm-engine-compute``
+  counters in the same fdinfo entries. ROCm work never reaches them (see
+  :func:`gpu_engine_ns`); for that, amdgpu's device-wide
+  ``gpu_busy_percent`` is what can be sampled.
 
 Like :mod:`verbal_code.gpu`, this module imports no GPU library, never
-raises, and takes every probe as an argument (``proc_root``, ``run``,
-``which``) so tests drive it with a fake ``/proc`` tree. A value that
+raises, and takes every probe as an argument (``proc_root``, ``sys_root``,
+``run``, ``which``) so tests drive it with a fake ``/proc`` tree. A value that
 cannot be read is ``None`` and prints as "unknown".
 """
 
@@ -214,6 +219,105 @@ def snapshot(
     except Exception:  # noqa: BLE001
         vram = None
     return MemorySnapshot(rss=rss, pss=pss, vram=vram)
+
+
+# --- CPU and GPU time (MCC-224) ---------------------------------------------
+
+SYS_ROOT = "/sys"
+
+# fdinfo engine counters that hold shader work, in nanoseconds per DRM
+# client. amdgpu reports gfx and compute separately; Vulkan compute work
+# can land on either queue, so both are summed.
+_GPU_ENGINE_KEYS = ("drm-engine-gfx", "drm-engine-compute")
+
+
+def cpu_seconds(pid: int | None = None, proc_root: str = PROC_ROOT,
+                clock_ticks: int | None = None) -> float | None:
+    """User plus system CPU time of every thread of ``pid`` so far, from
+    ``/proc/<pid>/stat``, in seconds (clock-tick resolution, 10 ms on a
+    usual kernel). None when unreadable."""
+    pid = os.getpid() if pid is None else pid
+    text = _read(f"{proc_root}/{pid}/stat")
+    if not text:
+        return None
+    # The command name (field 2) is in parentheses and may contain spaces
+    # or ')', so split after the last ')'. utime and stime are fields 14
+    # and 15; the rest starts at field 3.
+    rest = text.rpartition(")")[2].split()
+    try:
+        ticks = int(rest[11]) + int(rest[12])
+    except (IndexError, ValueError):
+        return None
+    if clock_ticks is None:
+        try:
+            clock_ticks = os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError):
+            clock_ticks = 100
+    return ticks / clock_ticks
+
+
+def _parse_ns(text: str) -> int | None:
+    parts = text.split()
+    if len(parts) != 2 or parts[1] != "ns":
+        return None
+    try:
+        return int(parts[0])
+    except ValueError:
+        return None
+
+
+def uses_kfd(pid: int | None = None, sys_root: str = SYS_ROOT) -> bool:
+    """True when the process has opened ``/dev/kfd``, the ROCm/HIP compute
+    interface: the kernel lists it under ``/sys/class/kfd/kfd/proc``."""
+    pid = os.getpid() if pid is None else pid
+    return os.path.isdir(f"{sys_root}/class/kfd/kfd/proc/{pid}")
+
+
+def gpu_engine_ns(pid: int | None = None, proc_root: str = PROC_ROOT,
+                  sys_root: str = SYS_ROOT) -> int | None:
+    """Shader engine time (gfx plus compute) the process's DRM clients have
+    used so far, in nanoseconds; 0 for a process with no GPU work, such as
+    a CPU-only engine (amdgpu leaves an engine out of fdinfo until it has
+    been used).
+
+    None when it can't be told: fdinfo isn't readable, a counter doesn't
+    parse, or the process uses ROCm. HIP submits work through ``/dev/kfd``
+    user queues, which the DRM scheduler never sees, so a ROCm process's
+    fdinfo shows its memory but none of its GPU time.
+    """
+    pid = os.getpid() if pid is None else pid
+    clients = _drm_clients(pid, proc_root)
+    if clients is None or uses_kfd(pid, sys_root):
+        return None
+    total = 0
+    for fields in clients.values():
+        for key in _GPU_ENGINE_KEYS:
+            if key in fields:
+                value = _parse_ns(fields[key])
+                if value is None:
+                    return None
+                total += value
+    return total
+
+
+def gpu_devices(pid: int | None = None, proc_root: str = PROC_ROOT) -> list[str]:
+    """PCI addresses (``drm-pdev``) of the GPUs the process has open, in
+    order of first appearance; empty when none or unreadable."""
+    pid = os.getpid() if pid is None else pid
+    clients = _drm_clients(pid, proc_root) or {}
+    return list(dict.fromkeys(pdev for pdev, _client in clients if pdev))
+
+
+def device_busy_percent(pdev: str, sys_root: str = SYS_ROOT) -> int | None:
+    """The whole GPU's current load from amdgpu's ``gpu_busy_percent``
+    (0-100), for every process together. None when the driver doesn't
+    provide it."""
+    text = _read(f"{sys_root}/bus/pci/devices/{pdev}/gpu_busy_percent")
+    try:
+        value = int(text.strip()) if text else None
+    except ValueError:
+        return None
+    return value if value is not None and 0 <= value <= 100 else None
 
 
 def mem_available(meminfo: str = f"{PROC_ROOT}/meminfo") -> int | None:

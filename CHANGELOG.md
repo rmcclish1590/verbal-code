@@ -12,6 +12,16 @@ below as MCC-NN).
 
 ### Added
 
+- The benchmark reports CPU seconds and GPU busy time per dictation
+  ([MCC-224](https://linear.app/mcclish-products/issue/MCC-224)).
+  `scripts/benchmark_cpu.py` has two new columns, also in `--json`. GPU time
+  comes from each process's DRM `fdinfo` engine counters, so CPU engines
+  show 0. ROCm work isn't counted there, so for Whisper on ROCm the column
+  is the whole GPU's busy time, marked `*`. `--app-idle-cpu` measures a
+  running app's idle CPU use. The README's baseline is re-recorded on
+  Mint 27: Whisper `large-v3-turbo` on the GPU uses 1.4–1.6 CPU seconds
+  per dictation and 290–380 ms of GPU time. Parakeet on the CPU uses
+  1.6–3.4 CPU seconds. An idle app uses 0.02% of one core.
 - Whisper on the GPU is twice as fast on Linux Mint 27 with an RX 9060 /
   9070 ([MCC-223](https://linear.app/mcclish-products/issue/MCC-223)).
   Ubuntu's ROCm has no hipBLASLt and only generic kernels for these GPUs,

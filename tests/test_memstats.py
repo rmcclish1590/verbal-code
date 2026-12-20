@@ -207,3 +207,105 @@ class TestPinMmapThreshold:
 
         monkeypatch.setattr(ctypes, "CDLL", no_libc)
         assert memstats.pin_mmap_threshold(env={}) is False
+
+
+# --- CPU and GPU time (MCC-224) ---------------------------------------------
+
+# /proc/<pid>/stat with a command name that holds a space and a ')':
+# utime = 250 ticks, stime = 50 ticks.
+STAT = ("4242 (python3 (x) y) S 1 4242 4242 0 -1 4194304 1000 0 0 0 "
+        "250 50 0 0 20 0 12 0 100 1000000 5000 18446744073709551615\n")
+
+ENGINE_FDINFO = """\
+drm-driver:	amdgpu
+drm-client-id:	{client}
+drm-pdev:	0000:12:00.0
+drm-resident-vram:	1024 KiB
+drm-engine-gfx:	{gfx} ns
+drm-engine-compute:	{compute} ns
+"""
+
+
+def _sys(tmp_path, kfd_pids=(), busy=None, pdev="0000:12:00.0"):
+    root = tmp_path / "sys"
+    for pid in kfd_pids:
+        (root / "class" / "kfd" / "kfd" / "proc" / str(pid)).mkdir(parents=True,
+                                                                exist_ok=True)
+    dev = root / "bus" / "pci" / "devices" / pdev
+    dev.mkdir(parents=True, exist_ok=True)
+    if busy is not None:
+        (dev / "gpu_busy_percent").write_text(busy)
+    return str(root)
+
+
+class TestCpuSeconds:
+    def test_user_plus_system_ticks(self, tmp_path):
+        root = _proc(tmp_path)
+        (tmp_path / "proc" / str(PID) / "stat").write_text(STAT)
+        assert memstats.cpu_seconds(PID, root, clock_ticks=100) == 3.0
+
+    def test_unreadable_or_short_stat_is_unknown(self, tmp_path):
+        root = _proc(tmp_path)
+        assert memstats.cpu_seconds(PID, root) is None
+        (tmp_path / "proc" / str(PID) / "stat").write_text("4242 (py) S 1 2\n")
+        assert memstats.cpu_seconds(PID, root) is None
+
+    def test_own_process_is_readable(self):
+        assert memstats.cpu_seconds() >= 0
+
+
+class TestGpuEngineTime:
+    def test_cpu_only_process_is_zero(self, tmp_path):
+        root = _proc(tmp_path, fdinfo={"0": "pos:\t0\nflags:\t02\n"})
+        assert memstats.gpu_engine_ns(PID, root, _sys(tmp_path)) == 0
+
+    def test_gfx_and_compute_summed_once_per_client(self, tmp_path):
+        root = _proc(tmp_path, fdinfo={
+            "10": ENGINE_FDINFO.format(client=7, gfx=1000, compute=500),
+            "11": ENGINE_FDINFO.format(client=7, gfx=1000, compute=500),  # dup
+            "12": ENGINE_FDINFO.format(client=8, gfx=20, compute=0),
+        })
+        assert memstats.gpu_engine_ns(PID, root, _sys(tmp_path)) == 1520
+
+    def test_client_that_never_submitted_is_zero(self, tmp_path):
+        # amdgpu prints an engine line only once that engine has been used.
+        root = _proc(tmp_path, fdinfo={"9": AMD_FDINFO.format(client=3, vram=64)})
+        assert memstats.gpu_engine_ns(PID, root, _sys(tmp_path)) == 0
+
+    def test_rocm_process_is_unknown(self, tmp_path):
+        # HIP's work goes through /dev/kfd, which fdinfo doesn't count.
+        root = _proc(tmp_path, fdinfo={"9": AMD_FDINFO.format(client=3, vram=64)})
+        sys_root = _sys(tmp_path, kfd_pids=[PID])
+        assert memstats.uses_kfd(PID, sys_root)
+        assert memstats.gpu_engine_ns(PID, root, sys_root) is None
+
+    def test_unreadable_fdinfo_or_bad_counter_is_unknown(self, tmp_path):
+        assert memstats.gpu_engine_ns(PID, _proc(tmp_path), _sys(tmp_path)) is None
+        bad = ENGINE_FDINFO.format(client=1, gfx="lots", compute=0)
+        root = _proc(tmp_path / "b", fdinfo={"9": bad})
+        assert memstats.gpu_engine_ns(PID, root, _sys(tmp_path)) is None
+
+    def test_gpu_devices(self, tmp_path):
+        other = AMD_FDINFO.format(client=4, vram=1).replace("0000:12:00.0",
+                                                           "0000:05:00.0")
+        root = _proc(tmp_path, fdinfo={
+            "9": AMD_FDINFO.format(client=3, vram=1),
+            "10": AMD_FDINFO.format(client=3, vram=1),
+            "11": other,
+        })
+        assert sorted(memstats.gpu_devices(PID, root)) == ["0000:05:00.0",
+                                                           "0000:12:00.0"]
+        assert memstats.gpu_devices(PID, str(tmp_path / "none")) == []
+
+
+class TestDeviceBusy:
+    def test_reads_gpu_busy_percent(self, tmp_path):
+        assert memstats.device_busy_percent("0000:12:00.0",
+                                            _sys(tmp_path, busy="37\n")) == 37
+
+    def test_missing_or_garbage_is_unknown(self, tmp_path):
+        assert memstats.device_busy_percent("0000:12:00.0", _sys(tmp_path)) is None
+        sys_root = _sys(tmp_path / "g", busy="n/a")
+        assert memstats.device_busy_percent("0000:12:00.0", sys_root) is None
+        sys_root = _sys(tmp_path / "h", busy="250")
+        assert memstats.device_busy_percent("0000:12:00.0", sys_root) is None
