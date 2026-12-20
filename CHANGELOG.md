@@ -12,6 +12,17 @@ below as MCC-NN).
 
 ### Added
 
+- Integration tests run whole dictations through a real speech worker
+  ([MCC-242](https://linear.app/mcclish-products/issue/MCC-242)):
+  `tests/test_worker_dictation.py` covers 11 scenarios against a fake
+  library, including dictating from the released state, the idle timer
+  racing a press, worker crashes, load failures, `gpu_required`, model
+  switches, 20 dictations in a row, and shutdown. They found two defects,
+  fixed here. A worker that died between dictations (the OOM killer, for
+  example) used to send the next dictation to the CPU with a fallback
+  notice; that dictation now starts a new worker. Shutdown now ends the
+  worker in `stop()` rather than when the daemon process exits.
+
 - The install and update warm the GPU's shaders for transcribe_cpp, and the
   app warms them again after a Mesa update
   ([MCC-238](https://linear.app/mcclish-products/issue/MCC-238)). The new
