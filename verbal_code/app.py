@@ -502,10 +502,13 @@ def _gpu_engines(config: dict) -> frozenset[str]:
     whose ``device`` setting allows the GPU, when the install recorded a GPU
     backend that is still in place. A label only (MCC-197, MCC-210); reads
     files, imports no GPU library."""
-    from verbal_code import gpu
+    from verbal_code import gpu, vulkan
 
     stt = config.get("stt") or {}
-    available = {"vulkan": gpu.vulkan_driver_present(),
+    # The installer recorded a Vulkan GPU (MCC-232); an install that
+    # predates that counts any hardware Vulkan driver.
+    available = {"vulkan": vulkan.stamp_device() is not None
+                 or gpu.vulkan_driver_present(),
                  "ct2": gpu.installed_gpu_backend() is not None}
     return frozenset(
         engine for engine in gpu.GPU_CAPABLE_ENGINES
@@ -1861,9 +1864,10 @@ def main() -> None:
     args = _build_argument_parser().parse_args()
     if args.gpu_detect:
         # No config, no logging setup: install.sh parses this one line.
+        from verbal_code import vulkan
         from verbal_code.gpu import detect
 
-        print(detect().machine_line())
+        print(detect().machine_line(), vulkan.machine_field(vulkan.detect()))
         sys.exit(0)
     config = load_config(args.config)
     # Before anything imports ctranslate2 (validate_config does).

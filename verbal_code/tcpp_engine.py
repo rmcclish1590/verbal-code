@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 
+from verbal_code import vulkan
+
 _log = logging.getLogger("verbal_code.transcribe_cpp")
 
 
@@ -84,29 +86,38 @@ def _route_library_log(level: int, message: str) -> None:
 tc.set_log_callback(_route_library_log)
 
 
-def vulkan_gpus() -> list[Any]:
-    """The Vulkan devices that are GPUs, discrete ones first."""
-    devices = [d for d in tc.backends() if d.kind == "vulkan"
-               and d.device_type in ("gpu", "igpu")]
-    return sorted(devices, key=lambda d: d.device_type != "gpu")
+def select_device(device_uuid: str | None) -> Any:
+    """The device to open (MCC-232): the one with ``device_uuid`` (the
+    installer's choice), else the best hardware Vulkan GPU. Raises
+    NoVulkanDevice with the reason when there is none."""
+    devices = tc.backends()
+    device = vulkan.choose(devices, device_uuid)
+    if device is not None:
+        return device
+    if device_uuid:
+        raise NoVulkanDevice(f"Vulkan device {device_uuid} not found")
+    raise NoVulkanDevice(
+        "no Vulkan GPU found (check `vulkaninfo --summary` and that "
+        "mesa-vulkan-drivers is installed)")
 
 
-def describe(device: Any) -> str:
-    """One line naming a device: description, PCI address, UUID."""
-    parts = [device.description or device.name]
-    if device.device_id:
-        parts.append(f"PCI {device.device_id}")
-    if device.device_uuid:
-        parts.append(f"UUID {device.device_uuid}")
-    return ", ".join(parts)
+def list_devices() -> list[dict]:
+    """Every device the native runtime registered, as plain data."""
+    return [{"kind": d.kind, "device_type": d.device_type,
+             "description": d.description, "device_id": d.device_id,
+             "device_uuid": d.device_uuid, "memory_total": d.memory_total,
+             "memory_free": d.memory_free} for d in tc.backends()]
 
 
 class Engine:
     """One model on one Vulkan device, with one session."""
 
-    def __init__(self, path: str, n_threads: int = DEFAULT_THREADS):
+    def __init__(self, path: str, n_threads: int = DEFAULT_THREADS,
+                 device_uuid: str | None = None):
         self.path = path
         self.n_threads = n_threads
+        #: The device to open (the stamp's vulkan_device=); None: choose.
+        self.device_uuid = device_uuid
         self._model: Any = None
         self._session: Any = None
         #: The device the model runs on, once loaded.
@@ -117,13 +128,9 @@ class Engine:
         return self._session is not None
 
     def load(self) -> None:
-        """Load the model on the first Vulkan GPU, then warm it up."""
-        gpus = vulkan_gpus()
-        if not gpus:
-            raise NoVulkanDevice(
-                "no Vulkan GPU found (check `vulkaninfo --summary` and that "
-                "mesa-vulkan-drivers is installed)")
-        model = tc.Model(self.path, backend="vulkan", device=gpus[0])
+        """Load the model on the selected Vulkan device, then warm it up."""
+        device = select_device(self.device_uuid)
+        model = tc.Model(self.path, backend="vulkan", device=device)
         try:
             if model.device.kind != "vulkan":
                 raise NoVulkanDevice(
@@ -133,7 +140,8 @@ class Engine:
             model.close()
             raise
         self._model, self._session, self.device = model, session, model.device
-        _log.info("transcribe.cpp model on %s (%d threads)", describe(self.device),
+        _log.info("transcribe.cpp model on %s (%d threads)",
+                  vulkan.describe(self.device),
                   self.n_threads)
         self._warm_up()
 
@@ -157,3 +165,21 @@ class Engine:
             session.close()
         if model is not None:
             model.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``--list-devices``: the devices as JSON on stdout, for
+    vulkan.detect(), which runs this in a child process."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(prog="python -m verbal_code.tcpp_engine")
+    parser.add_argument("--list-devices", action="store_true", required=True)
+    parser.parse_args(argv)
+    json.dump(list_devices(), sys.stdout)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

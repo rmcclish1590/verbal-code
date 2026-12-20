@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from verbal_code import gguf_models, gpu, rocm_sdk
+from verbal_code import gguf_models, gpu, rocm_sdk, vulkan
 
 
 @pytest.fixture(autouse=True)
@@ -41,3 +41,15 @@ def _no_host_gguf_cache(monkeypatch, tmp_path_factory):
     must neither hash nor delete a real 730 MB model."""
     monkeypatch.setattr(gguf_models, "DEFAULT_GGUF_CACHE_DIR",
                         str(tmp_path_factory.mktemp("gguf")))
+
+
+@pytest.fixture(autouse=True)
+def _no_host_vulkan_probes(monkeypatch, tmp_path_factory):
+    """Vulkan detection (MCC-232) runs no child process, no dpkg-query and
+    reads no installed-version stamp of the host's: tests inject them."""
+    def no_run(cmd, **kwargs):
+        raise FileNotFoundError(f"test: {cmd[0]} not run")
+
+    monkeypatch.setattr(vulkan, "_default_run", no_run)
+    monkeypatch.setattr(vulkan, "STAMP_FILE",
+                        str(tmp_path_factory.mktemp("stamp") / "installed-version"))

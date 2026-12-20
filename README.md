@@ -368,6 +368,18 @@ on the CPU and 2.9% for Whisper. See
 for the full measurements and the Gate 0 decision (MCC-227…229). It is an
 option for now; making it the default comes later (Phase 2).
 
+The installer chooses the Vulkan device and records its UUID in
+`~/.local/share/verbal-code/installed-version` as `vulkan_device=`. It
+picks a discrete GPU before integrated graphics, and never the CPU or
+Mesa's llvmpipe software renderer. The engine then opens exactly that
+device, so a second card or a driver update can't move dictation
+elsewhere. If the device is gone, the load fails with "Vulkan device <uuid>
+not found". `./update.sh` re-detects the device. `verbal-code --doctor`
+lists the Vulkan devices, the one in use (description, UUID, PCI address)
+and the Mesa version. The installer also checks for the Vulkan loader and
+Mesa's drivers (`libvulkan1`, `mesa-vulkan-drivers`): when one is missing it
+prints the `sudo apt install` command and doesn't offer the engine.
+
 **Supported hardware**
 
 - **AMD Radeon** through ROCm, using the ROCm build of CTranslate2 that the
