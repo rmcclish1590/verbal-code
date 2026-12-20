@@ -27,7 +27,8 @@ stt:
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true
   #
-  # Engines: "parakeet", "sherpa", "whisper", "moonshine", "vosk".
+  # Engines: "parakeet", "sherpa", "whisper", "moonshine", "vosk",
+  # "transcribe_cpp" (Parakeet on a Vulkan GPU).
   engine: "parakeet"
   # Inference threads for parakeet, sherpa, and whisper. Unset = one per
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
@@ -120,6 +121,17 @@ stt:
   # Moonshine: fast English-only ASR (onnxruntime, no torch). Good on weak CPUs.
   moonshine:
     model: "moonshine/base"  # or "moonshine/tiny" (faster, less accurate)
+  # transcribe_cpp: Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
+  # Vulkan. English, punctuated and capitalised. Measured on an RX 9060 XT:
+  # 57 / 119 ms on 3.8 / 15 s clips, ~140 MB of RAM and ~710 MiB of VRAM in
+  # use. The 730 MB file is downloaded and checked (size and SHA-256) into
+  # ~/.cache/verbal-code/gguf/. Needs a Vulkan GPU driver (Mesa's RADV on
+  # AMD).
+  transcribe_cpp:
+    model: "parakeet-tdt-0.6b-v2"
+    # CPU threads per transcription; the GPU does the work. 2 is as fast as
+    # more threads and uses a third of the CPU time.
+    n_threads: 2
 
 audio:
   sample_rate: 16000

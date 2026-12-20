@@ -112,6 +112,7 @@ if [ "$DRY_RUN" = true ]; then
         fi
         info "GPU backend: $(ct2_backend_plan)"
         info "AMD's ROCm libraries: $(rocm_sdk_plan)"
+        info "transcribe.cpp: $(transcribe_cpp_plan)"
     fi
     # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
     if [ "$(read_stamp gpu_backend)" = rocm ]; then
@@ -299,6 +300,9 @@ ok "Deployed"
 # After the deploy, not before: a slow or failed 1.4 GB download must never
 # roll back a working update (MCC-223).
 ensure_rocm_sdk
+# The same for the transcribe.cpp wheels (MCC-231): a refused download
+# leaves the updated app working without that engine.
+ensure_transcribe_cpp
 
 # ── Verify user data ──
 snapshot_user_data > "$WORK_DIR/user-data.after"

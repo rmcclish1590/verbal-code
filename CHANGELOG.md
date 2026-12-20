@@ -12,6 +12,22 @@ below as MCC-NN).
 
 ### Added
 
+- A new engine, `transcribe_cpp`: Parakeet TDT 0.6B v2 on the GPU through
+  Vulkan ([MCC-231](https://linear.app/mcclish-products/issue/MCC-231)).
+  On an RX 9060 XT it transcribes 3.8 s / 15 s clips in 57 / 119 ms, with
+  141 MB of RAM and 770 MiB of VRAM at peak. The same model on the CPU takes
+  174 / 446 ms and 947 MB. Both clips transcribe at 0% WER. Pick it from the
+  tray's Model menu, where it shows "(GPU)", or as option 8 in the
+  installer. Sessions use 2 CPU threads (`stt.transcribe_cpp.n_threads`):
+  as fast as more threads, for a third of the CPU time. A warm-up
+  transcription runs after each load. The two transcribe.cpp wheels are
+  installed by pinned SHA-256 (`pip --require-hashes`). A refused wheel
+  leaves the rest of the install working. The library's log lines go to
+  the log at DEBUG. A model file that fails its check, at startup or during
+  a dictation, now shows a notification, and the next dictation downloads
+  it again.
+  `scripts/benchmark_cpu.py` benchmarks the engine as an ordinary row.
+
 - Verified model downloads for the coming transcribe.cpp engine
   ([MCC-230](https://linear.app/mcclish-products/issue/MCC-230)). Only
   allow-listed GGUF files are downloaded, each pinned to a Hugging Face

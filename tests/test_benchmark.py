@@ -294,6 +294,18 @@ class TestMemoryColumns:
             ("cuda",), gpu_check=lambda: (True, ""))
         assert plan == [("whisper", "distil-small.en", "cuda")]
 
+    def test_transcribe_cpp_is_one_vulkan_row_whatever_the_devices(
+            self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        monkeypatch.setattr(transcriber_module, "installed_engines",
+                            lambda: ["transcribe_cpp"])
+        for devices in (("cpu",), ("cpu", "cuda"), ("cuda",)):
+            plan, skipped = bench._model_plan(
+                "transcribe_cpp", None, devices, gpu_check=lambda: (True, ""))
+            assert plan == [("transcribe_cpp", "parakeet-tdt-0.6b-v2", "vulkan")]
+            assert skipped == []
+
     def test_no_gpu_skips_gpu_rows_with_the_reason(self, monkeypatch):
         import verbal_code.transcriber as transcriber_module
 

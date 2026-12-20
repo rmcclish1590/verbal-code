@@ -28,6 +28,13 @@ def _no_host_rocm_sdk(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_host_vulkan(monkeypatch):
+    """Whether a Vulkan driver is installed (MCC-231) is read from no
+    directory, so tests see none unless they say otherwise."""
+    monkeypatch.setattr(gpu, "VULKAN_ICD_DIRS", ())
+
+
+@pytest.fixture(autouse=True)
 def _no_host_gguf_cache(monkeypatch, tmp_path_factory):
     """transcribe.cpp model files (MCC-230) are looked up in an empty
     scratch directory, never the host's ~/.cache/verbal-code/gguf: a test

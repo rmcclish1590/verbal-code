@@ -78,9 +78,29 @@ GROUPS_HINT = (
 )
 
 # Engines that can run on the GPU here. Every other engine is CPU-only; the
-# tray labels each model "(GPU)" or "(CPU)" from this (MCC-210). The
-# Parakeet-on-GPU ticket (MCC-213) would add "parakeet".
-GPU_CAPABLE_ENGINES = frozenset({"whisper"})
+# tray labels each model "(GPU)" or "(CPU)" from this (MCC-210).
+# transcribe_cpp runs Parakeet on Vulkan (MCC-231).
+GPU_CAPABLE_ENGINES = frozenset({"whisper", "transcribe_cpp"})
+# The runtime each GPU engine needs: "ct2" (the CTranslate2 GPU build the
+# install chose) or "vulkan" (a Vulkan driver).
+GPU_RUNTIME = {"whisper": "ct2", "transcribe_cpp": "vulkan"}
+
+# Where Vulkan loaders find installable client drivers (ICDs).
+VULKAN_ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
+
+
+def vulkan_driver_present(icd_dirs: tuple[str, ...] | None = None) -> bool:
+    """A Vulkan driver is installed (an ICD manifest exists). Reads files
+    only: whether it drives a usable GPU is known once a model loads."""
+    for directory in icd_dirs if icd_dirs is not None else VULKAN_ICD_DIRS:
+        try:
+            # lavapipe (lvp_icd) is Mesa's software rasterizer: the CPU.
+            if any(name.endswith(".json") and not name.startswith("lvp_icd")
+                   for name in os.listdir(directory)):
+                return True
+        except OSError:
+            continue
+    return False
 
 # The Whisper model a GPU install defaults to (MCC-210), from the MCC-207
 # baseline: large-v3-turbo and distil-large-v3.5 both had 0% WER on the

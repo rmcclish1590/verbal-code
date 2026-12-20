@@ -607,6 +607,28 @@ ensure_rocm_sdk() {
     fi
 }
 
+# The transcribe.cpp wheels (MCC-231): installed by file name and SHA-256
+# (pip --require-hashes), never through pip install -e. Never fatal: a
+# failure leaves the rest of the install or update working, and only the
+# transcribe_cpp engine stays unavailable.
+ensure_transcribe_cpp() {
+    local message
+    if message=$(cd / && "$PYTHON" -m verbal_code.tcpp_wheels ensure 2>&1); then
+        ok "$message"
+    else
+        warn "${message:-transcribe.cpp was not installed}"
+    fi
+}
+
+# What ensure_transcribe_cpp would do, for update.sh --dry-run.
+transcribe_cpp_plan() {
+    if (cd / && "$PYTHON" -m verbal_code.tcpp_wheels status >/dev/null 2>&1); then
+        echo "up to date"
+    else
+        echo "install the pinned wheels (about 23 MB, SHA-256 checked)"
+    fi
+}
+
 # What ensure_rocm_sdk would do, for update.sh --dry-run. Changes nothing.
 rocm_sdk_plan() {
     (cd / && "$PYTHON" -m verbal_code.rocm_sdk plan 2>/dev/null) || echo unknown

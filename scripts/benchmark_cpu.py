@@ -12,7 +12,8 @@ loaded and warmed up, and again after the timed runs ("after use"), which is
 what a running app sits at between dictations: the first real GPU decode
 makes the ROCm/CUDA stack allocate ~650 MB of host memory it keeps.
 ``--device cuda`` (or ``cpu,cuda``) also runs Whisper on the GPU; the other
-engines are CPU-only and run only when ``cpu`` is among the devices. A GPU
+engines are CPU-only and run only when ``cpu`` is among the devices, except
+transcribe_cpp, which always runs once, on its Vulkan GPU (MCC-231). A GPU
 row whose model fell back to the CPU is reported as skipped, never as a GPU
 result.
 
@@ -98,6 +99,9 @@ CHUNK_SAMPLES = 1024  # AudioCapture's default chunk size
 RECORD_SECONDS = (5, 15)
 DEVICES = ("cpu", "cuda")
 GPU_ENGINES = frozenset({"whisper"})  # engines that can run on "cuda"
+# Engines with one device of their own, run once whatever --device says
+# (MCC-231: transcribe_cpp on a Vulkan GPU).
+FIXED_DEVICE_ENGINES = {"transcribe_cpp": "vulkan"}
 SAMPLE_INTERVAL_S = 0.05  # memory sampler period
 SETTLE_S = 0.5  # pause before the idle-memory reading
 DEVICE_SAMPLE_S = 0.005  # gpu_busy_percent sampler period (ROCm rows)
@@ -645,7 +649,7 @@ def benchmark_model(
             result.load_s = time.perf_counter() - t0
             ran_on = getattr(transcriber, "device", "cpu")
             result.compute_type = getattr(transcriber, "compute_type", None)
-            if device == "cuda" and ran_on != "cuda":
+            if device in ("cuda", "vulkan") and ran_on != device:
                 reason = getattr(transcriber, "fallback_reason", None) or "unknown"
                 raise RuntimeError(f"fell back to the CPU ({reason})")
             idle = _settle_snapshot(sampler)
@@ -1117,6 +1121,8 @@ def _model_plan(
             continue
         engine_devices = [d for d in devices
                           if d == "cpu" or engine in GPU_ENGINES]
+        if engine in FIXED_DEVICE_ENGINES:
+            engine_devices = [FIXED_DEVICE_ENGINES[engine]]
         for model in AVAILABLE_MODELS[engine]:
             if only_models and model not in only_models:
                 continue

@@ -38,7 +38,9 @@ _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 
 # Engines create_transcriber() can actually build; anything else would
 # silently fall through to the whisper branch there.
-_KNOWN_STT_ENGINES = ("whisper", "parakeet", "sherpa", "moonshine", "vosk")
+_KNOWN_STT_ENGINES = (
+    "whisper", "parakeet", "sherpa", "moonshine", "vosk", "transcribe_cpp",
+)
 
 # engine -> (importable module, pip package to suggest when it's missing)
 _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
@@ -47,6 +49,8 @@ _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
     "sherpa": ("sherpa_onnx", "sherpa-onnx"),
     "moonshine": ("moonshine_onnx", "useful-moonshine-onnx"),
     "vosk": ("vosk", "vosk"),
+    # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
+    "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
 }
 
 # Input rates onnx-asr resamples from for Parakeet (onnx_asr.utils.SampleRates).
@@ -252,6 +256,9 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("stt", "whisper"), "beam_size", int, 1, 20),
     (("stt", "whisper"), "batch_size", int, 1, 64),
     (("stt", "whisper"), "device_index", int, 0, 63),
+    # Session threads with the model on the GPU (MCC-231): 2 matches the
+    # library default's latency for a third of the CPU time.
+    (("stt", "transcribe_cpp"), "n_threads", int, 1, 64),
     (("injection",), "delay_ms", int, 0, 1000),
     (("injection",), "clipboard_threshold", int, 0, 100000),
     (("vad",), "trim_threshold_db", (int, float), -120, 0),
@@ -367,6 +374,12 @@ def _assert_sample_rate_supported(engine: str, config: dict) -> None:
             sample_rate,
         )
         sys.exit(1)
+    if engine == "transcribe_cpp" and sample_rate != 16000:
+        logger.error(
+            "audio.sample_rate is %d, but the transcribe_cpp engine requires "
+            "16000. Set audio.sample_rate: 16000.", sample_rate,
+        )
+        sys.exit(1)
     if engine == "parakeet" and sample_rate not in _PARAKEET_SAMPLE_RATES:
         logger.error(
             "audio.sample_rate is %d, but the parakeet engine only accepts %s. "
@@ -388,6 +401,19 @@ def _assert_stt_engine_available(engine: str) -> None:
         from verbal_code import rocm_sdk
 
         rocm_sdk.preload()
+    if engine == "transcribe_cpp":
+        # Importing it starts the native runtime and probes Vulkan; finding
+        # it is enough here, and the model load reports a broken install.
+        import importlib.util
+
+        if importlib.util.find_spec(module) is not None:
+            return
+        logger.error(
+            "transcribe-cpp is not installed. Run ./update.sh (or "
+            "%s -m verbal_code.tcpp_wheels ensure) to install the pinned, "
+            "hash-checked wheels.", sys.executable,
+        )
+        sys.exit(1)
     try:
         importlib.import_module(module)
     except ImportError:
@@ -478,12 +504,13 @@ def _gpu_engines(config: dict) -> frozenset[str]:
     files, imports no GPU library."""
     from verbal_code import gpu
 
-    if gpu.installed_gpu_backend() is None:
-        return frozenset()
     stt = config.get("stt") or {}
+    available = {"vulkan": gpu.vulkan_driver_present(),
+                 "ct2": gpu.installed_gpu_backend() is not None}
     return frozenset(
         engine for engine in gpu.GPU_CAPABLE_ENGINES
-        if (stt.get(engine) or {}).get("device", "auto") != "cpu"
+        if available[gpu.GPU_RUNTIME.get(engine, "ct2")]
+        and (stt.get(engine) or {}).get("device", "auto") != "cpu"
     )
 
 
@@ -514,7 +541,8 @@ def suggest_gpu_engine(
         return False
     tray.notify(  # type: ignore[attr-defined]
         "Verbal Code",
-        f"Your GPU can run Whisper; {engine} runs on the CPU. Pick a model "
+        f"Your GPU can run speech recognition; {engine} runs on the CPU. "
+        "Pick a model "
         "marked (GPU) in the Model menu to use it (verbal-code --doctor has "
         "the command).",
     )
@@ -573,9 +601,11 @@ def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
 
 
 def device_label(transcriber: object) -> str:
-    """"GPU" or "CPU": where the loaded model runs. Only Whisper (MCC-197)
-    reports a device; every other engine is CPU-only."""
-    return "GPU" if getattr(transcriber, "device", None) == "cuda" else "CPU"
+    """"GPU" or "CPU": where the loaded model runs. Whisper (MCC-197) and
+    transcribe_cpp (MCC-231) report a device; the other engines are
+    CPU-only."""
+    on_gpu = getattr(transcriber, "device", None) in ("cuda", "vulkan")
+    return "GPU" if on_gpu else "CPU"
 
 
 def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> None:
@@ -585,8 +615,8 @@ def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> N
 
     engine, model = selection
     device = getattr(transcriber, "device", None)
-    if device not in ("cuda", "cpu"):
-        device = "cpu"  # only Whisper resolves a device; the rest are CPU-only
+    if device not in ("cuda", "vulkan", "cpu"):
+        device = "cpu"  # Whisper and transcribe_cpp report a device
     logger.info(
         "Memory %s: engine=%s model=%s device=%s %s",
         event, engine, model, device, memstats.snapshot().describe(),
@@ -787,22 +817,30 @@ class VerbalCode:
 
     def start(self) -> None:
         """Load the model, start subsystems, and print the ready banner."""
+        from verbal_code.gguf_models import GgufVerificationError
         from verbal_code.transcriber import GpuRequiredError, current_selection
 
         logger.info("Loading transcription model...")
         gpu_required_error: GpuRequiredError | None = None
+        bad_model_file: GgufVerificationError | None = None
         try:
             self.transcriber.load_model()
         except GpuRequiredError as exc:
             # No CPU model on purpose; the first dictation tries the GPU
             # again. Keep running so the tray can say why (MCC-206).
             gpu_required_error = exc
+        except GgufVerificationError as exc:
+            # The file was removed; the first dictation downloads it again
+            # (MCC-230).
+            bad_model_file = exc
         log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
             suggest_gpu_engine(self.config, self.tray, _gpu_engines(self.config))
         if gpu_required_error is not None:
             self._report_gpu_required(gpu_required_error)
+        elif bad_model_file is not None:
+            self._report_bad_model_file(bad_model_file)
         else:
             self._refresh_device()
         self._report_gpu_fallback()
@@ -1325,6 +1363,7 @@ class VerbalCode:
 
     def _run_transcription(self, audio: object) -> str | None:
         """Run batch transcription; return the processed text or None on failure."""
+        from verbal_code.gguf_models import GgufVerificationError
         from verbal_code.transcriber import GpuRequiredError
 
         self._wait_for_model()
@@ -1332,6 +1371,9 @@ class VerbalCode:
             raw = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
         except GpuRequiredError as exc:
             self._report_gpu_required(exc)
+            return None
+        except GgufVerificationError as exc:
+            self._report_bad_model_file(exc)
             return None
         except Exception as exc:
             logger.error("Transcription failed: %s", exc)
@@ -1468,6 +1510,14 @@ class VerbalCode:
             "Verbal Code",
             f"Whisper is running on the CPU: {reason} (run verbal-code --doctor)",
         )
+
+    def _report_bad_model_file(self, exc: Exception) -> None:
+        """A model file failed its size or SHA-256 check and was removed
+        (MCC-230): say so; the next dictation downloads it again."""
+        logger.error("%s", exc)
+        self.tray.set_device("none")
+        self.tray.set_state(self._TrayState.ERROR)
+        self.tray.notify("Verbal Code: model file failed its check", str(exc))
 
     def _report_gpu_required(self, exc: Exception) -> None:
         """gpu_required and no GPU: error state with the reason, no CPU

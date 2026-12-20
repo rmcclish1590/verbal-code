@@ -162,7 +162,7 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 
 ```yaml
 stt:
-  engine: "parakeet"   # or "sherpa", "whisper", "moonshine", "vosk"
+  engine: "parakeet"   # or "sherpa", "whisper", "moonshine", "vosk", "transcribe_cpp"
   streaming_enabled: false  # live injection while recording (see below)
   cpu_threads: 6       # optional; default = one per physical CPU core
   whisper:
@@ -186,6 +186,9 @@ stt:
     model: "moonshine/base"  # or "moonshine/tiny"
   vosk:
     model_name: "vosk-model-small-en-us-0.15"
+  transcribe_cpp:
+    model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
+    n_threads: 2             # CPU threads per transcription (1-64)
 ```
 
 `streaming_enabled` runs incremental transcription while you hold the hotkey.
@@ -216,6 +219,15 @@ default: streaming costs continuous inference during recording.
   accuracy, `tiny` is faster. Optional: pick it in the installer.
 - **vosk** — lightweight streaming recognizer; lowest resource use, lower
   accuracy. Optional: pick it in the installer.
+- **transcribe_cpp** — Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
+  Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
+  The same model as the parakeet engine, about four times faster and with a
+  seventh of the RAM (see [GPU acceleration](#gpu-acceleration)). Batch on
+  release. Needs a Vulkan GPU driver (Mesa's RADV on AMD); without one the
+  model fails to load with that reason. The installer offers it as option 8
+  and installs its two wheels by pinned SHA-256; the 730 MB model file is
+  downloaded into `~/.cache/verbal-code/gguf/` and checked (size and
+  SHA-256) before its first load.
 
 With whisper, transcription runs as a single batched pass on release via faster-whisper's
 `BatchedInferencePipeline`, which segments the audio with Silero VAD and decodes
@@ -334,18 +346,27 @@ there instead; see [GPU acceleration](#gpu-acceleration).
 
 ## GPU acceleration
 
-Whisper (and only Whisper; Parakeet, sherpa-onnx, Moonshine and Vosk run on
-CPU) can transcribe on an AMD or NVIDIA GPU. `./install.sh` detects the GPU
-and sets it up; there is nothing to choose. Without a usable GPU everything
-works exactly as on CPU.
+Two engines use the GPU. Whisper transcribes on an AMD or NVIDIA GPU
+through CTranslate2 (ROCm or CUDA). The transcribe_cpp engine runs Parakeet
+on any GPU with a Vulkan driver. Parakeet (onnx), sherpa-onnx, Moonshine and
+Vosk run on the CPU. `./install.sh` detects the GPU and sets it up; there is
+nothing to choose. Without a usable GPU everything works exactly as on CPU.
 
-Parakeet on the GPU through Vulkan (transcribe.cpp) has been measured but
-isn't in the app yet. On an RX 9060 XT it returned dictations in 54 / 116 ms
-with 136 MB of RAM and 707 MiB of VRAM. Whisper on ROCm took 378 / 497 ms,
-1,102 MB and 2,752 MiB. See
+**Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
+with `scripts/benchmark_cpu.py` on the reference machine (Ryzen 5 5600G,
+RX 9060 XT, Mint 27), 3.8 s / 15 s clips, both at 0% WER:
+
+| Engine | Latency | CPU s per dictation | Host RAM in use | Peak VRAM |
+|---|---|---|---|---|
+| transcribe_cpp, Parakeet v2 on Vulkan | 57 / 119 ms | 0.08 / 0.19 | 141 MB | 770 MiB |
+| parakeet, Parakeet v2 on the CPU | 174 / 446 ms | 1.48 / 3.18 | 947 MB | 0 |
+| whisper, large-v3-turbo on ROCm | 378 / 497 ms | | 1,102 MB | 2,752 MiB |
+
+On the personal dictation set it typed 3.2% WER, against 4.7% for Parakeet
+on the CPU and 2.9% for Whisper. See
 [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
-for the measurements and the Gate 0 decision (MCC-227…229): go, with
-Parakeet on Vulkan as the next default (Phase 1, MCC-230…240).
+for the full measurements and the Gate 0 decision (MCC-227…229). It is an
+option for now; making it the default comes later (Phase 2).
 
 **Supported hardware**
 
@@ -875,7 +896,8 @@ $VENV/python scripts/benchmark_cpu.py --wav a.wav --engines whisper \
 
 `--device` takes `cpu`, `cuda` or `cpu,cuda` (default `cpu`). `cuda` runs
 Whisper on the GPU (NVIDIA, or AMD through the ROCm build); the other engines
-are CPU-only and run when `cpu` is listed. Without a usable GPU the GPU rows
+are CPU-only and run when `cpu` is listed, except transcribe_cpp, which
+always runs once on its Vulkan GPU. Without a usable GPU the GPU rows
 are skipped with the reason, and a GPU row whose model fell back to the CPU
 is reported as skipped, never as a GPU result. Idle PSS is read after the
 model has loaded and warmed up; the peaks are sampled through load and every

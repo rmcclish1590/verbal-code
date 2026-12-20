@@ -73,6 +73,20 @@ class TestGpuEngines:
         monkeypatch.setattr(gpu, "installed_gpu_backend", lambda: None)
         assert app._gpu_engines({}) == frozenset()
 
+    def test_vulkan_driver_makes_transcribe_cpp_a_gpu_engine(
+            self, monkeypatch, tmp_path):
+        # MCC-231: a Vulkan driver, not the CTranslate2 build, decides it.
+        monkeypatch.setattr(gpu, "installed_gpu_backend", lambda: None)
+        icd = tmp_path / "icd.d"
+        icd.mkdir()
+        monkeypatch.setattr(gpu, "VULKAN_ICD_DIRS", (str(icd),))
+        (icd / "lvp_icd.x86_64.json").write_text("{}")  # software: the CPU
+        assert app._gpu_engines({}) == frozenset()
+        (icd / "radeon_icd.x86_64.json").write_text("{}")
+        assert app._gpu_engines({}) == {"transcribe_cpp"}
+        cfg = {"stt": {"transcribe_cpp": {"device": "cpu"}}}
+        assert app._gpu_engines(cfg) == frozenset()
+
 
 class _Tray:
     def __init__(self):

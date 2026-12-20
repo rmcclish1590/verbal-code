@@ -716,3 +716,59 @@ class TestNoSilentCpuFallback:
         assert app.tray.states[-1] == "error" and app.tray.device == "none"
         assert "GPU required but unavailable" in app.tray.notifications[-1]
         assert gpu.devices() == []
+
+
+class _BadFileTranscriber(_FakeTranscriber):
+    """A transcriber whose model file fails its check (MCC-230)."""
+
+    device = "vulkan"
+
+    def __init__(self, bad_loads=1):
+        super().__init__(text="hello world")
+        self.bad_loads = bad_loads
+
+    def _check(self):
+        from verbal_code.gguf_models import GgufVerificationError
+
+        if self.bad_loads:
+            self.bad_loads -= 1
+            raise GgufVerificationError(
+                "The parakeet-tdt-0.6b-v2 model file failed its check (size is "
+                "10 bytes, expected 729,574,912) and was removed; it downloads "
+                "again on the next load")
+
+    def load_model(self):
+        self._check()
+
+    def transcribe_batch(self, audio):
+        self._check()
+        return super().transcribe_batch(audio)
+
+
+class TestBadModelFile:
+    def test_a_bad_file_at_startup_is_a_notification_not_a_crash(self):
+        app = _make_app(_speech(), _BadFileTranscriber())
+        app.config = {"stt": {"engine": "transcribe_cpp"}}
+        app._tray_enabled = True
+        app.tray.start = lambda: None
+
+        class Hotkey:
+            def start(self):
+                pass
+
+        app.hotkey = Hotkey()
+        app._hotkey_modifiers, app._hotkey_key, app._hotkey_mode = (
+            ["ctrl"], "alt", "hold")
+        app.start()
+        assert app.tray.states[-1] == "error"
+        assert "failed its check" in app.tray.notifications[-1]
+        # The next dictation downloads it again and works.
+        app._on_dictation_stop()
+        assert app.injector.injected == ["Hello world "]
+
+    def test_a_bad_file_mid_dictation_is_reported(self):
+        app = _make_app(_speech(), _BadFileTranscriber())
+        app._on_dictation_stop()
+        assert app.injector.injected == []
+        assert app.tray.states[-1] == "error"
+        assert "failed its check" in app.tray.notifications[-1]
