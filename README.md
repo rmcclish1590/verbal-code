@@ -659,7 +659,10 @@ always type; an explicit `method` disables the automatic switch entirely.
 formatting: "period" / "full stop", "comma", "question mark", "exclamation
 mark", "colon", "semicolon", "ellipsis", "new line", and "new paragraph".
 Sentence starts are capitalised automatically — "hello period how are you"
-becomes `Hello. How are you`. Set it to `false` to type such words literally.
+becomes `Hello. How are you`. Engines that punctuate on their own often write
+marks around the command word as well (`code base, comma, run a test`); the
+command types its own single mark in their place, and a line break takes none
+(MCC-245). Set it to `false` to type such words literally.
 
 ### Voice Activity Detection
 
