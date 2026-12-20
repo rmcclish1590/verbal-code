@@ -12,6 +12,18 @@ below as MCC-NN).
 
 ### Added
 
+- transcribe_cpp checks free VRAM before it loads, and its model switches
+  never hold two models
+  ([MCC-241](https://linear.app/mcclish-products/issue/MCC-241)). With less
+  than its measured peak plus a margin free (770 + 128 MiB), it falls back
+  to Parakeet on the CPU with "not enough free VRAM" and both amounts, keeps
+  trying the GPU after dictations until there is room, and with
+  `gpu_required` stops with the same message. A tray switch to or from it
+  always unloads first. The tray's model menu now shows every model's RAM
+  (and VRAM) footprint; the installer's option 8 shows it too.
+  `scripts/benchmark_cpu.py --switch-soak N` checks memory over N switches:
+  +1.6% PSS and no VRAM left behind after 20.
+
 - transcribe_cpp memory-maps its model and stays at 131 MB of host RAM in
   use with the model on the GPU (target 300 MB;
   [MCC-239](https://linear.app/mcclish-products/issue/MCC-239)). The engine

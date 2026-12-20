@@ -220,6 +220,22 @@ _HOST_PEAK_MIB: dict[tuple[str, str], int] = {
     ("vosk", "vosk-model-small-en-us-0.15"): 300,
 }
 _UNKNOWN_HOST_PEAK_MIB = 1500
+# transcribe_cpp on Vulkan (MCC-241), measured on the reference machine
+# (RX 9060 XT, Mint 27) in docs/transcribe-cpp-vulkan-spike.md and again in
+# MCC-239's benchmark row: Parakeet TDT 0.6B v2 Q8_0 holds 707 MiB of VRAM
+# in use and 770 MiB at peak, and the whole process peaks at 138-143 MB of
+# PSS (the weights are memory-mapped, MCC-239). The load requires the peak
+# plus a margin to be free; the CPU fallback is the onnx Parakeet model.
+_TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 770}
+_TCPP_HOST_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 150}
+_TCPP_VRAM_MARGIN_MIB = 128
+_TCPP_CPU_MODEL = {"parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2"}
+
+
+def tcpp_vram_need(model: str) -> int:
+    """Bytes of free VRAM a transcribe_cpp model needs before it loads:
+    its measured peak plus a margin."""
+    return (_TCPP_VRAM_PEAK_MIB.get(model, 1024) + _TCPP_VRAM_MARGIN_MIB) * 1024 * 1024
 # The ROCm/CUDA runtime's own host allocation on the first GPU decode
 # (MCC-207: ~650 MiB) plus slack.
 _GPU_RUNTIME_HOST_MIB = 700
@@ -231,6 +247,13 @@ def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
     them into RAM while loading; on the CPU its int8 copy is built from the
     float16 file."""
     mib = 1024 * 1024
+    if engine == "transcribe_cpp":
+        if on_gpu:
+            return (_TCPP_HOST_PEAK_MIB.get(model, 300) * mib,
+                    tcpp_vram_need(model))
+        cpu_model = _TCPP_CPU_MODEL.get(model, model)
+        return _HOST_PEAK_MIB.get(("parakeet", cpu_model),
+                                  _UNKNOWN_HOST_PEAK_MIB) * mib, 0
     if engine == "whisper":
         weights = _WHISPER_FP16_WEIGHTS_MIB.get(model, _UNKNOWN_MODEL_FP16_MIB)
         if on_gpu:
@@ -240,6 +263,21 @@ def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
         # process) from 330 MiB of float16 weights
         return int(weights * 1.3) * mib, 0
     return _HOST_PEAK_MIB.get((engine, model), _UNKNOWN_HOST_PEAK_MIB) * mib, 0
+
+
+def footprint_label(engine: str, model: str, on_gpu: bool) -> str:
+    """``~1.3 GB RAM`` or ``~150 MB RAM, ~0.9 GB VRAM``: model_footprint
+    as the tray's model menu shows it (MCC-241)."""
+    host, vram = model_footprint(engine, model, on_gpu)
+    text = f"~{_size(host)} RAM"
+    return f"{text}, ~{_size(vram)} VRAM" if vram else text
+
+
+def _size(nbytes: int) -> str:
+    mb = nbytes / 1_000_000
+    if mb < 1000:
+        return f"{max(10, round(mb, -1)):.0f} MB"
+    return f"{mb / 1000:.1f} GB"
 
 
 # CPU threads for Whisper's non-GPU work (VAD, feature extraction) when the
@@ -1406,7 +1444,8 @@ class TranscribeCppTranscriber(TranscriberBase):
             raise RuntimeError(f"transcribe.cpp is not installed ({exc}); run "
                                "./update.sh") from exc
         engine = tcpp_engine.Engine(path, n_threads=self.n_threads,
-                                    device_uuid=self.device_uuid)
+                                    device_uuid=self.device_uuid,
+                                    vram_need=tcpp_vram_need(self.model_name))
         try:
             engine.load()
         except BaseException:
@@ -1417,7 +1456,7 @@ class TranscribeCppTranscriber(TranscriberBase):
     @staticmethod
     def _gpu_failure(exc: BaseException, what: str) -> _Fallback:
         name = type(exc).__name__
-        reason = (str(exc) if name == "NoVulkanDevice"
+        reason = (str(exc) if getattr(exc, "plain_reason", False)
                   else f"{what} ({name}: {_first_line(exc)})")
         return _Fallback(reason, warn=True, retry=True)
 
@@ -1574,6 +1613,10 @@ class TranscribeCppTranscriber(TranscriberBase):
         try:
             engine = self._build_engine()
         except Exception as exc:  # noqa: BLE001 — stay on the working CPU model
+            if getattr(exc, "vram_shortfall", False):
+                # Another app still holds the VRAM: keep trying.
+                logger.debug("GPU retry: %s", _first_line(exc))
+                return False
             self.gpu_retry_pending = False
             self.fallback_reason = self._gpu_failure(exc, "GPU retry failed").reason
             logger.warning("%s; staying on the CPU until the model reloads. %s",

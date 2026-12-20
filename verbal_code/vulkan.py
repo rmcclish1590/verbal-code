@@ -36,6 +36,8 @@ _PROBE_TIMEOUT_S = 5.0
 #: The installed-version stamp (same file as gpu.STAMP_FILE; tests point
 #: this one at a scratch path).
 STAMP_FILE = gpu.STAMP_FILE
+#: Where free_vram reads the card's memory counters (tests point it away).
+SYSFS_ROOT = "/sys"
 STAMP_KEY = "vulkan_device"
 
 #: Debian packages the engine needs: the loader and Mesa's drivers (RADV).
@@ -183,6 +185,27 @@ def missing_packages(run: Runner | None = None) -> list[str]:
         return []
     return [p for p in REQUIRED_PACKAGES
             if "install ok installed" not in _dpkg_lines(p, "${Status}", run)]
+
+
+def free_vram(pci_address: str | None,
+              sysfs_root: str | None = None) -> int | None:
+    """Free VRAM on the card at ``pci_address`` (``0000:12:00.0``) from the
+    amdgpu driver's sysfs counters, the same figures gpu.free_vram reads
+    for Whisper (MCC-241). It counts every process's use, Ollama's
+    included. None when the address is unknown or the card isn't amdgpu."""
+    import os
+
+    if not pci_address:
+        return None
+    base = os.path.join(sysfs_root or SYSFS_ROOT, "bus/pci/devices", pci_address)
+    try:
+        with open(os.path.join(base, "mem_info_vram_total")) as f:
+            total = int(f.read().strip())
+        with open(os.path.join(base, "mem_info_vram_used")) as f:
+            used = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return max(total - used, 0)
 
 
 def stamp_device(stamp_file: str | None = None) -> str | None:

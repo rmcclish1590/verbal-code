@@ -825,6 +825,107 @@ def format_soak_table(results: list[ModelResult]) -> str:
     return "\n".join(out)
 
 
+DEFAULT_SWITCH_PAIR = (("transcribe_cpp", "parakeet-tdt-0.6b-v2"),
+                       ("parakeet", "nemo-parakeet-tdt-0.6b-v2"))
+
+
+@dataclass
+class SwitchSoakResult:
+    """--switch-soak (MCC-241): memory with no model loaded after one warm
+    round of both models (before) and after N more switches (after)."""
+
+    pair: tuple[tuple[str, str], ...]
+    switches: int
+    before_pss_mb: float | None = None
+    after_pss_mb: float | None = None
+    before_vram_mb: float | None = None
+    after_vram_mb: float | None = None
+    peak_pss_mb: float | None = None
+    error: str | None = None
+
+    def passed(self) -> bool:
+        """PSS growth under 5% and VRAM back to where it started."""
+        growth = soak_growth(self.before_pss_mb, self.after_pss_mb)
+        return (self.error is None and growth is not None and growth < 0.05
+                and (self.after_vram_mb or 0) <= (self.before_vram_mb or 0))
+
+
+def switch_soak(pair, n: int, clip: Clip, cpu_threads: int | None,
+                snapshot=None, create=None) -> SwitchSoakResult:
+    """Switch between the two models ``n`` times the way a tray switch to
+    or from transcribe_cpp does: unload the old model, load the new one,
+    then one dictation on it."""
+    from verbal_code.memstats import trim_heap
+
+    if create is None:
+        from verbal_code.transcriber import create_transcriber as create
+    result = SwitchSoakResult(tuple(pair), n)
+    sampler = MemorySampler(snapshot)
+    configs = [benchmark_config(engine, model,
+                                FIXED_DEVICE_ENGINES.get(engine, "cpu"),
+                                cpu_threads)
+               for engine, model in pair]
+    try:
+        with sampler:
+            def switch_to(i: int) -> None:
+                transcriber = create(configs[i % len(configs)])
+                transcriber.load_model()
+                transcriber.transcribe_batch(clip.audio)
+                transcriber.unload_model()
+                trim_heap()
+
+            for i in range(len(configs)):  # warm: first loads allocate once
+                switch_to(i)
+            before = _settle_snapshot(sampler)
+            for i in range(n):
+                switch_to(i)
+            after = _settle_snapshot(sampler)
+        result.before_pss_mb, result.after_pss_mb = _mb(before.pss), _mb(after.pss)
+        result.before_vram_mb = _mb(before.vram)
+        result.after_vram_mb = _mb(after.vram)
+    except Exception as exc:  # noqa: BLE001 — report and move on
+        result.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
+    result.peak_pss_mb = _mb(sampler.peak_pss)
+    return result
+
+
+def _switch_child(queue, pair, n, clip, cpu_threads) -> None:
+    logging.getLogger("verbal_code").setLevel(logging.WARNING)
+    from verbal_code.memstats import pin_mmap_threshold
+
+    pin_mmap_threshold()
+    queue.put(switch_soak(pair, n, clip, cpu_threads))
+
+
+def run_switch_soak(pair, n: int, clip: Clip,
+                    cpu_threads: int | None) -> SwitchSoakResult:
+    """switch_soak in a fresh process, like every benchmark row."""
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_switch_child,
+                       args=(queue, pair, n, clip, cpu_threads))
+    proc.start()
+    try:
+        result = queue.get()
+    except Exception as exc:  # noqa: BLE001
+        result = SwitchSoakResult(tuple(pair), n, error=f"no result: {exc}")
+    proc.join()
+    return result
+
+
+def format_switch_soak(r: SwitchSoakResult) -> str:
+    names = " <-> ".join(f"{engine} ({model})" for engine, model in r.pair)
+    if r.error:
+        return f"Switch soak {names}: {r.error}"
+    growth = soak_growth(r.before_pss_mb, r.after_pss_mb)
+    verdict = "pass" if r.passed() else "FAIL"
+    return (f"Switch soak, {r.switches} switches {names}, nothing loaded: "
+            f"PSS {_num(r.before_pss_mb)} -> {_num(r.after_pss_mb)} MB "
+            f"({'-' if growth is None else f'{growth:+.1%}'}), VRAM "
+            f"{_num(r.before_vram_mb)} -> {_num(r.after_vram_mb)} MB, peak PSS "
+            f"{_num(r.peak_pss_mb)} MB: {verdict}")
+
+
 def results_json(results: list[ModelResult], clips: list[Clip],
                  idle_gap: float | None = None,
                  set_scores: list | None = None) -> str:
@@ -1225,6 +1326,12 @@ def main(argv: list[str] | None = None) -> int:
              "idle PSS/VRAM before and after (memory-growth check)",
     )
     parser.add_argument(
+        "--switch-soak", type=int, default=0, metavar="N",
+        help="switch N times between transcribe_cpp and Parakeet on the CPU "
+             "(unload, load, one dictation on the first clip) and check that "
+             "PSS grows under 5%% and VRAM returns to its start, then exit",
+    )
+    parser.add_argument(
         "--app-idle-cpu", type=float, nargs="?", const=APP_IDLE_SECONDS,
         metavar="SECONDS",
         help="measure the running app's CPU use while idle (default "
@@ -1287,6 +1394,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give at least one --wav, or --record")
     else:
         clips = _load_clips(args)
+    if args.switch_soak:
+        print(f"Switching {args.switch_soak} times ...", flush=True)
+        soak = run_switch_soak(DEFAULT_SWITCH_PAIR, args.switch_soak, clips[0],
+                               args.cpu_threads)
+        print(format_switch_soak(soak))
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(dataclasses.asdict(soak), f, indent=2)
+        return 0 if soak.passed() else 1
     plan, results = _model_plan(args.engines, args.models, args.device)
     for r in results:
         if r.device == "cuda" and r.error:

@@ -835,3 +835,49 @@ class TestDictationSet:
         empty.mkdir()
         with pytest.raises(SystemExit):
             bench.main(["--set-dir", str(empty)])
+
+
+class TestSwitchSoak:
+    """--switch-soak N (MCC-241): unload, load, one dictation, N times."""
+
+    class _Model:
+        def __init__(self, config, log):
+            self.engine, self.log = config["stt"]["engine"], log
+
+        def load_model(self):
+            self.log.append(f"load {self.engine}")
+
+        def transcribe_batch(self, audio):
+            self.log.append(f"run {self.engine}")
+            return ""
+
+        def unload_model(self):
+            self.log.append(f"unload {self.engine}")
+
+    def _run(self, pss_after, vram_after=6):
+        log: list[str] = []
+
+        def snap():
+            # Memory follows the work done: the sampler reads at any time.
+            done = sum(entry.startswith("unload") for entry in log)
+            if done < 2 + 4:
+                return _Snap(138 * bench.MiB, 6 * bench.MiB)
+            return _Snap(pss_after * bench.MiB, vram_after * bench.MiB)
+
+        result = bench.switch_soak(bench.DEFAULT_SWITCH_PAIR, 4, _clip(), None,
+                                   snapshot=snap,
+                                   create=lambda c: self._Model(c, log))
+        return result, log
+
+    def test_alternates_and_unloads_before_each_load(self):
+        result, log = self._run(140)
+        engines = [entry.split()[1] for entry in log if entry.startswith("load")]
+        assert engines == ["transcribe_cpp", "parakeet"] * 3  # warm + 4
+        assert all(log[i].startswith("unload") for i in range(2, len(log), 3))
+        assert result.switches == 4 and result.passed()
+        assert "pass" in bench.format_switch_soak(result)
+
+    def test_fails_on_growth_or_vram_left_behind(self):
+        assert not self._run(150)[0].passed()  # +8.7%
+        assert not self._run(140, vram_after=700)[0].passed()
+        assert "FAIL" in bench.format_switch_soak(self._run(150)[0])
