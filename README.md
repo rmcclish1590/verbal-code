@@ -969,6 +969,49 @@ What it shows:
   `large-v3-turbo` unloaded, 343 MiB of VRAM stays allocated to the HIP
   context and the runtime stays mapped.
 
+### Personal dictation set
+
+The two benchmark clips score 0% WER on almost every engine, so they can't
+tell good engines apart. The personal set (MCC-226) is 50 utterances in your
+own voice, through your own microphone: code and terminal talk, prose,
+punctuation commands, dictionary terms, and email addresses and URLs, each
+2–25 s long. The prompts are committed in `scripts/dictation_prompts.json`.
+Each one has what to read aloud (`say`, spoken commands included) and the
+text Verbal Code should type (`expect`).
+
+```bash
+$VENV/python scripts/benchmark_cpu.py --record-set     # record, or resume
+$VENV/python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
+    --engines parakeet,whisper --device cpu,cuda    # score engines on it
+```
+
+`--record-set [DIR]` shows each prompt and records it from the microphone in
+`audio.device` of your config, at 16 kHz mono. You can play a take back and
+redo it before keeping it. Too-short, silent and clipped takes get a warning.
+`q`, or Ctrl-C, stops and keeps what is saved, and the next run starts at the
+first missing prompt. The recordings go to
+`~/.local/share/verbal-code-dictation-set/` by default, one `<id>.wav` and
+`<id>.txt` per prompt. That's outside the repository (a `dictation-set/`
+directory inside it is git-ignored) and outside the app's own data, so
+`uninstall.sh` and `update.sh` leave it alone. Nothing is uploaded.
+
+`--set-dir DIR` transcribes every recording once with each selected engine,
+then reports pooled WER (errors over all reference words) twice:
+
+- **raw WER**: the engine's output against what was read aloud;
+- **typed WER**: the output after Verbal Code's own text processing
+  (dictionary, address rules, punctuation commands, from your config, read
+  only) against the expected text.
+
+Both compare words the way the benchmark's WER column does (case and
+punctuation ignored), and also spell digits out on both sides, so "30
+seconds" matches "thirty seconds".
+
+Then it lists, per engine, every utterance typed wrong: a word error, or an
+expected address not typed exactly. WER can't see the second kind, because
+`doe@example.com` and `jane.doe@example.com` normalise to the same words.
+Prompts not yet recorded are left out, and the report says how many.
+
 ## Requirements
 
 - Linux Mint 22 or 27 (see [Supported platforms](#supported-platforms)), or

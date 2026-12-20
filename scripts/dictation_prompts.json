@@ -1,0 +1,305 @@
+{
+ "about": "Personal dictation test set (MCC-226). Read each 'say' aloud exactly as written, including the spoken commands ('period', 'comma', 'new line', 'dot', 'at'). 'expect' is the text Verbal Code should type. Contains nothing private: addresses use example domains, and dictionary terms are generic.",
+ "prompts": [
+  {
+   "id": "01",
+   "category": "code",
+   "say": "run git status",
+   "expect": "Run git status"
+  },
+  {
+   "id": "02",
+   "category": "code",
+   "say": "check out a new branch called fix login timeout",
+   "expect": "Check out a new branch called fix login timeout"
+  },
+  {
+   "id": "03",
+   "category": "code",
+   "say": "the function returns none when the config file is missing period",
+   "expect": "The function returns none when the config file is missing."
+  },
+  {
+   "id": "04",
+   "category": "code",
+   "say": "rename the variable user count to active users and update the unit tests period",
+   "expect": "Rename the variable user count to active users and update the unit tests."
+  },
+  {
+   "id": "05",
+   "category": "code",
+   "say": "pip install requests and then run pytest with the verbose flag period",
+   "expect": "Pip install requests and then run pytest with the verbose flag."
+  },
+  {
+   "id": "06",
+   "category": "code",
+   "say": "the docker container keeps restarting because the health check times out after thirty seconds period",
+   "expect": "The docker container keeps restarting because the health check times out after thirty seconds."
+  },
+  {
+   "id": "07",
+   "category": "code",
+   "say": "open the readme and add a section about environment variables period",
+   "expect": "Open the readme and add a section about environment variables."
+  },
+  {
+   "id": "08",
+   "category": "code",
+   "say": "we should cache the response in redis comma with a time to live of five minutes period",
+   "expect": "We should cache the response in redis, with a time to live of five minutes."
+  },
+  {
+   "id": "09",
+   "category": "code",
+   "say": "the pull request is blocked on a failing lint check comma so fix the import order first period",
+   "expect": "The pull request is blocked on a failing lint check, so fix the import order first."
+  },
+  {
+   "id": "10",
+   "category": "code",
+   "say": "sudo apt update and then reboot the machine period",
+   "expect": "Sudo apt update and then reboot the machine."
+  },
+  {
+   "id": "11",
+   "category": "code",
+   "say": "the stack trace points to a null pointer in the request handler period",
+   "expect": "The stack trace points to a null pointer in the request handler."
+  },
+  {
+   "id": "12",
+   "category": "code",
+   "say": "refactor the payment service so that every external call goes through one client class comma with retries and a timeout period then write a test that fakes the network comma checks that a failed call is retried three times comma and makes sure the error reaches the caller period",
+   "expect": "Refactor the payment service so that every external call goes through one client class, with retries and a timeout. Then write a test that fakes the network, checks that a failed call is retried three times, and makes sure the error reaches the caller."
+  },
+  {
+   "id": "13",
+   "category": "prose",
+   "say": "thanks for the update period",
+   "expect": "Thanks for the update."
+  },
+  {
+   "id": "14",
+   "category": "prose",
+   "say": "I will be about ten minutes late to the meeting this morning period",
+   "expect": "I will be about ten minutes late to the meeting this morning."
+  },
+  {
+   "id": "15",
+   "category": "prose",
+   "say": "can you send me the slides from yesterday question mark",
+   "expect": "Can you send me the slides from yesterday?"
+  },
+  {
+   "id": "16",
+   "category": "prose",
+   "say": "the weather was perfect for a walk along the river after dinner period",
+   "expect": "The weather was perfect for a walk along the river after dinner."
+  },
+  {
+   "id": "17",
+   "category": "prose",
+   "say": "please remind me to call the dentist on Tuesday afternoon period",
+   "expect": "Please remind me to call the dentist on Tuesday afternoon."
+  },
+  {
+   "id": "18",
+   "category": "prose",
+   "say": "I think we should move the launch to next month comma because the documentation still needs work period",
+   "expect": "I think we should move the launch to next month, because the documentation still needs work."
+  },
+  {
+   "id": "19",
+   "category": "prose",
+   "say": "happy birthday exclamation point I hope you have a wonderful day period",
+   "expect": "Happy birthday! I hope you have a wonderful day."
+  },
+  {
+   "id": "20",
+   "category": "prose",
+   "say": "the kids finished their homework early comma so we watched a movie together period",
+   "expect": "The kids finished their homework early, so we watched a movie together."
+  },
+  {
+   "id": "21",
+   "category": "prose",
+   "say": "last weekend we drove up to the mountains comma rented a small cabin by the lake comma and spent most of the time hiking period new paragraph the trail to the waterfall was steeper than we expected comma but the view from the top was worth every step period",
+   "expect": "Last weekend we drove up to the mountains, rented a small cabin by the lake, and spent most of the time hiking.\n\nThe trail to the waterfall was steeper than we expected, but the view from the top was worth every step."
+  },
+  {
+   "id": "22",
+   "category": "prose",
+   "say": "let me know if Thursday works for you comma otherwise Friday is fine too period",
+   "expect": "Let me know if Thursday works for you, otherwise Friday is fine too."
+  },
+  {
+   "id": "23",
+   "category": "prose",
+   "say": "the store closes at nine on weekdays and at six on Sundays period",
+   "expect": "The store closes at nine on weekdays and at six on Sundays."
+  },
+  {
+   "id": "24",
+   "category": "prose",
+   "say": "I have attached the signed contract and the invoice for March period",
+   "expect": "I have attached the signed contract and the invoice for March."
+  },
+  {
+   "id": "25",
+   "category": "punctuation",
+   "say": "first item new line second item new line third item",
+   "expect": "First item\nSecond item\nThird item"
+  },
+  {
+   "id": "26",
+   "category": "punctuation",
+   "say": "are you coming tonight question mark",
+   "expect": "Are you coming tonight?"
+  },
+  {
+   "id": "27",
+   "category": "punctuation",
+   "say": "wait semicolon I need to check something first period",
+   "expect": "Wait; I need to check something first."
+  },
+  {
+   "id": "28",
+   "category": "punctuation",
+   "say": "the options are colon red comma green comma or blue period",
+   "expect": "The options are: red, green, or blue."
+  },
+  {
+   "id": "29",
+   "category": "punctuation",
+   "say": "well ellipsis I am not sure about that period",
+   "expect": "Well... I am not sure about that."
+  },
+  {
+   "id": "30",
+   "category": "punctuation",
+   "say": "dear team comma new paragraph here is the summary of this week period",
+   "expect": "Dear team,\n\nHere is the summary of this week."
+  },
+  {
+   "id": "31",
+   "category": "punctuation",
+   "say": "stop exclamation mark that is the wrong file period",
+   "expect": "Stop! That is the wrong file."
+  },
+  {
+   "id": "32",
+   "category": "punctuation",
+   "say": "the answer is yes full stop",
+   "expect": "The answer is yes."
+  },
+  {
+   "id": "33",
+   "category": "dictionary",
+   "say": "ask Claude to review the pull request period",
+   "expect": "Ask Claude to review the pull request."
+  },
+  {
+   "id": "34",
+   "category": "dictionary",
+   "say": "Claude Code fixed the failing test in under a minute period",
+   "expect": "Claude Code fixed the failing test in under a minute."
+  },
+  {
+   "id": "35",
+   "category": "dictionary",
+   "say": "open Chrome and clear the cache period",
+   "expect": "Open Chrome and clear the cache."
+  },
+  {
+   "id": "36",
+   "category": "dictionary",
+   "say": "the model runs on the GPU when there is enough free memory period",
+   "expect": "The model runs on the GPU when there is enough free memory."
+  },
+  {
+   "id": "37",
+   "category": "dictionary",
+   "say": "Kokoro is the text to speech model we tried last month period",
+   "expect": "Kokoro is the text to speech model we tried last month."
+  },
+  {
+   "id": "38",
+   "category": "dictionary",
+   "say": "use Claude Code to update the Kokoro voices and test them in Chrome period",
+   "expect": "Use Claude Code to update the Kokoro voices and test them in Chrome."
+  },
+  {
+   "id": "39",
+   "category": "address",
+   "say": "send it to jane dot doe at example dot com period",
+   "expect": "Send it to jane.doe@example.com."
+  },
+  {
+   "id": "40",
+   "category": "address",
+   "say": "my work address is support at example dot org period",
+   "expect": "My work address is support@example.org."
+  },
+  {
+   "id": "41",
+   "category": "address",
+   "say": "the docs are at docs dot python dot org period",
+   "expect": "The docs are at docs.python.org."
+  },
+  {
+   "id": "42",
+   "category": "address",
+   "say": "begin address w w w dot example dot com slash pricing finish address",
+   "expect": "www.example.com/pricing"
+  },
+  {
+   "id": "43",
+   "category": "address",
+   "say": "go to github dot com and star the project period",
+   "expect": "Go to github.com and star the project."
+  },
+  {
+   "id": "44",
+   "category": "address",
+   "say": "email alex underscore smith at example dot net comma then copy me period",
+   "expect": "Email alex_smith@example.net, then copy me."
+  },
+  {
+   "id": "45",
+   "category": "address",
+   "say": "the build log is at example dot com slash builds slash latest period",
+   "expect": "The build log is at example.com/builds/latest."
+  },
+  {
+   "id": "46",
+   "category": "address",
+   "say": "reply to team dash lead at example dot org period",
+   "expect": "Reply to team-lead@example.org."
+  },
+  {
+   "id": "47",
+   "category": "long",
+   "say": "here is the plan for tomorrow colon new line first comma finish the release notes and send them to info at example dot com period new line second comma check that the install script works on a clean machine period new line third comma book a room for the review on Thursday afternoon period",
+   "expect": "Here is the plan for tomorrow:\nFirst, finish the release notes and send them to info@example.com.\nSecond, check that the install script works on a clean machine.\nThird, book a room for the review on Thursday afternoon."
+  },
+  {
+   "id": "48",
+   "category": "long",
+   "say": "the new laptop is much faster than the old one comma especially when compiling the project comma but the fan gets loud under load and the battery drains in about four hours period",
+   "expect": "The new laptop is much faster than the old one, especially when compiling the project, but the fan gets loud under load and the battery drains in about four hours."
+  },
+  {
+   "id": "49",
+   "category": "long",
+   "say": "in the settings file comma set the log level to debug comma restart the service comma and then tail the log while you reproduce the error period if it still fails comma send me the last fifty lines period",
+   "expect": "In the settings file, set the log level to debug, restart the service, and then tail the log while you reproduce the error. If it still fails, send me the last fifty lines."
+  },
+  {
+   "id": "50",
+   "category": "prose",
+   "say": "sounds good to me",
+   "expect": "Sounds good to me"
+  }
+ ]
+}
