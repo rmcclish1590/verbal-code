@@ -14,7 +14,7 @@ below as MCC-NN).
 
 - `docs/transcribe-cpp-vulkan-spike.md`: Parakeet TDT 0.6B v2 and Granite
   Speech 5.0 TurboCTC measured on an RX 9060 XT through transcribe.cpp and
-  Vulkan, with the Gate 0 recommendation
+  Vulkan, with the Gate 0 decision: go, Parakeet on Vulkan
   ([MCC-227](https://linear.app/mcclish-products/issue/MCC-227),
   [MCC-228](https://linear.app/mcclish-products/issue/MCC-228),
   [MCC-229](https://linear.app/mcclish-products/issue/MCC-229)). Parakeet

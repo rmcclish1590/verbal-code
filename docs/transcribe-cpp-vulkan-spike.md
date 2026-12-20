@@ -1,7 +1,7 @@
 # Spike: transcribe.cpp on the RX 9060 XT through Vulkan (MCC-227, MCC-228, MCC-229)
 
-**Decision (2026-12-20): recommended go, awaiting Ryan's confirmation in
-MCC-229. Default model: Parakeet TDT 0.6B v2 Q8_0 on Vulkan.** All four go
+**Decision (2026-12-20): go. Default model: Parakeet TDT 0.6B v2 Q8_0 on
+Vulkan, with a 60 s idle timeout.** Ryan confirmed it in MCC-229. All four go
 rules pass. On Ryan's recorded set (MCC-226), Parakeet on Vulkan types 3.2% of
 words wrong, against 4.7% for Parakeet on the CPU. Granite Speech 5.0
 TurboCTC is faster, but it writes no punctuation or capitals and is the least
@@ -121,34 +121,34 @@ behind the dictation itself; a 3.8 s utterance outlasts even the cold load.
 - Pin transcribe-cpp 0.6.0, transcribe-cpp-native 0.6.0 and the GGUF by
   SHA-256 (values in the Setup section below).
 
-### Phase 1 issues (draft, for approval)
+### Phase 1 issues
 
-Listed in MCC-229 for Ryan to approve. None is created yet. Mint 27 and
-English only.
+Ryan approved all eleven on 2026-12-20, and they're created in Linear. Mint 27
+and English only. Each line gives the PRD requirement and its Linear issue.
 
-1. **E1** A `transcribe_cpp` engine behind `TranscriberBase`: batch dictation
+1. **E1, MCC-231:** A `transcribe_cpp` engine behind `TranscriberBase`: batch dictation
    on Vulkan, selectable in config and the tray, passes the engine contract
    tests, 0% WER on both clips. It pins the wheels by hash and uses
    `n_threads=2`.
-2. **E2** Explicit Vulkan device, stored by UUID in the install stamp. The
+2. **E2, MCC-232:** Explicit Vulkan device, stored by UUID in the install stamp. The
    discrete card wins when there are two; `--doctor` names the device.
-3. **E3** CPU fallback to Parakeet on onnx when no Vulkan device works, with a
+3. **E3, MCC-233:** CPU fallback to Parakeet on onnx when no Vulkan device works, with a
    notification and "on CPU" in the tray. `gpu_required: true` still stops.
-4. **E4** Driver workarounds applied from a known-bad table (empty for gfx1200
+4. **E4, MCC-234:** Driver workarounds applied from a known-bad table (empty for gfx1200
    on Mesa 26.2.4). `--doctor` prints every ggml variable in effect.
-5. **P1** Inference in a worker process. The daemon never imports the engine;
+5. **P1, MCC-235:** Inference in a worker process. The daemon never imports the engine;
    a killed worker shows the error state and the next dictation works.
-6. **P2** Idle release on by default at 60 s, ending the worker: 80 MB or less
+6. **P2, MCC-236:** Idle release on by default at 60 s, ending the worker: 80 MB or less
    and 0 MiB VRAM afterwards, with no lost audio on the next dictation.
-7. **P3** Load the model while the user speaks: a 3.8 s dictation from the
+7. **P3, MCC-237:** Load the model while the user speaks: a 3.8 s dictation from the
    released state is at most 300 ms slower than a warm one.
-8. **P4** Shader warm-up at install and after Mesa updates, plus a warm-up run
+8. **P4, MCC-238:** Shader warm-up at install and after Mesa updates, plus a warm-up run
    after each load, so the first dictation meets the latency target.
-9. **P5** Memory-mapped weights: host RAM 300 MB or less with the model on the
+9. **P5, MCC-239:** Memory-mapped weights: host RAM 300 MB or less with the model on the
    GPU.
-10. **M2** Allow-listed GGUF downloads, size and SHA-256 checked before first
+10. **M2, MCC-230:** Allow-listed GGUF downloads, size and SHA-256 checked before first
     load; a mismatch is reported and the file isn't used.
-11. **O3** "Memory …" log lines for the daemon and the worker separately.
+11. **O3, MCC-240:** "Memory …" log lines for the daemon and the worker separately.
 
 ## Parakeet TDT 0.6B v2 (MCC-227)
 

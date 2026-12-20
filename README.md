@@ -344,7 +344,8 @@ isn't in the app yet. On an RX 9060 XT it returned dictations in 54 / 116 ms
 with 136 MB of RAM and 707 MiB of VRAM. Whisper on ROCm took 378 / 497 ms,
 1,102 MB and 2,752 MiB. See
 [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
-for the measurements and the Gate 0 recommendation (MCC-227…229).
+for the measurements and the Gate 0 decision (MCC-227…229): go, with
+Parakeet on Vulkan as the next default (Phase 1, MCC-230…240).
 
 **Supported hardware**
 
