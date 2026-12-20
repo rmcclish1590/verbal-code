@@ -39,6 +39,8 @@ class FakeTc:
         self.concurrent = 0
         self.max_concurrent = 0
         self.text = "Hello from the GPU."
+        self.fail_load: Exception | None = None
+        self.fail_transcribe: Exception | None = None
         fake = self
 
         class Session:
@@ -47,6 +49,9 @@ class FakeTc:
 
             def run(self, pcm):
                 assert pcm.dtype == np.float32 and pcm.flags["C_CONTIGUOUS"]
+                warmup = not pcm.any()
+                if fake.fail_transcribe is not None and not warmup:
+                    raise fake.fail_transcribe
                 fake.concurrent += 1
                 fake.max_concurrent = max(fake.max_concurrent, fake.concurrent)
                 try:
@@ -60,6 +65,8 @@ class FakeTc:
 
         class Model:
             def __init__(self, path, *, backend, device):
+                if fake.fail_load is not None:
+                    raise fake.fail_load
                 fake.loaded.append((path, backend, device))
                 self.device = types.SimpleNamespace(
                     kind=fake.load_kind, description=device.description,
@@ -99,6 +106,39 @@ def fake_tc(monkeypatch):
     monkeypatch.delitem(sys.modules, "verbal_code.tcpp_engine", raising=False)
     monkeypatch.delattr(verbal_code, "tcpp_engine", raising=False)
     return fake
+
+
+class FakeCpuParakeet:
+    """The onnx Parakeet engine the CPU fallback loads (MCC-233)."""
+
+    instances: list[FakeCpuParakeet] = []
+
+    def __init__(self, model_name, cpu_threads=None, sample_rate=16000):
+        self.model_name = model_name
+        self.cpu_threads = cpu_threads
+        self.loaded = False
+        self.unloaded = False
+        self.audio: list[int] = []
+        FakeCpuParakeet.instances.append(self)
+
+    def load_model(self):
+        self.loaded = True
+
+    def transcribe_batch(self, audio):
+        self.audio.append(len(audio))
+        return "Hello from the CPU."
+
+    def unload_model(self):
+        self.unloaded = True
+
+
+@pytest.fixture(autouse=True)
+def fake_cpu(monkeypatch):
+    import verbal_code.transcriber as transcriber_module
+
+    FakeCpuParakeet.instances = []
+    monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", FakeCpuParakeet)
+    return FakeCpuParakeet.instances
 
 
 @pytest.fixture
@@ -152,32 +192,34 @@ class TestLoad:
         _transcriber().load_model()
         assert fake_tc.loaded[0][2].device_uuid == "igpu-uuid"
 
-    def test_a_recorded_device_that_is_gone_is_named(self, fake_tc, model_file):
+    def test_a_recorded_device_that_is_gone_falls_back_naming_it(
+            self, fake_tc, model_file, fake_cpu):
         from verbal_code import vulkan
-        from verbal_code.tcpp_engine import NoVulkanDevice
 
         with open(vulkan.STAMP_FILE, "w") as f:
             f.write("vulkan_device=00000000-0300-0000-0000-000000000000\n")
-        with pytest.raises(NoVulkanDevice, match="Vulkan device 00000000-0300-"
-                                                 "0000-0000-000000000000 not found"):
-            _transcriber().load_model()
+        t = _transcriber()
+        t.load_model()
         assert fake_tc.loaded == []
+        assert t.device == "cpu" and fake_cpu[0].loaded
+        assert t.fallback_reason == (
+            "Vulkan device 00000000-0300-0000-0000-000000000000 not found")
 
-    def test_no_vulkan_gpu_fails_clearly(self, fake_tc, model_file):
+    def test_no_vulkan_gpu_falls_back(self, fake_tc, model_file, fake_cpu):
         fake_tc.devices = [FakeTc.device("cpu", "cpu", "CPU")]
-        from verbal_code.tcpp_engine import NoVulkanDevice
-
-        with pytest.raises(NoVulkanDevice, match="no Vulkan GPU"):
-            _transcriber().load_model()
+        t = _transcriber()
+        t.load_model()
         assert fake_tc.loaded == []
+        assert t.device == "cpu" and t.fallback_reason.startswith("no Vulkan GPU")
+        assert fake_cpu[0].model_name == "nemo-parakeet-tdt-0.6b-v2"
 
-    def test_a_model_that_lands_off_vulkan_is_refused(self, fake_tc, model_file):
+    def test_a_model_that_lands_off_vulkan_falls_back(
+            self, fake_tc, model_file, fake_cpu):
         fake_tc.load_kind = "cpu"
-        from verbal_code.tcpp_engine import NoVulkanDevice
-
-        with pytest.raises(NoVulkanDevice, match="not Vulkan"):
-            _transcriber().load_model()
+        t = _transcriber()
+        t.load_model()
         assert fake_tc.closed == ["model"]
+        assert t.device == "cpu" and "not Vulkan" in t.fallback_reason
 
     def test_a_file_that_fails_its_check_is_never_loaded(
             self, fake_tc, model_file):
@@ -365,3 +407,181 @@ class TestAppIntegration:
         assert AVAILABLE_MODELS["transcribe_cpp"] == ["parakeet-tdt-0.6b-v2"]
         assert "transcribe_cpp" in gpu.GPU_CAPABLE_ENGINES
         assert set(AVAILABLE_MODELS["transcribe_cpp"]) <= set(gguf_models.GGUF_MODELS)
+
+
+class TestCpuFallback:
+    """MCC-233: Whisper's fallback pattern, on the onnx Parakeet engine."""
+
+    def test_a_failed_load_falls_back_and_asks_for_one_notice(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.fail_load = RuntimeError("vk::DeviceLostError\ndetails")
+        t = _transcriber(cpu_threads=4)
+        t.load_model()
+        assert t.device == "cpu" and t.compute_type == "int8"
+        assert t.fallback_reason == ("GPU load failed (RuntimeError: "
+                                     "vk::DeviceLostError)")
+        assert t.fallback_notify and t.gpu_retry_pending
+        assert fake_cpu[0].cpu_threads == 4
+        assert t.transcribe_batch(np.zeros(16000, np.float32)) == \
+            "Hello from the CPU."
+        # Unloaded and reloaded for the same cause: no second notice.
+        t.fallback_notify = False  # the app consumed it
+        t.unload_model()
+        t.load_model()
+        assert not t.fallback_notify
+
+    def test_a_failure_mid_dictation_retries_the_same_audio_on_the_cpu(
+            self, fake_tc, model_file, fake_cpu):
+        t = _transcriber()
+        t.load_model()
+        assert t.device == "vulkan"
+        fake_tc.fail_transcribe = RuntimeError("ggml_vulkan: device lost")
+        audio = np.ones(24000, np.float32)
+        assert t.transcribe_batch(audio) == "Hello from the CPU."
+        assert fake_cpu[0].audio == [24000]
+        assert t.device == "cpu" and t.fallback_notify
+        assert "GPU transcription failed" in t.fallback_reason
+        assert fake_tc.closed == ["session", "model"]
+
+    def test_gpu_required_raises_and_loads_nothing(
+            self, fake_tc, model_file, fake_cpu):
+        from verbal_code.transcriber import GpuRequiredError
+
+        fake_tc.fail_load = RuntimeError("no device")
+        t = _transcriber(transcribe_cpp={"gpu_required": True})
+        with pytest.raises(GpuRequiredError, match="no device"):
+            t.load_model()
+        assert fake_cpu == []
+        # Mid-dictation too: nothing on the CPU.
+        fake_tc.fail_load = None
+        t.load_model()
+        fake_tc.fail_transcribe = RuntimeError("device lost")
+        with pytest.raises(GpuRequiredError):
+            t.transcribe_batch(np.ones(16000, np.float32))
+        assert fake_cpu == []
+        # The next dictation tries the GPU again.
+        fake_tc.fail_transcribe = None
+        assert t.transcribe_batch(np.ones(16000, np.float32)) == \
+            "Hello from the GPU."
+
+    def test_device_cpu_runs_onnx_without_a_notice(
+            self, fake_tc, model_file, fake_cpu):
+        t = _transcriber(transcribe_cpp={"device": "cpu"})
+        t.load_model()
+        assert t.device == "cpu" and fake_tc.loaded == []
+        assert not t.fallback_notify and t.fallback_reason is None
+
+    def test_retry_moves_back_and_frees_the_cpu_model(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.fail_load = RuntimeError("busy")
+        t = _transcriber()
+        t.load_model()
+        fake_tc.fail_load = None
+        assert t.retry_gpu()
+        assert t.device == "vulkan" and t.fallback_reason is None
+        assert not t.gpu_retry_pending and fake_cpu[0].unloaded
+        assert t.transcribe_batch(np.ones(16000, np.float32)) == \
+            "Hello from the GPU."
+
+    def test_a_failed_retry_stays_on_the_cpu_and_stops_retrying(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.fail_load = RuntimeError("busy")
+        t = _transcriber()
+        t.load_model()
+        assert not t.retry_gpu()
+        assert t.device == "cpu" and not t.gpu_retry_pending
+        assert "GPU retry failed" in t.fallback_reason
+        assert not fake_cpu[0].unloaded
+        assert not t.retry_gpu()  # no more attempts
+
+    def test_retry_swaps_only_when_the_cpu_model_is_still_loaded(
+            self, fake_tc, model_file, fake_cpu, monkeypatch):
+        fake_tc.fail_load = RuntimeError("busy")
+        t = _transcriber()
+        t.load_model()
+        fake_tc.fail_load = None
+        build = t._build_engine
+
+        def unload_meanwhile():
+            engine = build()
+            t.unload_model()  # e.g. an idle release while the GPU model built
+            return engine
+
+        monkeypatch.setattr(t, "_build_engine", unload_meanwhile)
+        assert not t.retry_gpu()
+        assert t._engine is None and "model" in fake_tc.closed
+
+    def test_device_validation(self):
+        from verbal_code.app import _assert_tcpp_device
+
+        _assert_tcpp_device({"stt": {"transcribe_cpp": {"device": "cpu"}}})
+        for bad in ({"device": "vulkan"}, {"gpu_required": "yes"},
+                    {"device": "cpu", "gpu_required": True}):
+            with pytest.raises(SystemExit):
+                _assert_tcpp_device({"stt": {"transcribe_cpp": bad}})
+
+
+class TestAppFallback:
+    """The app's side (MCC-233): the tray and one notice per move."""
+
+    def _app(self, transcriber):
+        from tests.test_app_dictation import _make_app, _speech
+
+        app = _make_app(_speech(), transcriber)
+        app._gpu_retry_lock = threading.Lock()
+        return app, _speech
+
+    def test_mid_dictation_failure_types_the_text_and_notifies_per_move(
+            self, fake_tc, model_file, fake_cpu):
+        from tests.test_app_dictation import _FakeCapture
+
+        t = _transcriber()
+        t.load_model()
+        fake_tc.fail_transcribe = RuntimeError("device lost")
+        app, speech = self._app(t)
+        # The retry runs on the dictation thread here, not a new one.
+        app._schedule_gpu_retry = lambda: (
+            t.gpu_retry_pending and app._retry_gpu())
+
+        def dictate():
+            app.capture = _FakeCapture(speech())
+            app._recording = True
+            app._on_dictation_stop()
+            return [n for n in app.tray.notifications if "running on the CPU" in n]
+
+        assert dictate() == ["Parakeet is running on the CPU: GPU transcription "
+                             "failed (RuntimeError: device lost) (run "
+                             "verbal-code --doctor)"]
+        assert app.injector.injected == ["Hello from the CPU. "]
+        # The retry after it loaded the GPU model again (it loads fine)...
+        assert t.device == "vulkan"
+        assert app.tray.notifications[-1] == "Parakeet is back on the GPU"
+        # ...which fails again: a second move, a second notice, and no more
+        # retries until the model reloads.
+        assert len(dictate()) == 2
+        assert t.device == "cpu" and not t.gpu_retry_pending
+        assert app.tray.device == "CPU"
+        assert len(dictate()) == 2  # staying on the CPU: no new notice
+        assert app.injector.injected[-1] == "Hello from the CPU. "
+
+    def test_retry_after_a_dictation_moves_back_to_the_gpu(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.fail_load = RuntimeError("busy")
+        t = _transcriber()
+        t.load_model()
+        fake_tc.fail_load = None
+        app, _ = self._app(t)
+        app._recording = app._processing = False
+        app._retry_gpu()
+        assert t.device == "vulkan" and app.tray.device == "GPU"
+        assert app.tray.notifications[-1] == "Parakeet is back on the GPU"
+
+    def test_gpu_required_leaves_the_error_state(
+            self, fake_tc, model_file, fake_cpu):
+        t = _transcriber(transcribe_cpp={"gpu_required": True})
+        fake_tc.fail_transcribe = RuntimeError("device lost")
+        app, _ = self._app(t)
+        app._on_dictation_stop()
+        assert app.injector.injected == []
+        assert app.tray.states[-1] == "error" and app.tray.device == "none"
+        assert "GPU required but unavailable" in app.tray.notifications[-1]

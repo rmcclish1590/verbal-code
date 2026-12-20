@@ -189,6 +189,8 @@ stt:
   transcribe_cpp:
     model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
     n_threads: 2             # CPU threads per transcription (1-64)
+    device: "auto"           # auto|cpu: cpu = the same model on the CPU (onnx)
+    gpu_required: false      # true = an error instead of the CPU fallback
 ```
 
 `streaming_enabled` runs incremental transcription while you hold the hotkey.
@@ -223,8 +225,13 @@ default: streaming costs continuous inference during recording.
   Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
   The same model as the parakeet engine, about four times faster and with a
   seventh of the RAM (see [GPU acceleration](#gpu-acceleration)). Batch on
-  release. Needs a Vulkan GPU driver (Mesa's RADV on AMD); without one the
-  model fails to load with that reason. The installer offers it as option 8
+  release. Needs a Vulkan GPU driver (Mesa's RADV on AMD). When the GPU
+  can't be used (no device, a failed load, a failure in the middle of a
+  dictation), it switches to the same Parakeet model on the CPU (the
+  parakeet engine), retries the dictation there so no text is lost, shows
+  one notification with the reason, and tries the GPU again after later
+  dictations. The tray then says "on CPU". `gpu_required: true` turns the
+  fallback into an error instead, as for Whisper. The installer offers it as option 8
   and installs its two wheels by pinned SHA-256; the 730 MB model file is
   downloaded into `~/.cache/verbal-code/gguf/` and checked (size and
   SHA-256) before its first load.
