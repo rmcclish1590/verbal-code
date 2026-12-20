@@ -402,20 +402,31 @@ Vosk run on the CPU. `./install.sh` detects the GPU and sets it up; there is
 nothing to choose. Without a usable GPU everything works exactly as on CPU.
 
 **Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
-with `scripts/benchmark_cpu.py` on the reference machine (Ryzen 5 5600G,
-RX 9060 XT, Mint 27), 3.8 s / 15 s clips, both at 0% WER:
+with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
+5600G, RX 9060 XT, Mint 27) on 2026-12-20 (MCC-243), 3.8 s / 15.3 s clips
+([Benchmarking](#benchmarking) explains the columns):
 
-| Engine | Latency | CPU s per dictation | Host RAM in use | Peak VRAM |
+| Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
+| parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
+| whisper `large-v3-turbo` | cuda float16 | 2.4 | 371 / 503 | 1.38 / 1.60 | 284* / 373* | 1841 | 393 | 1103 | 2752 | 2838 | 0% / 0% |
+
+On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
+
+| Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
-| transcribe_cpp, Parakeet v2 on Vulkan | 57 / 119 ms | 0.08 / 0.19 | 141 MB | 770 MiB |
-| parakeet, Parakeet v2 on the CPU | 174 / 446 ms | 1.48 / 3.18 | 947 MB | 0 |
-| whisper, large-v3-turbo on ROCm | 378 / 497 ms | | 1,102 MB | 2,752 MiB |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 7.0% | 3.2% | 14 of 50 |
+| parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 6.6% | 4.7% | 15 of 50 |
+| whisper `large-v3-turbo` | cuda float16 | 8.0% | 2.9% | 13 of 50 |
 
-On the personal dictation set it typed 3.2% WER, against 4.7% for Parakeet
-on the CPU and 2.9% for Whisper. See
-[docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
-for the full measurements and the Gate 0 decision (MCC-227…229). It is an
-option for now; making it the default comes later (Phase 2).
+Measured inside the running app, with the speech worker, idle release and
+reload while speaking, it types in 54 / 113 ms and holds 183 MiB of RAM
+(daemon and worker) and 707 MiB of VRAM; after idle release, 41 MiB and no
+VRAM. See [docs/phase-1-results.md](docs/phase-1-results.md) for Gate 1
+(MCC-243) and [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
+for Gate 0 (MCC-227…229). It is an option for now; making it the default
+comes later (Phase 2).
 
 The installer chooses the Vulkan device and records its UUID in
 `~/.local/share/verbal-code/installed-version` as `vulkan_device=`. It
@@ -791,9 +802,10 @@ Each Model entry shows what that model costs to run, for example
 `parakeet: nemo-parakeet-tdt-0.6b-v2 · ~1.3 GB RAM (CPU)`. GPU models show
 RAM and VRAM.
 
-**transcribe_cpp** (MCC-241) needs ~160 MB of RAM and ~940 MB of free VRAM:
-the 770 MiB it peaks at (707 MiB in use) plus a 128 MiB margin, measured on
-an RX 9060 XT. It checks free VRAM on its card before it loads. With too
+**transcribe_cpp** (MCC-241) needs ~160 MB of RAM and ~1.1 GB of free VRAM:
+the 910 MiB it peaks at on a 30 s dictation (707 MiB in use, MCC-243) plus
+a 128 MiB margin, measured on an RX 9060 XT. Longer dictations are cut at
+quiet points into pieces of at most 30 s. It checks free VRAM on its card before it loads. With too
 little free, for example while Ollama holds a model, it uses Parakeet on
 the CPU, and the notification names how much was free and how much it
 needs. It tries the GPU again after each dictation until there is room,
@@ -1055,11 +1067,11 @@ has no per-process counters; see below).
 
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Whisper `large-v3-turbo` (GPU default) | GPU float16 | 2.7 | 378 / 497 | 1.39 / 1.56 | 288* / 378* | 1819 | 391 | 1102 | 2752 | 2838 | 0% / 0% |
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` | CPU INT8 | 2.3 | 173 / 449 | 1.47 / 3.13 | 0 / 0 | 956 | 741 | 954 | 0 | 0 | 0% / 0% |
-| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 58 / 86 | 1.33 / 5.18 | 0 / 0 | 185 | 157 | 184 | 0 | 0 | 0% / 41.5% |
+| Whisper `large-v3-turbo` (GPU default) | cuda float16 | 2.4 | 371 / 503 | 1.38 / 1.60 | 284* / 373* | 1841 | 393 | 1103 | 2752 | 2838 | 0% / 0% |
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | cpu | 9.1 | 79 / 78 | 1.61 / 5.30 | 0 / 0 | 191 | 163 | 190 | 0 | 0 | 0% / 41% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
-| transcribe_cpp, model in a worker process (MCC-235; benchmark process + worker) | Vulkan Q8_0 | 0.5 | 55 / 117 | 0.07 / 0.20 | 18 / 32 | 203 | 180 | 202 | 707 | 770 | – / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2`, model in a worker process (MCC-235; benchmark process + worker) | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
 
 **transcribe_cpp memory-maps the model** (MCC-239). The 730 MB GGUF is
 mapped, not copied: its pages pass through the shared page cache on the
@@ -1079,10 +1091,9 @@ CPU, and the GPU is tried again with a new worker after it. Audio and text
 pass over a pipe, never a file. The worker exits when the app does, even
 if the app is killed. On the 3.8 s clip it costs 0.5 ms (46.7 against
 46.2 ms, medians of 30 runs, twice each way). The benchmark now counts its
-own process and the worker together: 202 MB in use. That is two Python
-interpreters, which is why the in-process row is lower. (The first clip
-in the worker row is the 3.8 s sample resampled to 16 kHz, without a
-reference text.)
+own process and the worker together: 176 MB in use on 2026-12-20
+(MCC-243). That is two Python interpreters, which is why the in-process row
+is lower.
 
 **The idle gap makes no difference to Whisper on ROCm.** With 10 timed runs
 per clip, run twice each way, `large-v3-turbo` took 395–399 / 513–525 ms

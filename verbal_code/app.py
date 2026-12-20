@@ -16,6 +16,8 @@ logger = logging.getLogger("verbal_code")
 
 # Brief pause before injection gives the focused window time to settle after the
 # hotkey release so modifiers are not misinterpreted as part of the typed text.
+# Counted from the release (MCC-243): transcription usually takes longer than
+# this, and the text is then typed without waiting again.
 _PRE_INJECT_DELAY_SECONDS = 0.05
 
 _KNOWN_CONFIG_SECTIONS = {
@@ -1365,7 +1367,7 @@ class VerbalCode:
         if text is None:
             return
 
-        if self._inject_text(text):
+        if self._inject_text(text, released_at):
             self._log_dictation_latency(released_at)
 
     def _log_dictation_latency(self, released_at: float) -> None:
@@ -1703,12 +1705,16 @@ class VerbalCode:
             return text
         return self.dictionary_corrector.correct(text)
 
-    def _inject_text(self, text: str) -> bool:
-        """Inject ``text`` into the focused window after a brief settle delay.
+    def _inject_text(self, text: str, released_at: float | None = None) -> bool:
+        """Inject ``text`` into the focused window once the hotkey was
+        released at least ``_PRE_INJECT_DELAY_SECONDS`` ago (``released_at``,
+        a ``time.monotonic()``; None: wait the whole delay now).
 
         Returns True when the injection completed, False on failure.
         """
-        time.sleep(_PRE_INJECT_DELAY_SECONDS)
+        waited = 0.0 if released_at is None else time.monotonic() - released_at
+        if waited < _PRE_INJECT_DELAY_SECONDS:
+            time.sleep(_PRE_INJECT_DELAY_SECONDS - waited)
         try:
             self.injector.inject(text)
             logger.info("Text injected")

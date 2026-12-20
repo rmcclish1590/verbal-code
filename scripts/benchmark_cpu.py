@@ -883,6 +883,50 @@ def format_table(results: list[ModelResult]) -> str:
     return "\n".join(out)
 
 
+MARKDOWN_HEADER = (
+    "| Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS "
+    "| Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|")
+
+
+def _pair(values: list[str]) -> str:
+    return " / ".join(values)
+
+
+def format_markdown(results: list[ModelResult]) -> str:
+    """The README's baseline table (MCC-243): one row per model, the clips'
+    numbers joined with " / ", memory in MB, so the table is pasted from
+    this output rather than typed."""
+    rows = [MARKDOWN_HEADER]
+    for r in results:
+        if r.error:
+            continue
+        cells = [
+            f"{r.engine} `{r.model}`", _device_label(r),
+            "-" if r.load_s is None else f"{r.load_s:.1f}",
+            _pair([f"{c.latency_ms:.0f}" for c in r.clips]),
+            _pair([_cpu_cell(c) for c in r.clips]),
+            _pair([_gpu_cell(r, c) for c in r.clips]),
+            _num(r.peak_pss_mb), _num(r.idle_pss_mb), _num(r.used_pss_mb),
+            _num(r.used_vram_mb), _num(r.peak_vram_mb),
+            _pair(["-" if c.wer is None else f"{c.wer:.0%}" for c in r.clips]),
+        ]
+        rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+def format_set_markdown(scores: list) -> str:
+    """The README's personal-set table (MCC-243), from score_set."""
+    rows = ["| Engine / model | Device | Raw WER | Typed WER | Typed wrong |",
+            "|---|---|---|---|---|"]
+    for s in scores:
+        if s.error:
+            continue
+        rows.append(f"| {s.engine} `{s.model}` | {s.device} | {s.raw_wer:.1%} | "
+                    f"{s.processed_wer:.1%} | {len(s.misses)} of {s.utterances} |")
+    return "\n".join(rows)
+
+
 def format_soak_table(results: list[ModelResult]) -> str:
     """Before/after idle memory for --soak (MCC-209). Growth over 5% is
     flagged: the requirements target is under 5% after 50 dictations."""
@@ -1399,6 +1443,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument(
+        "--markdown", action="store_true",
+        help="also print the results as the README's markdown table")
+    parser.add_argument(
         "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
         help="config override for every row, e.g. stt.onnx.cpu_mem_arena=false "
              "(repeatable)",
@@ -1543,6 +1590,8 @@ def main(argv: list[str] | None = None) -> int:
         scores = [score_set(r, clips, pipeline) for r in results]
         print()
         print(format_set_report(scores, set_missing))
+        if args.markdown:
+            print("\n" + format_set_markdown(scores))
         if args.json:
             with open(args.json, "w") as f:
                 f.write(results_json(results, clips, idle_gap, scores) + "\n")
@@ -1551,6 +1600,8 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"Idle gap before each timed run: {idle_gap:g} s")
     print(format_table(results))
+    if args.markdown:
+        print("\n" + format_markdown(results))
     if args.empty_shader_cache:
         print("\nFirst dictation after load (empty shader cache"
               + (", warmed first" if args.warm_shaders else "") + "):")

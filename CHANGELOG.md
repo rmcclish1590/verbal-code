@@ -12,6 +12,21 @@ below as MCC-NN).
 
 ### Added
 
+- Gate 1 measurements for the transcribe_cpp engine
+  ([MCC-243](https://linear.app/mcclish-products/issue/MCC-243)):
+  `docs/phase-1-results.md`, made with the new `scripts/gate1_app.py`. That
+  script runs the real app with a WAV clip as the microphone and takes
+  latency and memory from the app's own log lines. `scripts/benchmark_cpu.py
+  --markdown` prints the README's tables, so they are no longer typed by
+  hand. Two fixes came out of the measurements:
+  - Text is typed about 50 ms sooner on every engine. The settle pause
+    before typing now counts from the hotkey release, and transcription
+    already outlasts it.
+  - transcribe_cpp now cuts long dictations into pieces of up to 30 s
+    instead of 25 s. Cutting 26–27 s utterances lost words: typed WER on
+    the personal set was 3.7%, and is 3.2% again. The measured VRAM peak
+    is 905 MiB at 30 s, so the free-VRAM check now asks for ~1.1 GB.
+
 - Integration tests run whole dictations through a real speech worker
   ([MCC-242](https://linear.app/mcclish-products/issue/MCC-242)):
   `tests/test_worker_dictation.py` covers 11 scenarios against a fake

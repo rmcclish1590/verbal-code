@@ -205,6 +205,23 @@ class TestDaemonNeverImportsTheLibrary:
         assert result.stdout.split() == ["vulkan", "19", "False", "False"]
 
 
+def _dies_during_the_call(t, monkeypatch) -> None:
+    """Kill the worker so the next call finds it dead on the pipe.
+
+    A worker found dead *before* a call is restarted quietly (MCC-242), and
+    after SIGKILL whether ``alive`` already sees it is a race. These tests
+    are about a crash during the call, so the dead worker still looks
+    alive when the call starts.
+    """
+    engine = t._engine
+    os.kill(engine.pid, signal.SIGKILL)
+    engine._proc.wait(timeout=5)
+    monkeypatch.setattr(type(engine), "alive",
+                        property(lambda self: self is engine or
+                                 (self._proc is not None
+                                  and self._proc.poll() is None)))
+
+
 class TestCrashIsAGpuFailure:
     """A crashed worker goes through the MCC-233 fallback."""
 
@@ -242,7 +259,7 @@ class TestCrashIsAGpuFailure:
             {"stt": {"engine": "transcribe_cpp"}})
         t.load_model()
         first = t._engine.pid
-        os.kill(first, signal.SIGKILL)
+        _dies_during_the_call(t, monkeypatch)
         assert t.transcribe_batch(np.ones(16000, np.float32)) == "from the CPU"
         assert t.device == "cpu" and "worker stopped" in t.fallback_reason
         assert t.fallback_notify and t.gpu_retry_pending
@@ -251,13 +268,14 @@ class TestCrashIsAGpuFailure:
         assert t.transcribe_batch(np.ones(16000, np.float32)) == "heard 16000 samples"
         t.unload_model()
 
-    def test_gpu_required_errors_then_the_next_dictation_works(self, transcriber):
+    def test_gpu_required_errors_then_the_next_dictation_works(
+            self, transcriber, monkeypatch):
         from verbal_code.transcriber import GpuRequiredError, create_transcriber
 
         t = create_transcriber({"stt": {"engine": "transcribe_cpp",
                                         "transcribe_cpp": {"gpu_required": True}}})
         t.load_model()
-        os.kill(t._engine.pid, signal.SIGKILL)
+        _dies_during_the_call(t, monkeypatch)
         with pytest.raises(GpuRequiredError, match="worker stopped"):
             t.transcribe_batch(np.ones(16000, np.float32))
         assert t._engine is None

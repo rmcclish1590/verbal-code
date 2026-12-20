@@ -23,6 +23,12 @@ _MOONSHINE_MIN_SECONDS = 0.1
 # Parakeet's FastConformer attention is tuned for segments up to ~25-30s;
 # longer recordings are cut at quiet points into windows of at most this.
 _PARAKEET_CHUNK_SECONDS = 25
+# transcribe_cpp takes audio of any length, with peak VRAM growing with it
+# (RX 9060 XT: 846 MiB at 25 s, 905 at 30 s, 1160 at 45 s, 1961 at 300 s).
+# Cutting a 26-27 s utterance at 25 s lost words: typed WER on the personal
+# set rose from 3.2% to 3.7% (MCC-243). 30 s keeps every utterance in that
+# set whole and the peak under 1000 MiB.
+TCPP_CHUNK_SECONDS = 30
 _PARAKEET_MIN_SECONDS = 0.1
 
 
@@ -221,12 +227,12 @@ _HOST_PEAK_MIB: dict[tuple[str, str], int] = {
 }
 _UNKNOWN_HOST_PEAK_MIB = 1500
 # transcribe_cpp on Vulkan (MCC-241), measured on the reference machine
-# (RX 9060 XT, Mint 27) in docs/transcribe-cpp-vulkan-spike.md and again in
-# MCC-239's benchmark row: Parakeet TDT 0.6B v2 Q8_0 holds 707 MiB of VRAM
-# in use and 770 MiB at peak, and the whole process peaks at 138-143 MB of
-# PSS (the weights are memory-mapped, MCC-239). The load requires the peak
+# (RX 9060 XT, Mint 27): Parakeet TDT 0.6B v2 Q8_0 holds 707 MiB of VRAM in
+# use, peaks at 905 MiB on a TCPP_CHUNK_SECONDS (30 s) piece (MCC-243; 770
+# on the 21 s clip MCC-239 measured), and the whole process peaks at
+# 138-143 MB of PSS (the weights are memory-mapped, MCC-239). The load requires the peak
 # plus a margin to be free; the CPU fallback is the onnx Parakeet model.
-_TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 770}
+_TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 910}
 _TCPP_HOST_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 150}
 _TCPP_VRAM_MARGIN_MIB = 128
 _TCPP_CPU_MODEL = {"parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2"}
@@ -1606,7 +1612,7 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     def _transcribe_vulkan(self, audio: np.ndarray) -> str:
         """Cut at quiet points into windows of at most
-        ``_PARAKEET_CHUNK_SECONDS``, as the onnx engine does."""
+        ``TCPP_CHUNK_SECONDS``, as the onnx engine does at 25 s."""
         from verbal_code.audio import split_at_quiet_points
 
         audio = np.asarray(audio, dtype=np.float32)
@@ -1618,7 +1624,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         parts: list[str] = []
         with self._lock:
             for segment in split_at_quiet_points(
-                audio, self.sample_rate, _PARAKEET_CHUNK_SECONDS
+                audio, self.sample_rate, TCPP_CHUNK_SECONDS
             ):
                 if len(segment) / self.sample_rate < _PARAKEET_MIN_SECONDS:
                     continue

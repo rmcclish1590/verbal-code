@@ -924,3 +924,28 @@ class TestFromReleased:
         assert clip.seconds in sleeps  # the clip "played" in real time
         text = bench.format_from_released([result])
         assert "released" in text and "budget 300" in text
+
+
+class TestMarkdown:
+    """--markdown prints the README's tables (MCC-243)."""
+
+    def test_one_row_per_model_with_both_clips(self):
+        r = bench.ModelResult("transcribe_cpp", "parakeet-tdt-0.6b-v2",
+                              device="vulkan", load_s=0.54, peak_pss_mb=203.4,
+                              idle_pss_mb=180, used_pss_mb=202, used_vram_mb=707,
+                              peak_vram_mb=905, gpu_busy_source="process")
+        r.clips = [bench.ClipResult("a", 51.2, 0.01, "x", 0.0, 0.07, 18),
+                   bench.ClipResult("b", 103.4, 0.01, "y", 0.0, 0.17, 32)]
+        skipped = bench.ModelResult("vosk", "m", error="not installed")
+        lines = bench.format_markdown([r, skipped]).splitlines()
+        assert lines[0].startswith("| Engine / model | Device | Load s")
+        assert lines[2] == ("| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 "
+                            "| 51 / 103 | 0.07 / 0.17 | 18 / 32 | 203 | 180 | 202 "
+                            "| 707 | 905 | 0% / 0% |")
+        assert len(lines) == 3
+
+    def test_set_table(self):
+        s = bench.SetScore("parakeet", "m", "cpu", utterances=50, raw_wer=0.066,
+                           processed_wer=0.047, misses=[None] * 15)
+        assert bench.format_set_markdown([s]).splitlines()[2] == \
+            "| parakeet `m` | cpu | 6.6% | 4.7% | 15 of 50 |"
