@@ -1151,10 +1151,16 @@ class TestHostRamTuning:
             "current_selection(cfg); _gpu_engines(cfg)\n"
             f"print(json.dumps([m for m in {list(forbidden)!r} if m in sys.modules]))\n"
         )
+        # validate_config only find_spec()s transcribe_cpp, so an empty stand-in
+        # package lets this run where the real wheels aren't installed (CI).
+        fake_lib = tmp_path / "fake_lib"
+        (fake_lib / "transcribe_cpp").mkdir(parents=True)
+        (fake_lib / "transcribe_cpp" / "__init__.py").write_text("")
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         result = subprocess.run([sys.executable, "-c", code], capture_output=True,
                                 text=True, timeout=120, cwd=str(tmp_path),
-                                env={**__import__("os").environ, "HOME": str(tmp_path),
-                                     "PYTHONPATH": __import__("os").path.dirname(
-                                         __import__("os").path.dirname(__file__))})
+                                env={**os.environ, "HOME": str(tmp_path),
+                                     "PYTHONPATH": os.pathsep.join(
+                                         [str(fake_lib), repo])})
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout.strip().splitlines()[-1]) == []
