@@ -183,6 +183,7 @@ def validate_config(config: dict) -> None:
     _assert_stt_engine_available(engine)
     _assert_numeric_values(config)
     _assert_whisper_device(config)
+    _assert_tcpp_device(config)
     _assert_onnx_options(config)
     _assert_sample_rate_supported(engine, config)
 
@@ -316,6 +317,28 @@ def apply_ct2_environment(config: dict, env: dict | None = None) -> None:
     if (whisper_cfg.get("rocm_hipblaslt") is False
             and "ROCBLAS_USE_HIPBLASLT" not in env):
         env["ROCBLAS_USE_HIPBLASLT"] = "0"
+
+
+def _assert_tcpp_device(config: dict) -> None:
+    """``stt.transcribe_cpp.device`` is auto or cpu, ``gpu_required`` a
+    boolean that needs auto (MCC-233)."""
+    from verbal_code.transcriber import TCPP_DEVICES
+
+    tcpp_cfg = (config.get("stt") or {}).get("transcribe_cpp") or {}
+    device = tcpp_cfg.get("device", "auto")
+    if device not in TCPP_DEVICES:
+        logger.error("stt.transcribe_cpp.device must be one of %s, got %r",
+                     ", ".join(f"'{v}'" for v in TCPP_DEVICES), device)
+        sys.exit(1)
+    required = tcpp_cfg.get("gpu_required", False)
+    if not isinstance(required, bool):
+        logger.error("stt.transcribe_cpp.gpu_required must be true or false, "
+                     "got %r", required)
+        sys.exit(1)
+    if required and device == "cpu":
+        logger.error("stt.transcribe_cpp.gpu_required is true but "
+                     "stt.transcribe_cpp.device is 'cpu'; use 'auto'")
+        sys.exit(1)
 
 
 def _assert_whisper_device(config: dict) -> None:
@@ -1509,9 +1532,10 @@ class VerbalCode:
             return
         transcriber.fallback_notify = False  # type: ignore[attr-defined]
         reason = getattr(transcriber, "fallback_reason", None) or "unknown cause"
+        name = getattr(transcriber, "display_name", "Whisper")
         self.tray.notify(
             "Verbal Code",
-            f"Whisper is running on the CPU: {reason} (run verbal-code --doctor)",
+            f"{name} is running on the CPU: {reason} (run verbal-code --doctor)",
         )
 
     def _report_bad_model_file(self, exc: Exception) -> None:
@@ -1559,7 +1583,8 @@ class VerbalCode:
             self._refresh_device()
             log_memory("after GPU retry", current_selection(self.config),
                        transcriber)
-            self.tray.notify("Verbal Code", "Whisper is back on the GPU")
+            name = getattr(transcriber, "display_name", "Whisper")
+            self.tray.notify("Verbal Code", f"{name} is back on the GPU")
         except Exception as exc:  # noqa: BLE001 — a retry must never break the app
             logger.warning("GPU retry failed: %s", exc)
         finally:

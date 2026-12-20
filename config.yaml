@@ -132,6 +132,16 @@ stt:
     # CPU threads per transcription; the GPU does the work. 2 is as fast as
     # more threads and uses a third of the CPU time.
     n_threads: 2
+    # auto: the Vulkan GPU. When it can't be used (no device, a failed load,
+    # a failure mid-dictation) Verbal Code switches to the same Parakeet
+    # model on the CPU (the parakeet engine), retries the dictation there,
+    # shows one notification with the reason, and tries the GPU again after
+    # later dictations. "cpu" uses the CPU model from the start.
+    device: "auto"
+    # true: never fall back to the CPU. A GPU problem leaves no model loaded
+    # and the tray in the error state with the reason; the next dictation
+    # tries the GPU again.
+    gpu_required: false
 
 audio:
   sample_rate: 16000

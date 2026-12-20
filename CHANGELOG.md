@@ -12,6 +12,18 @@ below as MCC-NN).
 
 ### Added
 
+- transcribe_cpp falls back to Parakeet on the CPU when Vulkan can't be
+  used, and says so ([MCC-233](https://linear.app/mcclish-products/issue/MCC-233)).
+  No usable Vulkan device (including a recorded device that has gone), a
+  failed load, or a failure in the middle of a dictation moves the engine to
+  the onnx Parakeet engine with the same model. A dictation in progress is
+  retried there with the same audio. A notification gives the reason, once
+  per move off the GPU, and the tray says "on CPU". After later dictations
+  the app tries the GPU again and swaps back only if the CPU model is still
+  loaded. A GPU that fails again after such a retry stays off until the
+  model reloads. `stt.transcribe_cpp.gpu_required: true` raises an error
+  instead, and `device: cpu` uses the CPU model from the start.
+
 - Known Vulkan driver workarounds for transcribe_cpp are applied
   automatically ([MCC-234](https://linear.app/mcclish-products/issue/MCC-234)).
   A table keyed by GPU (PCI vendor and device ID) and Mesa version range
@@ -30,8 +42,8 @@ below as MCC-NN).
   process with a timeout. `--doctor` gains a Vulkan section: the devices,
   the one in use (description, UUID, PCI address) and the Mesa version.
   The installer checks for `libvulkan1` and `mesa-vulkan-drivers`, names
-  any that are missing with the install command, and doesn't offer the
-  engine without them.
+  any that are missing with the install command, and without them offers
+  the engine on its CPU fallback only (MCC-233).
 
 - A new engine, `transcribe_cpp`: Parakeet TDT 0.6B v2 on the GPU through
   Vulkan ([MCC-231](https://linear.app/mcclish-products/issue/MCC-231)).

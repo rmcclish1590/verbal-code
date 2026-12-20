@@ -1325,6 +1325,10 @@ class SherpaOnnxTranscriber(TranscriberBase):
 
 
 TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
+#: The onnx Parakeet model transcribe_cpp falls back to on the CPU (MCC-233):
+#: the same model, so results stay comparable.
+TCPP_CPU_FALLBACK_MODEL = "nemo-parakeet-tdt-0.6b-v2"
+TCPP_DEVICES = ("auto", "cpu")
 
 
 class TranscribeCppTranscriber(TranscriberBase):
@@ -1336,7 +1340,19 @@ class TranscribeCppTranscriber(TranscriberBase):
     when a model loads (``tcpp_engine``), so selecting another engine never
     imports it. Measured in the MCC-227 spike on an RX 9060 XT: 54 / 116 ms
     on 3.8 / 15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
+
+    CPU fallback (MCC-233), Whisper's pattern (MCC-206): no usable Vulkan
+    device, a failed load, or a failure during a dictation moves to the onnx
+    Parakeet engine on the CPU, and a dictation in progress is retried
+    there with the same audio. ``fallback_notify`` asks the app for one
+    notification per move off the GPU. ``gpu_retry_pending`` makes the app
+    call :meth:`retry_gpu` after dictations. ``gpu_required`` raises
+    :class:`GpuRequiredError` instead of falling back. ``device: cpu`` runs
+    the onnx engine from the start, without a fallback notice.
     """
+
+    #: How the app names this engine in fallback notifications.
+    display_name = "Parakeet"
 
     def __init__(
         self,
@@ -1344,37 +1360,151 @@ class TranscribeCppTranscriber(TranscriberBase):
         n_threads: int = TCPP_DEFAULT_THREADS,
         sample_rate: int = _DEFAULT_SAMPLE_RATE,
         device_uuid: str | None = None,
+        requested_device: str = "auto",
+        gpu_required: bool = False,
+        cpu_threads: int | None = None,
     ):
         self.model_name = model_name
         self.n_threads = n_threads
+        self.sample_rate = sample_rate
         #: The Vulkan device to open: the installer's choice (MCC-232); None
         #: lets the engine choose (an install that predates it).
         self.device_uuid = device_uuid
-        self.sample_rate = sample_rate
-        #: Where the model runs: "vulkan" (the tray shows "on GPU").
-        self.device = "vulkan"
-        self.compute_type = "Q8_0"
-        self._engine: Any = None
+        self.requested_device = requested_device
+        self.gpu_required = gpu_required
+        #: Threads for the CPU fallback model (stt.cpu_threads).
+        self.cpu_threads = cpu_threads
+        #: Where the model runs: "vulkan" (the tray shows "on GPU") or "cpu".
+        self.device = "cpu" if requested_device == "cpu" else "vulkan"
+        self.compute_type = "Q8_0" if self.device == "vulkan" else "int8"
+        #: Why it runs on the CPU although the GPU was wanted, or None.
+        self.fallback_reason: str | None = None
+        #: A move off the GPU the app hasn't notified yet; the app clears it.
+        self.fallback_notify = False
+        #: retry_gpu() may move back to the GPU after a dictation.
+        self.gpu_retry_pending = False
+        # The GPU in use came back through retry_gpu(): if it fails again,
+        # stay on the CPU until the model reloads instead of flapping.
+        self._retried = False
+        self._engine: Any = None  # tcpp_engine.Engine on Vulkan
+        self._cpu: Any = None  # ParakeetTranscriber on the CPU fallback
         self._lock = threading.Lock()
+        # Held across "is a model loaded?" and the use of it, and while the
+        # model is replaced (fallback, retry); taken before _lock.
+        self._load_lock = threading.RLock()
 
-    def load_model(self) -> None:
-        """Download (if needed) and verify the GGUF, load it on the Vulkan
-        GPU, and warm it up before returning."""
+    # ── Loading ──
+
+    def _build_engine(self) -> Any:
+        """A loaded, warmed-up Vulkan engine; raises on any failure."""
         from verbal_code import gguf_models
 
         path = gguf_models.ensure_downloaded(self.model_name)
-        from verbal_code import tcpp_engine
-
-        logger.info("Loading transcribe.cpp model '%s' (threads=%d)...",
-                    self.model_name, self.n_threads)
-        t0 = time.monotonic()
+        try:
+            from verbal_code import tcpp_engine
+        except ImportError as exc:
+            raise RuntimeError(f"transcribe.cpp is not installed ({exc}); run "
+                               "./update.sh") from exc
         engine = tcpp_engine.Engine(path, n_threads=self.n_threads,
                                     device_uuid=self.device_uuid)
-        with self._lock:
+        try:
             engine.load()
-            self._engine = engine
-        logger.info("transcribe.cpp model loaded and warmed up in %.2fs",
-                    time.monotonic() - t0)
+        except BaseException:
+            engine.close()
+            raise
+        return engine
+
+    @staticmethod
+    def _gpu_failure(exc: BaseException, what: str) -> _Fallback:
+        name = type(exc).__name__
+        reason = (str(exc) if name == "NoVulkanDevice"
+                  else f"{what} ({name}: {_first_line(exc)})")
+        return _Fallback(reason, warn=True, retry=True)
+
+    def load_model(self) -> None:
+        """Load on the Vulkan GPU (downloading and verifying the GGUF first)
+        and warm up; any GPU failure falls back to the CPU. A GGUF that
+        fails its check raises GgufVerificationError (not a GPU problem)."""
+        from verbal_code.gguf_models import GgufVerificationError
+
+        with self._load_lock:
+            self._retried = False
+            if self.requested_device == "cpu":
+                self._load_cpu()
+                return
+            logger.info("Loading transcribe.cpp model '%s' (threads=%d)...",
+                        self.model_name, self.n_threads)
+            t0 = time.monotonic()
+            try:
+                engine = self._build_engine()
+            except GgufVerificationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — any GPU failure → CPU
+                self._fall_back_to_cpu(self._gpu_failure(exc, "GPU load failed"))
+                return
+            with self._lock:
+                self._engine = engine
+            self._on_gpu()
+            logger.info("transcribe.cpp model loaded and warmed up in %.2fs",
+                        time.monotonic() - t0)
+
+    def _on_gpu(self) -> None:
+        self.device, self.compute_type = "vulkan", "Q8_0"
+        self.fallback_reason = None
+        self.fallback_notify = False
+        self.gpu_retry_pending = False
+
+    def _load_cpu(self) -> None:
+        """The onnx Parakeet engine on the CPU, loaded and warmed up."""
+        cpu = ParakeetTranscriber(
+            model_name=TCPP_CPU_FALLBACK_MODEL, cpu_threads=self.cpu_threads,
+            sample_rate=self.sample_rate)
+        cpu.load_model()
+        with self._lock:
+            self._cpu = cpu
+        self.device, self.compute_type = "cpu", "int8"
+
+    def _require_gpu(self, fallback: _Fallback) -> None:
+        """gpu_required: nothing stays loaded, and the next load or
+        dictation tries the GPU again."""
+        self._release()
+        self.fallback_reason = fallback.reason
+        self.gpu_retry_pending = False
+        logger.error("GPU required (stt.transcribe_cpp.gpu_required) but "
+                     "unavailable: %s. Not loading a CPU model; the next "
+                     "dictation tries the GPU again. %s",
+                     fallback.reason, _DOCTOR_HINT)
+        raise GpuRequiredError(fallback.reason)
+
+    def _fall_back_to_cpu(self, fallback: _Fallback,
+                          mid_session: bool = False) -> None:
+        if self.gpu_required:
+            self._require_gpu(fallback)
+        # One notification per move off the GPU: a reload or a failed retry
+        # for a cause already reported doesn't notify again.
+        if self.fallback_reason is None:
+            self.fallback_notify = True
+        self.fallback_reason = fallback.reason
+        self.gpu_retry_pending = fallback.retry and not self._retried
+        if mid_session:
+            logger.warning("%s; retrying this dictation with Parakeet on the "
+                           "CPU and trying the GPU again after dictations. %s",
+                           fallback.reason, _DOCTOR_HINT)
+        else:
+            logger.warning("%s; using Parakeet on the CPU and trying the GPU "
+                           "again after dictations. %s", fallback.reason,
+                           _DOCTOR_HINT)
+        self._load_cpu()
+
+    def _release(self) -> None:
+        with self._lock:
+            engine, self._engine = self._engine, None
+            cpu, self._cpu = self._cpu, None
+        if engine is not None:
+            engine.close()
+        if cpu is not None:
+            cpu.unload_model()
+        gc.collect()
 
     def is_model_downloaded(self) -> bool:
         from verbal_code import gguf_models
@@ -1387,20 +1517,34 @@ class TranscribeCppTranscriber(TranscriberBase):
 
         gguf_models.ensure_downloaded(self.model_name)
 
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Transcribe ``audio``, cut at quiet points into windows of at most
-        ``_PARAKEET_CHUNK_SECONDS`` as the onnx engine does."""
-        from verbal_code.audio import split_at_quiet_points
+    # ── Transcription ──
 
-        if self._engine is None:
-            self.load_model()
+    def transcribe_batch(self, audio: np.ndarray) -> str:
+        """Transcribe ``audio``. A GPU failure retries this same audio on the
+        CPU, so the dictation isn't lost."""
+        with self._load_lock:
+            if self._engine is None and self._cpu is None:
+                self.load_model()
+            if self._engine is not None:
+                try:
+                    return self._transcribe_vulkan(audio)
+                except Exception as exc:  # noqa: BLE001 — retried on the CPU
+                    self._release()
+                    self._fall_back_to_cpu(
+                        self._gpu_failure(exc, "GPU transcription failed"),
+                        mid_session=True)
+            return self._cpu.transcribe_batch(audio)
+
+    def _transcribe_vulkan(self, audio: np.ndarray) -> str:
+        """Cut at quiet points into windows of at most
+        ``_PARAKEET_CHUNK_SECONDS``, as the onnx engine does."""
+        from verbal_code.audio import split_at_quiet_points
 
         audio = np.asarray(audio, dtype=np.float32)
         duration = len(audio) / self.sample_rate
         logger.info("Transcribing %.2fs of audio (transcribe.cpp)...", duration)
         if duration < _PARAKEET_MIN_SECONDS:
             return ""
-
         t0 = time.monotonic()
         parts: list[str] = []
         with self._lock:
@@ -1416,17 +1560,47 @@ class TranscribeCppTranscriber(TranscriberBase):
                     time.monotonic() - t0)
         return " ".join(parts)
 
+    def retry_gpu(self) -> bool:
+        """After a fallback, try the GPU again (the app calls this after a
+        dictation, on its own thread). The Vulkan model is built beside the
+        CPU one (~140 MB of RAM) and swapped in only if the CPU model is
+        still the one loaded. A failure ends the retries until the next
+        model load. Returns True when it moved to the GPU."""
+        if not self.gpu_retry_pending or self.device != "cpu":
+            return False
+        cpu_before = self._cpu
+        if cpu_before is None:
+            return False
+        try:
+            engine = self._build_engine()
+        except Exception as exc:  # noqa: BLE001 — stay on the working CPU model
+            self.gpu_retry_pending = False
+            self.fallback_reason = self._gpu_failure(exc, "GPU retry failed").reason
+            logger.warning("%s; staying on the CPU until the model reloads. %s",
+                           self.fallback_reason, _DOCTOR_HINT)
+            return False
+        with self._load_lock:
+            if self._cpu is not cpu_before or self._engine is not None:
+                engine.close()  # unloaded or replaced meanwhile
+                return False
+            with self._lock:  # waits for a transcription still running
+                self._engine, self._cpu = engine, None
+            self._on_gpu()
+            self._retried = True
+        cpu_before.unload_model()
+        gc.collect()
+        logger.info("transcribe.cpp is back on the GPU")
+        return True
+
     def reset(self) -> None:
         """No per-session state."""
         return
 
     def unload_model(self) -> None:
-        """Close the model: frees its VRAM and unmaps the file."""
-        with self._lock:
-            engine, self._engine = self._engine, None
-            if engine is not None:
-                engine.close()
-        gc.collect()
+        """Close the model: frees its VRAM and unmaps the file, or the CPU
+        fallback's memory."""
+        with self._load_lock:
+            self._release()
 
 
 # Model choices offered in the tray's quick-switch menu, per engine.  The
@@ -1565,6 +1739,9 @@ def create_transcriber(config: dict) -> TranscriberBase:
             n_threads=tcpp_cfg.get("n_threads") or TCPP_DEFAULT_THREADS,
             sample_rate=sample_rate,
             device_uuid=vulkan.stamp_device(),
+            requested_device=tcpp_cfg.get("device", "auto"),
+            gpu_required=tcpp_cfg.get("gpu_required", False),
+            cpu_threads=cpu_threads,
         )
 
     whisper_cfg = stt_cfg.get("whisper", {})
