@@ -339,6 +339,14 @@ CPU) can transcribe on an AMD or NVIDIA GPU. `./install.sh` detects the GPU
 and sets it up; there is nothing to choose. Without a usable GPU everything
 works exactly as on CPU.
 
+Parakeet on the GPU through Vulkan (transcribe.cpp) has been measured but
+isn't in the app yet. On an RX 9060 XT it returned dictations in 54 / 116 ms
+with 136 MB of RAM and 707 MiB of VRAM. Whisper on ROCm took 378 / 497 ms,
+1,102 MB and 2,752 MiB. See
+[docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
+for the measurements and the Gate 0 decision (MCC-227…229): go, with
+Parakeet on Vulkan as the next default (Phase 1, MCC-230…240).
+
 **Supported hardware**
 
 - **AMD Radeon** through ROCm, using the ROCm build of CTranslate2 that the
