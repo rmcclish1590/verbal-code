@@ -76,6 +76,8 @@ with _stderr_to_debug_log():
 #: (MCC-227 spike, Ryzen 5 5600G + RX 9060 XT).
 DEFAULT_THREADS = 2
 SAMPLE_RATE = 16000
+#: The library copies the weights instead of mapping them when this is set.
+NO_MMAP_ENV = "TRANSCRIBE_NO_MMAP"
 _WARMUP_SECONDS = 1.0
 
 
@@ -137,7 +139,15 @@ class Engine:
     def load(self) -> None:
         """Load the model on the selected Vulkan device, then warm it up."""
         device = select_device(self.device_uuid)
-        model = tc.Model(self.path, backend="vulkan", device=device)
+        if os.environ.get(NO_MMAP_ENV, "") not in ("", "0"):
+            _log.warning("%s is set: the model's weights are copied into RAM "
+                         "instead of memory-mapped (about 730 MB more). Unset "
+                         "it unless you need it.", NO_MMAP_ENV)
+        # Memory-mapped (MCC-239): never no_mmap=True. The weights go to
+        # VRAM through the shared page cache, so with the model on the GPU
+        # the app holds ~140 MB, not the 730 MB file a second time.
+        model = tc.Model(self.path, backend="vulkan", device=device,
+                         no_mmap=False)
         try:
             if model.device.kind != "vulkan":
                 raise NoVulkanDevice(

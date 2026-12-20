@@ -12,6 +12,13 @@ below as MCC-NN).
 
 ### Added
 
+- transcribe_cpp memory-maps its model and stays at 131 MB of host RAM in
+  use with the model on the GPU (target 300 MB;
+  [MCC-239](https://linear.app/mcclish-products/issue/MCC-239)). The engine
+  passes `no_mmap=False` explicitly, a test guards it, and the app and
+  `--doctor` warn when `TRANSCRIBE_NO_MMAP` is set. The README baseline table
+  has the transcribe_cpp row: 52 / 121 ms, 131 MB used, 770 MiB peak VRAM.
+
 - transcribe_cpp falls back to Parakeet on the CPU when Vulkan can't be
   used, and says so ([MCC-233](https://linear.app/mcclish-products/issue/MCC-233)).
   No usable Vulkan device (including a recorded device that has gone), a
