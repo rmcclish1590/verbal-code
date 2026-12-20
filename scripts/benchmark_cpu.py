@@ -326,7 +326,9 @@ class MemorySampler:
 
     def __init__(self, snapshot=None, interval: float | None = None):
         if snapshot is None:
-            from verbal_code.memstats import snapshot
+            # This process and its children: transcribe_cpp's model lives in
+            # a worker process (MCC-235).
+            from verbal_code.memstats import tree_snapshot as snapshot
         self._snapshot = snapshot
         self._interval = SAMPLE_INTERVAL_S if interval is None else interval
         self._stop = threading.Event()
@@ -379,9 +381,10 @@ class UsageMeter:
                  interval: float | None = None):
         from verbal_code import memstats
 
-        self._cpu = cpu or memstats.cpu_seconds
-        self._engine_ns = engine_ns or memstats.gpu_engine_ns
-        self._devices = devices or memstats.gpu_devices
+        # Counted over this process and its children (the worker, MCC-235).
+        self._cpu = cpu or memstats.tree_cpu_seconds
+        self._engine_ns = engine_ns or memstats.tree_gpu_engine_ns
+        self._devices = devices or memstats.tree_gpu_devices
         self._busy = busy or memstats.device_busy_percent
         self._interval = DEVICE_SAMPLE_S if interval is None else interval
         self.source: str | None = None

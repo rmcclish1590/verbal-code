@@ -221,6 +221,44 @@ def snapshot(
     return MemorySnapshot(rss=rss, pss=pss, vram=vram)
 
 
+def descendants(pid: int | None = None, proc_root: str = PROC_ROOT) -> list[int]:
+    """Every live child of ``pid``, recursively (the transcribe.cpp worker,
+    MCC-235), from each thread's ``task/<tid>/children``. Never raises."""
+    pid = os.getpid() if pid is None else pid
+    found: list[int] = []
+    todo = [pid]
+    while todo:
+        parent = todo.pop()
+        try:
+            tids = os.listdir(f"{proc_root}/{parent}/task")
+        except OSError:
+            continue
+        for tid in tids:
+            text = _read(f"{proc_root}/{parent}/task/{tid}/children") or ""
+            for child in text.split():
+                if child.isdigit() and int(child) not in found:
+                    found.append(int(child))
+                    todo.append(int(child))
+    return found
+
+
+def _sum(values: list[int | None]) -> int | None:
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
+def tree_snapshot(pid: int | None = None, proc_root: str = PROC_ROOT,
+                  **kwargs) -> MemorySnapshot:
+    """:func:`snapshot` summed over ``pid`` and its descendants: what the
+    app costs with its worker (MCC-235). Never raises."""
+    pid = os.getpid() if pid is None else pid
+    snaps = [snapshot(p, proc_root, **kwargs)
+             for p in [pid, *descendants(pid, proc_root)]]
+    return MemorySnapshot(rss=_sum([s.rss for s in snaps]),
+                          pss=_sum([s.pss for s in snaps]),
+                          vram=_sum([s.vram for s in snaps]))
+
+
 # --- CPU and GPU time (MCC-224) ---------------------------------------------
 
 SYS_ROOT = "/sys"
@@ -318,6 +356,39 @@ def device_busy_percent(pdev: str, sys_root: str = SYS_ROOT) -> int | None:
     except ValueError:
         return None
     return value if value is not None and 0 <= value <= 100 else None
+
+
+def tree_cpu_seconds(pid: int | None = None,
+                     proc_root: str = PROC_ROOT) -> float | None:
+    """:func:`cpu_seconds` of ``pid`` plus its live descendants."""
+    pid = os.getpid() if pid is None else pid
+    values = [cpu_seconds(p, proc_root)
+              for p in [pid, *descendants(pid, proc_root)]]
+    return None if values[0] is None else sum(v for v in values if v is not None)
+
+
+def tree_gpu_engine_ns(pid: int | None = None, proc_root: str = PROC_ROOT,
+                       sys_root: str = SYS_ROOT) -> int | None:
+    """:func:`gpu_engine_ns` of ``pid`` plus its live descendants; None
+    when any of them can't be read."""
+    pid = os.getpid() if pid is None else pid
+    total = 0
+    for p in [pid, *descendants(pid, proc_root)]:
+        value = gpu_engine_ns(p, proc_root, sys_root)
+        if value is None:
+            return None
+        total += value
+    return total
+
+
+def tree_gpu_devices(pid: int | None = None,
+                     proc_root: str = PROC_ROOT) -> list[str]:
+    """:func:`gpu_devices` of ``pid`` and its live descendants."""
+    pid = os.getpid() if pid is None else pid
+    found: list[str] = []
+    for p in [pid, *descendants(pid, proc_root)]:
+        found += [d for d in gpu_devices(p, proc_root) if d not in found]
+    return found
 
 
 def mem_available(meminfo: str = f"{PROC_ROOT}/meminfo") -> int | None:
