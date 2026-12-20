@@ -12,6 +12,17 @@ below as MCC-NN).
 
 ### Added
 
+- `docs/transcribe-cpp-vulkan-spike.md`: Parakeet TDT 0.6B v2 and Granite
+  Speech 5.0 TurboCTC measured on an RX 9060 XT through transcribe.cpp and
+  Vulkan, with the Gate 0 recommendation
+  ([MCC-227](https://linear.app/mcclish-products/issue/MCC-227),
+  [MCC-228](https://linear.app/mcclish-products/issue/MCC-228),
+  [MCC-229](https://linear.app/mcclish-products/issue/MCC-229)). Parakeet
+  passes the spike's go criteria at 54 / 116 ms, 136 MB of RAM and 707 MiB
+  of VRAM. Granite is faster but writes no punctuation or capitals. Nothing in
+  the app changes yet; `scripts/spike_transcribe_cpp.py` reruns the
+  measurements.
+
 - A personal dictation test set
   ([MCC-226](https://linear.app/mcclish-products/issue/MCC-226)): 50
   prompts in `scripts/dictation_prompts.json` (code and terminal talk,
