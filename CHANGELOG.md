@@ -12,6 +12,12 @@ below as MCC-NN).
 
 ### Added
 
+- The benchmark waits 5 s before every timed run
+  ([MCC-225](https://linear.app/mcclish-products/issue/MCC-225)), the way
+  the GPU sits idle while you speak, so GPU numbers match a real dictation.
+  `--idle-gap SECONDS` sets it (0 = back to back, the old behaviour). The
+  gap is outside every measurement and is written to `--json`. On an RX 9060
+  XT it makes no difference to Whisper on ROCm (within 2%).
 - The benchmark reports CPU seconds and GPU busy time per dictation
   ([MCC-224](https://linear.app/mcclish-products/issue/MCC-224)).
   `scripts/benchmark_cpu.py` has two new columns, also in `--json`. GPU time

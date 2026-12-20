@@ -886,6 +886,12 @@ kernel doesn't count per process. For a ROCm row the column is the whole GPU's
 `gpu_busy_percent`, sampled every 5 ms and integrated above its idle level,
 and is marked `*`. Keep the GPU otherwise idle while it runs. A value that
 can't be read shows `unread`, and the run carries on.
+Every timed run waits `--idle-gap` seconds first (default 5), the way the GPU
+idles while you speak before a real dictation. The gap is outside every
+measurement, applies to every engine, and is printed above the table and
+written to `--json` as `idle_gap_s`. `--idle-gap 0` runs back to back.
+`--soak` dictations keep their own back-to-back cadence unless `--idle-gap`
+is given explicitly.
 `--app-idle-cpu [SECONDS]` measures the running app instead: its CPU use over
 60 s (by default) as a percentage of one core.
 
@@ -898,7 +904,8 @@ first use.
 
 **Baseline** (Mint 27, MCC-224). Measured on 2026-12-19 on a Ryzen 5 5600G
 with an RX 9060 XT 16 GB (Linux Mint 27, kernel 7.0, Whisper on AMD's ROCm
-7.13 libraries), 3 timed runs per clip, runs back to back. The clips are the
+7.13 libraries), 3 timed runs per clip, each after the default 5 s idle gap
+(`--idle-gap 5`, MCC-225). The clips are the
 3.8 s JFK sample that ships with the sherpa Kroko model (`test_wavs/0.wav`)
 and a 15.3 s espeak-ng dictation, made with:
 
@@ -917,9 +924,15 @@ has no per-process counters; see below).
 
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Whisper `large-v3-turbo` (GPU default) | GPU float16 | 2.5 | 395 / 528 | 1.42 / 1.61 | 290* / 380* | 1857 | 391 | 1100 | 2752 | 2838 | 0% / 0% |
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` | CPU INT8 | 2.2 | 178 / 462 | 1.57 / 3.41 | 0 / 0 | 964 | 741 | 952 | 0 | 0 | 0% / 0% |
-| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 1.9 | 65 / 72 | 1.64 / 5.56 | 0 / 0 | 185 | 157 | 184 | 0 | 0 | 0% / 41.5% |
+| Whisper `large-v3-turbo` (GPU default) | GPU float16 | 2.7 | 378 / 497 | 1.39 / 1.56 | 288* / 378* | 1819 | 391 | 1102 | 2752 | 2838 | 0% / 0% |
+| Parakeet `nemo-parakeet-tdt-0.6b-v2` | CPU INT8 | 2.3 | 173 / 449 | 1.47 / 3.13 | 0 / 0 | 956 | 741 | 954 | 0 | 0 | 0% / 0% |
+| sherpa Kroko Zipformer (live; latency = final flush) | CPU | 2.0 | 58 / 86 | 1.33 / 5.18 | 0 / 0 | 185 | 157 | 184 | 0 | 0 | 0% / 41.5% |
+
+**The idle gap makes no difference to Whisper on ROCm.** With 10 timed runs
+per clip, run twice each way, `large-v3-turbo` took 395–399 / 513–525 ms
+after a 5 s gap and 405–407 / 516–521 ms back to back (`--idle-gap 0`).
+That's within 2%, with the same CPU and GPU time. A run with only 3 timed
+runs varies by about 5%.
 
 A running app that isn't dictating (`--app-idle-cpu`, Whisper loaded on the
 GPU) used **0.02% of one core** over 60 s.
@@ -944,7 +957,7 @@ What it shows:
   (idle VRAM minus the float16 weights), and decoding at `batch_size: 8`
   adds another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
 - **Parakeet on the CPU is faster than Whisper `large-v3-turbo` on the
-  GPU:** 2.2x on the short clip and 14% on the 15 s clip. On Mint 22,
+  GPU:** 2.2x on the short clip and 11% on the 15 s clip. On Mint 22,
   `distil-small.en` on the GPU was faster than Parakeet, and Whisper on the
   CPU was 3–7x slower.
 - **sherpa is the lightest engine** at 185 MB, on CPU only. It is also the
