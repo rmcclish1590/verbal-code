@@ -11,6 +11,8 @@ tailing.
 import logging
 from typing import Any
 
+from verbal_code import APP_NAME
+
 logger = logging.getLogger("verbal_code")
 
 _LATENCY_MARKER = "dictation_latency_ms="
@@ -46,7 +48,7 @@ class LogViewerWindow:
         self._gtk = gtk
         self._log_path = log_path
 
-        self._window = gtk.Window(title="Verbal Code — Latency Log")
+        self._window = gtk.Window(title=f"{APP_NAME} — Latency Log")
         self._window.set_default_size(640, 420)
         self._window.set_position(gtk.WindowPosition.CENTER)
 

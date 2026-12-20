@@ -10,7 +10,7 @@ from typing import TextIO
 
 import yaml
 
-from verbal_code import __version__
+from verbal_code import APP_NAME, __version__
 
 logger = logging.getLogger("verbal_code")
 
@@ -587,7 +587,7 @@ def suggest_gpu_engine(
     if os.path.exists(marker_path):
         return False
     tray.notify(  # type: ignore[attr-defined]
-        "Verbal Code",
+        APP_NAME,
         f"Your GPU can run speech recognition; {engine} runs on the CPU. "
         "Pick a model "
         "marked (GPU) in the Model menu to use it (verbal-code --doctor has "
@@ -917,7 +917,7 @@ class VerbalCode:
             action = f"press {mods}+{key} to start/stop dictation"
         else:
             action = f"hold {mods}+{key} to dictate"
-        print(f"Verbal Code v{__version__} ready \u2014 {action}")
+        print(f"{APP_NAME} v{__version__} ready \u2014 {action}")
         self._arm_idle_timer()
         if hasattr(self.transcriber, "warm_shaders"):
             threading.Thread(target=self._warm_shaders_if_mesa_changed,
@@ -993,7 +993,7 @@ class VerbalCode:
         self.hotkey.start()
         mods_str = "+".join(modifiers)
         logger.info("Hotkey updated to %s+%s", mods_str, key)
-        self.tray.notify("Verbal Code", f"Hotkey changed to {mods_str}+{key}")
+        self.tray.notify(APP_NAME, f"Hotkey changed to {mods_str}+{key}")
 
     def _on_hotkey_unavailable(self, message: str) -> None:
         """The hotkey listener can't read any keyboard: show why (MCC-219).
@@ -1002,7 +1002,7 @@ class VerbalCode:
         if tray is None:
             return
         tray.set_state(self._TrayState.ERROR)
-        tray.notify("Verbal Code: hotkey not working", message)
+        tray.notify(f"{APP_NAME}: hotkey not working", message)
 
     def _on_dictionary_requested(self) -> None:
         from verbal_code.dictionary_editor import DictionaryEditorWindow
@@ -1039,18 +1039,18 @@ class VerbalCode:
 
         if self._recording:
             self.tray.notify(
-                "Verbal Code", "Finish the current dictation before switching models"
+                APP_NAME, "Finish the current dictation before switching models"
             )
             return
         if not self._model_switch_lock.acquire(blocking=False):
             # Another switch, or an idle release (MCC-208), holds the lock.
             self.tray.notify(
-                "Verbal Code", "The model is busy changing; try again in a moment"
+                APP_NAME, "The model is busy changing; try again in a moment"
             )
             return
         try:
             self.tray.set_state(self._TrayState.PROCESSING)
-            self.tray.notify("Verbal Code", f"Loading {engine} ({model})...")
+            self.tray.notify(APP_NAME, f"Loading {engine} ({model})...")
             # Build the new transcriber from a config copy so self.config only
             # changes if the swap actually commits below.
             new_config = copy.deepcopy(self.config)
@@ -1075,7 +1075,7 @@ class VerbalCode:
         except Exception as exc:
             logger.error("Model switch to %s (%s) failed: %s", engine, model, exc)
             self.tray.set_state(self._TrayState.ERROR)
-            self.tray.notify("Verbal Code", "Model switch failed — check logs")
+            self.tray.notify(APP_NAME, "Model switch failed — check logs")
         finally:
             self._model_switch_lock.release()
 
@@ -1110,7 +1110,7 @@ class VerbalCode:
             else self._TrayState.PROCESSING
         )
         self.tray.notify(
-            "Verbal Code", "Dictation in progress — model switch cancelled, try again"
+            APP_NAME, "Dictation in progress — model switch cancelled, try again"
         )
 
     def _switch_load_beside(self, engine: str, model: str, transcriber) -> bool:
@@ -1190,7 +1190,7 @@ class VerbalCode:
         self.tray.set_model(engine, model)
         self._refresh_device()
         self.tray.set_state(self._TrayState.IDLE)
-        self.tray.notify("Verbal Code", f"Now using {engine} ({model})")
+        self.tray.notify(APP_NAME, f"Now using {engine} ({model})")
         self._report_gpu_fallback()
         logger.info("Switched STT to %s (%s)", engine, model)
 
@@ -1273,7 +1273,7 @@ class VerbalCode:
             self._max_record_seconds,
         )
         self.tray.notify(
-            "Verbal Code", "Maximum recording length reached — transcribing"
+            APP_NAME, "Maximum recording length reached — transcribing"
         )
         self._on_dictation_stop()
 
@@ -1320,7 +1320,7 @@ class VerbalCode:
             logger.error("Live injection failed: %s", exc)
             if _is_ydotoold_missing(exc):
                 self.tray.set_state(self._TrayState.ERROR)
-                self.tray.notify("Verbal Code: can't type", str(exc))
+                self.tray.notify(f"{APP_NAME}: can't type", str(exc))
 
     def _on_dictation_stop(self) -> None:
         # Timer for the release→text-on-screen latency metric; this handler
@@ -1396,7 +1396,7 @@ class VerbalCode:
             logger.error("Live transcription failed: %s", self._stream_failure)
             self._stream_failure = None
             self.tray.set_state(self._TrayState.ERROR)
-            self.tray.notify("Verbal Code", "Live transcription failed — check logs")
+            self.tray.notify(APP_NAME, "Live transcription failed — check logs")
             return False
         try:
             tail = self.transcriber.stream_finalize()
@@ -1479,7 +1479,7 @@ class VerbalCode:
             logger.error("Transcription failed: %s", exc)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify(
-                "Verbal Code", "Transcription failed \u2014 check logs for details"
+                APP_NAME, "Transcription failed \u2014 check logs for details"
             )
             return None
 
@@ -1578,7 +1578,7 @@ class VerbalCode:
             # engine's lazy load, or the live stream); this says why.
             logger.error("Reloading the model failed: %s", failure)
             self.tray.set_device("none")
-            self.tray.notify("Verbal Code",
+            self.tray.notify(APP_NAME,
                              f"Reloading the model failed: {failure} — check logs")
             return
         logger.info("Model reloaded in %.2fs", time.monotonic() - t0)
@@ -1609,7 +1609,7 @@ class VerbalCode:
         reason = getattr(transcriber, "fallback_reason", None) or "unknown cause"
         name = getattr(transcriber, "display_name", "Whisper")
         self.tray.notify(
-            "Verbal Code",
+            APP_NAME,
             f"{name} is running on the CPU: {reason} (run verbal-code --doctor)",
         )
 
@@ -1619,7 +1619,7 @@ class VerbalCode:
         logger.error("%s", exc)
         self.tray.set_device("none")
         self.tray.set_state(self._TrayState.ERROR)
-        self.tray.notify("Verbal Code: model file failed its check", str(exc))
+        self.tray.notify(f"{APP_NAME}: model file failed its check", str(exc))
 
     def _report_gpu_required(self, exc: Exception) -> None:
         """gpu_required and no GPU: error state with the reason, no CPU
@@ -1627,7 +1627,7 @@ class VerbalCode:
         self.tray.set_device("none")
         self.tray.set_state(self._TrayState.ERROR)
         self.tray.notify(
-            "Verbal Code",
+            APP_NAME,
             f"GPU required but unavailable: {exc}. The next dictation tries "
             "the GPU again (run verbal-code --doctor)",
         )
@@ -1659,7 +1659,7 @@ class VerbalCode:
             log_memory("after GPU retry", current_selection(self.config),
                        transcriber)
             name = getattr(transcriber, "display_name", "Whisper")
-            self.tray.notify("Verbal Code", f"{name} is back on the GPU")
+            self.tray.notify(APP_NAME, f"{name} is back on the GPU")
         except Exception as exc:  # noqa: BLE001 — a retry must never break the app
             logger.warning("GPU retry failed: %s", exc)
         finally:
@@ -1719,10 +1719,10 @@ class VerbalCode:
             self.tray.set_state(self._TrayState.ERROR)
             if _is_ydotoold_missing(exc):
                 # The fix itself, not "check logs" (MCC-219).
-                self.tray.notify("Verbal Code: can't type", str(exc))
+                self.tray.notify(f"{APP_NAME}: can't type", str(exc))
             else:
                 self.tray.notify(
-                    "Verbal Code", "Injection failed \u2014 check logs for details"
+                    APP_NAME, "Injection failed \u2014 check logs for details"
                 )
             return False
 
@@ -1954,7 +1954,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "(used by install.sh) and exit",
     )
     parser.add_argument(
-        "--version", action="version", version=f"Verbal Code {__version__}"
+        "--version", action="version", version=f"{APP_NAME} {__version__}"
     )
     return parser
 

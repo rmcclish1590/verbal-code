@@ -423,6 +423,15 @@ below as MCC-NN).
 
 ### Fixed
 
+- The tray icon's tooltip says "Verbal Code" instead of "__main__.py"
+  ([MCC-244](https://linear.app/mcclish-products/issue/MCC-244)). The tray
+  names the program (`GLib.set_prgname("verbal-code")`,
+  `set_application_name("Verbal Code")`) before GTK starts, and gives the
+  indicator a title. Its windows, the window list and notifications take
+  the name from the same constant, `verbal_code.APP_NAME`. The indicator id,
+  the menu and how the app is launched are unchanged, so `update.sh`,
+  `uninstall.sh` and `--doctor` still find it.
+
 - Wayland sessions, now fully supported by Cinnamon on Linux Mint 27, are
   set up and explained (MCC-219). Run from a Wayland session, `install.sh`
   and `update.sh` install `ydotool`, which types into native Wayland
