@@ -1,4 +1,9 @@
-# Spike: Parakeet on the RX 9060 XT through transcribe.cpp and Vulkan (MCC-227)
+# Spike: transcribe.cpp on the RX 9060 XT through Vulkan (MCC-227, MCC-228)
+
+Parakeet TDT 0.6B v2 (MCC-227) and Granite Speech 5.0 TurboCTC (MCC-228,
+[below](#granite-speech-50-turboctc-mcc-228)), measured with the same harness.
+
+## Parakeet TDT 0.6B v2 (MCC-227)
 
 **Result: all four go criteria pass.** Parakeet TDT 0.6B v2 on Vulkan is 3.2x
 (short clip) to 3.9x (15 s clip) faster than Parakeet on the CPU. It uses a
@@ -15,7 +20,7 @@ scratch directory (`/var/tmp/vc-spike`). The library was installed there with
 afterwards (file list, sizes, mtimes and config hashes compared). Time spent:
 about two hours of the two-day box.
 
-## Go criteria
+### Go criteria
 
 | Criterion | Result | |
 |---|---|---|
@@ -26,7 +31,7 @@ about two hours of the two-day box.
 
 All four had to hold.
 
-## Results
+### Results
 
 Same harness for every row: `scripts/benchmark_cpu.py`'s child process
 (`benchmark_model`), 10 timed runs per clip for the Vulkan rows and 3 for the
@@ -44,6 +49,11 @@ running app holds between dictations.
 | **Parakeet TDT 0.6B v2, transcribe.cpp** | **Vulkan Q8_0** | **0.36** | **54 / 116** | **0.20 / 0.53** | **18 / 32** | **143** | **136** | **707** | **770** | **0% / 0%** |
 | same, `GGML_VK_DISABLE_COOPMAT=1` | Vulkan Q8_0 | 0.36 | 62 / 120 | 0.20 / 0.53 | 26 / 43 | 139 | 132 | 706 | 769 | 0% / 0% |
 | same, transcribe.cpp's CPU backend | CPU Q8_0 | 0.36 | 237 / 866 | 1.88 / 6.99 | 0 / 0 | 1185 | 1118 | 0 | 0 | 0% / 0% |
+| **Granite Speech 5.0 470M TurboCTC, transcribe.cpp** (MCC-228) | **Vulkan Q8_0** | **0.25** | **29 / 55** | **0.03 / 0.05** | **16 / 28** | **118** | **113** | **495** | **520** | **0% / 0%**† |
+| Granite Speech 5.0 470M TurboCTC-nc | Vulkan Q8_0 | 0.29 | 32 / 52 | 0.03 / 0.05 | 16 / 28 | 119 | 114 | 495 | 520 | 0% / 0%† |
+
+† Granite's WER ignores what it lacks: WER compares lowercase words without
+punctuation, and Granite writes neither capitals nor punctuation.
 
 \* Whisper's GPU time is the whole GPU's `gpu_busy_percent` integrated over
 the run: ROCm work has no per-process counter (MCC-224). The Vulkan rows use
@@ -59,7 +69,7 @@ Against the PRD targets:
 | Host RAM 300 MB | 136 MB used, 143 MB peak (benchmark process; the app's tray adds its own) | met |
 | VRAM 1,000 MiB | 707 MiB used, 770 MiB peak | met |
 
-## Setup
+### Setup
 
 - `transcribe-cpp` **0.6.0**: `transcribe_cpp-0.6.0-py3-none-any.whl`,
   SHA-256 `332a5bd73a62b6d63d6b2f06e4b52d9b3c2322de3674ba34609e75947cfae6b1`.
@@ -84,7 +94,7 @@ Against the PRD targets:
   `set`, `reliability`, `load`, `unload` and `samples` commands used below.
   Nothing in the app imports it.
 
-## Answers
+### Answers
 
 1. **Does Vulkan load, and does it pick the RX 9060 XT?** Yes. The wheel's
    Vulkan module loads and finds one device, `AMD Radeon RX 9060 XT (RADV
@@ -165,7 +175,7 @@ needed (answer 2). Notes for Phase 1:
 - Shader compilation and Vulkan init cost about 240 ms and 56 MB once per
   process.
 
-## What would change the answer
+### What would change the answer
 
 - A Mesa update that regresses RADV on GFX12. That could show up as empty
   text, which is what the RX 9070 XT report saw. Re-run
@@ -187,3 +197,100 @@ needed (answer 2). Notes for Phase 1:
   $P scripts/spike_transcribe_cpp.py unload --wav dictation.wav
   $P scripts/spike_transcribe_cpp.py set --set-dir <set>
   ```
+
+## Granite Speech 5.0 TurboCTC (MCC-228)
+
+**Result: Granite doesn't replace Parakeet as the default.** It is about twice
+as fast as Parakeet on this card and uses almost no CPU, but it writes no
+punctuation or capitals, and it drops the spoken word "dot", which breaks
+dictated addresses.
+
+Same machine, harness, settings and isolation as above, on 2026-12-19. Each
+model ran in its own process, so the memory figures are for Granite alone.
+Time spent: about half an hour.
+
+### Conditions for replacing Parakeet as the default
+
+| Condition | Result | |
+|---|---|---|
+| Faster than Parakeet on this card, both clips | 29 / 55 ms vs 54 / 116 ms | ✓ |
+| WER on the personal set no worse than Parakeet's | **not measured**: the set isn't recorded yet (MCC-226). On the synthetic set it is worse: 7.7% vs 6.9% raw, 6.5% vs 5.4% typed | — |
+| Punctuation and capitals without a second model or pass | none produced, in either variant, with any setting | ✗ |
+| 0 failures in 100 mixed-length dictations | 0 of 100, both variants | ✓ |
+
+All four had to hold, so this is a fail. The accuracy comparison is
+incomplete until the personal set exists, but it can't change the answer:
+the punctuation condition already fails.
+
+### Models
+
+| File | Variant | Quantisation | Size (bytes) | SHA-256 |
+|---|---|---|---|---|
+| `granite-speech-5.0-470m-turboctc-Q8_0.gguf` | `granite-speech-5.0-470m-turboctc` (Apache-2.0) | Q8_0 | 505,606,496 | `0408fe0b33be19af5be423d8ba6b43768608b6f065e1ac97b78c84b55c140738` |
+| `granite-speech-5.0-470m-turboctc-nc-Q8_0.gguf` | `granite-speech-5.0-470m-turboctc-nc` (CC-BY-NC-SA-4.0) | Q8_0 | 505,885,856 | `383ab69dc940f441fb7064e8aa41f71ac2d24d5bc4c64b6d17167a044c68c03d` |
+
+From `handy-computer/granite-speech-5.0-470m-turboctc-gguf` at commit
+`0cf5be9f` and `handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf` at
+`73e511af`, each checked against Hugging Face's LFS SHA-256.
+
+### Answers
+
+1. **Latency:** 29 / 55 ms with the 5 s gap, 25 / 57 ms without (10 runs each).
+   The nc variant measured 32 / 52 and 25 / 54 ms. That's 1.7–2.2x faster than
+   Parakeet on Vulkan, far short of the 3.5x the leaderboard's batched NVIDIA
+   numbers suggest: at one dictation per call, fixed costs dominate.
+2. **Resources per dictation:** 0.03 / 0.05 CPU seconds (Parakeet on Vulkan:
+   0.20 / 0.53; CTC has no decoder loop on the CPU), 16 / 28 ms of GPU time,
+   113 MB host PSS in use, 495 MiB VRAM in use, 520 MiB peak.
+3. **Size and load:** 506 MB for Q8_0. Load is 257 ms with the file in the
+   page cache and 402 ms cold, including the library import and Vulkan init.
+   An in-process reload takes 184 ms. With an empty shader cache the first run
+   takes 456 ms, against 75–85 ms with a warm one.
+4. **Reliability:** 0 failures in the same 100 mixed-length dictations, for
+   both variants. Latency median 59–60 ms, max 90–94 ms. PSS grew 4.0% over
+   the 100 (209 → 217 MB) against Parakeet's 0.5%, inside the 5% limit but
+   worth watching. VRAM went 495 → 505 MiB.
+5. **Output form:** all lowercase, no punctuation, in both variants.
+   `model.supports("pnc")` is false, and `run(pnc="on")` returns the same
+   text. Spoken commands come through as words ("question mark", "period"),
+   so Verbal Code's own text processing turns them into punctuation and
+   capitalises after them, but nothing else is capitalised or punctuated. The
+   word "dot" is usually dropped, so addresses can't be dictated: all 8
+   address prompts in the synthetic set were typed wrong (Parakeet: 4).
+
+   | Audio | Parakeet TDT 0.6B v2 | Granite TurboCTC | Granite TurboCTC-nc |
+   |---|---|---|---|
+   | JFK, 3.8 s | Ask not what your country can do for you. Ask what you can do for your country. | ask not what your country can do for you ask what you can do for your country | ask not what your country can do for you ask what you can do for your country |
+   | Dictation, 15.3 s | Please send the quarterly report to the team by Friday. The build failed again, because the test runner could not find the configuration file, so check the path in the settings, and run it one more time before the review meeting. | please send the quarterly report to the team by friday the build failed again because the test runner could not find the configuration file so check the path in the settings and run it one more time before the review meeting | (same as TurboCTC) |
+   | Set prompt 15 ("can you send me the slides from yesterday question mark") | Can you send me the slides from yesterday question mark? | can you send me the slides from yesterday question mark | can you send me the slides from yesterday question mark |
+   | Set prompt 39 ("send it to jane dot doe at example dot com period") | Send it to jane.go at example.com period. | send it to jane doe example com period | send it to jane example com period |
+
+6. **Accuracy:** not measured on the personal set, which isn't recorded yet,
+   so this comparison is incomplete. On the synthetic espeak-ng reading of the
+   50 prompts:
+
+   | Model | Raw WER | Typed WER | Typed wrong | Of which addresses |
+   |---|---|---|---|---|
+   | Parakeet, transcribe.cpp Vulkan | 6.9% | 5.4% | 18 | 4 of 8 |
+   | Granite TurboCTC | 7.7% | 6.5% | 27 | 8 of 8 |
+   | Granite TurboCTC-nc | 8.0% | 6.7% | 22 | 8 of 8 |
+
+**Differences from Parakeet on the benchmark clips, word by word:** none in
+the words. Both variants produce exactly Parakeet's words for both clips. The
+differences are only in form:
+- JFK: Parakeet capitalises "Ask" (twice) and ends both sentences with ".".
+- Dictation: Parakeet capitalises "Please", "Friday" and "The". It adds "."
+  after "Friday" and "meeting", and "," after "again", "file" and "settings".
+
+**Vocabulary biasing:** `model.supports("vocabulary")` is **false** for Granite
+and **true** for Parakeet TDT 0.6B v2. So the PRD's plan to pass dictionary
+terms to the engine works only with Parakeet.
+
+### What would change the answer
+
+A Granite release with punctuation and capitals, or a TurboCTC export that
+keeps "dot". The leaderboard's speed advantage doesn't carry over to single
+dictations on this card (2x, not 3.5x). With Parakeet on Vulkan already at
+54 / 116 ms, the extra speed is worth less than correct dictation. Re-test
+with `spike_transcribe_cpp.py samples`, `bench` and `set` using
+`--variants granite-speech-5.0-470m-turboctc`.
