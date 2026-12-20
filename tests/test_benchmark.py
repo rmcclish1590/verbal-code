@@ -542,3 +542,111 @@ class TestAppIdleCpu:
         assert "App pid 42: 0.25% of one core over 5 s" in capsys.readouterr().out
         monkeypatch.setattr(bench, "app_idle_cpu", lambda s: None)
         assert bench.main(["--app-idle-cpu"]) == 1
+
+
+class TestIdleGap:
+    """--idle-gap: an idle pause before every timed run (MCC-225)."""
+
+    def test_option_parsing(self):
+        assert bench._seconds("5") == 5.0 and bench._seconds("0") == 0.0
+        assert bench._seconds("2.5") == 2.5
+        for bad in ("-1", "soon", "nan", "inf"):
+            with pytest.raises(bench.argparse.ArgumentTypeError):
+                bench._seconds(bad)
+
+    @staticmethod
+    def _events(monkeypatch):
+        """A fake clock: sleep advances it and logs, so the test sees the
+        order of gaps and measured windows."""
+        log, clock = [], [0.0]
+        monkeypatch.setattr(bench.time, "perf_counter", lambda: clock[0])
+
+        def sleep(seconds):
+            log.append(("sleep", seconds))
+            clock[0] += seconds
+
+        monkeypatch.setattr(bench.time, "sleep", sleep)
+        return log, clock
+
+    def _meter(self, log, clock):
+        def cpu():
+            return clock[0]
+
+        class Meter(bench.UsageMeter):
+            def measure(self, fn):
+                log.append("window")
+                return super().measure(fn)
+
+        return Meter(cpu=cpu, engine_ns=lambda: 0, devices=lambda: [],
+                     busy=lambda pdev: None)
+
+    def test_batch_gap_precedes_each_timed_run_outside_the_window(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        log, clock = self._events(monkeypatch)
+
+        class Engine(_FakeBatch):
+            def transcribe_batch(self, audio):
+                clock[0] += 0.2
+                log.append("transcribe")
+                return super().transcribe_batch(audio)
+
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda config: Engine())
+        result = bench.benchmark_model("parakeet", "m", [_clip()], 2, None,
+                                       snapshot=lambda: _Snap(1, None),
+                                       meter=self._meter(log, clock), idle_gap=5)
+        assert result.error is None
+        runs = [e for e in log if e != ("sleep", 0)]
+        # warm-up, then per timed run: gap, window, transcribe.
+        assert runs == ["transcribe",
+                        ("sleep", 5), "window", "transcribe",
+                        ("sleep", 5), "window", "transcribe"]
+        clip = result.clips[0]
+        assert clip.latency_ms == pytest.approx(200)
+        assert clip.cpu_s == pytest.approx(0.2)  # the gap isn't CPU time
+
+    def test_live_gap_skips_the_warm_up(self, monkeypatch, fake_engine):
+        log, clock = self._events(monkeypatch)
+        fake_engine(_FakeLive)
+        bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+                              snapshot=lambda: _Snap(1, None),
+                              meter=self._meter(log, clock), idle_gap=3)
+        runs = [e for e in log if e != ("sleep", 0)]
+        assert runs == ["window", ("sleep", 3), "window", ("sleep", 3), "window"]
+
+    def test_soak_keeps_its_cadence_unless_asked(self, monkeypatch, fake_engine):
+        log, _clock = self._events(monkeypatch)
+        fake_engine(_FakeBatch)
+        bench.benchmark_model("parakeet", "m", [_clip()], 1, None,
+                              snapshot=lambda: _Snap(1, None), soak=4, idle_gap=5)
+        assert log.count(("sleep", 5)) == 1  # the one timed run
+        log.clear()
+        bench.benchmark_model("parakeet", "m", [_clip()], 1, None,
+                              snapshot=lambda: _Snap(1, None), soak=4, idle_gap=5,
+                              soak_gap=5)
+        assert log.count(("sleep", 5)) == 1 + 4
+
+    def test_cli_default_header_and_json(self, monkeypatch, tmp_path, capsys):
+        calls = []
+
+        def run(engine, model, clips, runs, threads, device, soak, overrides,
+                idle_gap, soak_gap):
+            calls.append((idle_gap, soak_gap))
+            return bench.ModelResult(engine, model, error="stub")
+
+        monkeypatch.setattr(bench, "run_isolated", run)
+        monkeypatch.setattr(bench, "_model_plan",
+                            lambda *a, **k: ([("parakeet", "v2", "cpu")], []))
+        wav = tmp_path / "a.wav"
+        _write_wav(wav, np.zeros(1600, np.int16), 16000, 1)
+        out = tmp_path / "r.json"
+        bench.main(["--wav", str(wav), "--json", str(out)])
+        assert calls[-1] == (5.0, 0.0)
+        assert "Idle gap before each timed run: 5 s" in capsys.readouterr().out
+        assert bench.json.loads(out.read_text())["idle_gap_s"] == 5.0
+
+        bench.main(["--wav", str(wav), "--idle-gap", "0", "--soak", "3"])
+        assert calls[-1] == (0.0, 0.0)
+        bench.main(["--wav", str(wav), "--idle-gap", "2", "--soak", "3"])
+        assert calls[-1] == (2.0, 2.0)

@@ -24,6 +24,11 @@ is amdgpu's device-wide ``gpu_busy_percent`` integrated over the run above
 its idle level, marked ``*`` in the table. ``--app-idle-cpu`` measures a
 running app's idle CPU use instead of benchmarking.
 
+Idle gap (MCC-225): in real use the GPU idles while you speak, then gets one
+short job, so every timed run waits ``--idle-gap`` seconds (default 5) first,
+outside every measured window. ``--idle-gap 0`` runs back to back, as before.
+``--soak`` dictations keep their own cadence unless ``--idle-gap`` is given.
+
 Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
 the clip in capture-sized chunks like a real dictation; ``latency`` is then
@@ -88,6 +93,7 @@ SETTLE_S = 0.5  # pause before the idle-memory reading
 DEVICE_SAMPLE_S = 0.005  # gpu_busy_percent sampler period (ROCm rows)
 DEVICE_BASELINE_READS = 5  # idle gpu_busy_percent reads before each run
 APP_IDLE_SECONDS = 60
+IDLE_GAP_S = 5.0  # default --idle-gap: the pause before every timed run
 MiB = 1024 * 1024
 
 
@@ -381,12 +387,21 @@ def _median(values: list) -> float | None:
     return statistics.median(known) if known and len(known) == len(values) else None
 
 
+def _idle(gap: float) -> None:
+    """The pause before a timed run (MCC-225): GPU clocks drop back as they
+    do while the user speaks. Called outside every measured window."""
+    if gap > 0:
+        time.sleep(gap)
+
+
 def _call(meter: UsageMeter | None, fn):
     return meter.measure(fn) if meter else (fn(), None, None)
 
 
-def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None):
-    """``(latency ms, RTF, text, CPU s, GPU ms)``, medians over ``runs``."""
+def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None,
+                gap: float = 0.0):
+    """``(latency ms, RTF, text, CPU s, GPU ms)``, medians over ``runs``.
+    Each timed run starts after ``gap`` idle seconds, outside its window."""
     transcriber.transcribe_batch(clip.audio)  # untimed warm-up pass
     times, cpus, gpus, text = [], [], [], ""
     def transcribe():
@@ -397,6 +412,7 @@ def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = N
         return out
 
     for _ in range(runs):
+        _idle(gap)
         text, cpu_s, gpu_ms = _call(meter, transcribe)
         cpus.append(cpu_s)
         gpus.append(gpu_ms)
@@ -415,7 +431,8 @@ def _stream_once(transcriber, clip: Clip) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None):
+def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None,
+               gap: float = 0.0):
     """Like :func:`_time_batch`; CPU and GPU time cover the whole streamed
     dictation, not just the final flush."""
     def dictate():
@@ -432,7 +449,9 @@ def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = No
         return parts, marks
 
     finalize_times, compute_times, cpus, gpus, text = [], [], [], [], ""
-    for _ in range(runs + 1):  # first pass is an untimed warm-up
+    for i in range(runs + 1):  # first pass is an untimed warm-up
+        if i:
+            _idle(gap)
         (parts, (t0, t1, t2)), cpu_s, gpu_ms = _call(meter, dictate)
         compute_times.append(t2 - t0)
         finalize_times.append(t2 - t1)
@@ -495,13 +514,15 @@ def soak_growth(before: float | None, after: float | None) -> float | None:
     return (after - before) / before
 
 
-def _soak(transcriber, clips: list[Clip], n: int, sampler, result) -> None:
+def _soak(transcriber, clips: list[Clip], n: int, sampler, result,
+          gap: float = 0.0) -> None:
     """MCC-209: n more dictations, cycling through the clips, with idle
     memory read before (after the timed runs, so the first-decode runtime
     allocation is already counted) and after."""
     before = _settle_snapshot(sampler)
     for i in range(n):
         clip = clips[i % len(clips)]
+        _idle(gap)
         if transcriber.supports_live_streaming:
             _stream_once(transcriber, clip)
         else:
@@ -525,6 +546,8 @@ def benchmark_model(
     soak: int = 0,
     overrides: list[str] | None = None,
     meter: UsageMeter | None = None,
+    idle_gap: float = 0.0,
+    soak_gap: float = 0.0,
 ) -> ModelResult:
     from verbal_code.transcriber import create_transcriber
 
@@ -552,14 +575,14 @@ def benchmark_model(
             timer = _time_live if result.live else _time_batch
             for clip in clips:
                 latency_ms, rtf, text, cpu_s, gpu_ms = timer(transcriber, clip, runs,
-                                                             meter)
+                                                             meter, idle_gap)
                 wer = word_error_rate(clip.reference, text) if clip.reference else None
                 result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer,
                                                cpu_s, gpu_ms))
             used = _settle_snapshot(sampler)
             result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
             if soak:
-                _soak(transcriber, clips, soak, sampler, result)
+                _soak(transcriber, clips, soak, sampler, result, soak_gap)
     except Exception as exc:  # noqa: BLE001 — report and move on
         result.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
         logging.debug("%s", traceback.format_exc())
@@ -577,10 +600,11 @@ def _child(queue, *args) -> None:
     from verbal_code.memstats import pin_mmap_threshold
 
     pin_mmap_threshold()
-    engine, model, _clips, _runs, cpu_threads, device, _snap, _soak, overrides = args
+    (engine, model, _clips, _runs, cpu_threads, device, _snap, _soak, overrides,
+     idle_gap, soak_gap) = args
     apply_ct2_environment(benchmark_config(engine, model, device, cpu_threads,
                                            overrides))
-    queue.put(benchmark_model(*args))
+    queue.put(benchmark_model(*args[:9], idle_gap=idle_gap, soak_gap=soak_gap))
 
 
 def run_isolated(
@@ -592,6 +616,8 @@ def run_isolated(
     device: str = "cpu",
     soak: int = 0,
     overrides: list[str] | None = None,
+    idle_gap: float = 0.0,
+    soak_gap: float = 0.0,
 ) -> ModelResult:
     """Benchmark one model in a fresh process (true per-model peak memory;
     a crash in native code can't take the whole run down)."""
@@ -600,7 +626,7 @@ def run_isolated(
     proc = ctx.Process(
         target=_child,
         args=(queue, engine, model, clips, runs, cpu_threads, device, None, soak,
-              overrides),
+              overrides, idle_gap, soak_gap),
     )
     proc.start()
     try:
@@ -714,9 +740,11 @@ def format_soak_table(results: list[ModelResult]) -> str:
     return "\n".join(out)
 
 
-def results_json(results: list[ModelResult], clips: list[Clip]) -> str:
+def results_json(results: list[ModelResult], clips: list[Clip],
+                 idle_gap: float | None = None) -> str:
     """Every raw number, for the README table and later comparisons."""
     return json.dumps({
+        "idle_gap_s": idle_gap,
         "clips": [{"name": c.name, "seconds": round(c.seconds, 3)} for c in clips],
         "results": [dataclasses.asdict(r) for r in results],
     }, indent=2)
@@ -811,6 +839,17 @@ def _devices(value: str) -> tuple[str, ...]:
     return devices
 
 
+def _seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if not seconds >= 0 or seconds == float("inf"):
+        raise argparse.ArgumentTypeError(
+            f"want a number of seconds >= 0, not {value!r}")
+    return seconds
+
+
 def _load_clips(args) -> list[Clip]:
     clips = record_clips() if args.record else []
     for path in args.wav or []:
@@ -861,8 +900,16 @@ def main(argv: list[str] | None = None) -> int:
         help="measure the running app's CPU use while idle (default "
              f"{APP_IDLE_SECONDS} s) as a percentage of one core, then exit",
     )
+    parser.add_argument(
+        "--idle-gap", type=_seconds, default=None, metavar="SECONDS",
+        help=f"idle pause before every timed run (default {IDLE_GAP_S:g}; 0 = "
+             "back to back). Not counted in any measurement. Applies to --soak "
+             "dictations only when given explicitly",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
+    idle_gap = IDLE_GAP_S if args.idle_gap is None else args.idle_gap
+    soak_gap = 0.0 if args.idle_gap is None else args.idle_gap
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
 
     if args.app_idle_cpu is not None:
@@ -892,12 +939,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  benchmarking {engine} / {model} on {device} ...", flush=True)
         results.append(run_isolated(engine, model, clips, args.runs,
                                     args.cpu_threads, device, args.soak,
-                                    args.overrides))
+                                    args.overrides, idle_gap, soak_gap))
 
     order = {key: i for i, key in enumerate(plan)}
     results.sort(key=lambda r: (r.error is not None,
                                 order.get((r.engine, r.model, r.device), 99)))
     print()
+    print(f"Idle gap before each timed run: {idle_gap:g} s")
     print(format_table(results))
     soak_table = format_soak_table(results)
     if soak_table:
@@ -905,7 +953,7 @@ def main(argv: list[str] | None = None) -> int:
         print(soak_table)
     if args.json:
         with open(args.json, "w") as f:
-            f.write(results_json(results, clips) + "\n")
+            f.write(results_json(results, clips, idle_gap) + "\n")
         print(f"\nRaw results written to {args.json}")
     return 0
 
