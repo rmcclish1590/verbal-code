@@ -881,3 +881,46 @@ class TestSwitchSoak:
         assert not self._run(150)[0].passed()  # +8.7%
         assert not self._run(140, vram_after=700)[0].passed()
         assert "FAIL" in bench.format_switch_soak(self._run(150)[0])
+
+
+class TestFromReleased:
+    """--from-released (MCC-237): reload while the clip plays."""
+
+    def test_unloads_reloads_during_speech_and_compares_with_warm(
+            self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        events: list[str] = []
+
+        class Slow(_FakeBatch):
+            def load_model(self):
+                events.append("load")
+                bench.time.sleep(0.05)
+
+            def unload_model(self):
+                events.append("unload")
+
+            def transcribe_batch(self, audio):
+                events.append("run")
+                return super().transcribe_batch(audio)
+
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda c: Slow())
+        sleeps = []
+        real_sleep = bench.time.sleep
+        monkeypatch.setattr(bench.time, "sleep",
+                            lambda s: sleeps.append(s) or real_sleep(min(s, 0.01)))
+        clip = _clip()
+        result = bench.benchmark_model("parakeet", "m", [clip], 2, None,
+                                       snapshot=lambda: _Snap(1, None),
+                                       from_released=True)
+        assert result.error is None
+        row = result.clips[0]
+        assert row.released_ms is not None and row.warm_ms is not None
+        # Each released run: unload, load (on a thread, during the clip),
+        # a run once speech ends, then a warm run.
+        tail = events[-8:]
+        assert tail.count("unload") == 2 and tail.count("load") == 2
+        assert clip.seconds in sleeps  # the clip "played" in real time
+        text = bench.format_from_released([result])
+        assert "released" in text and "budget 300" in text

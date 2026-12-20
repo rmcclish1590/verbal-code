@@ -784,3 +784,74 @@ class TestIdleRelease:
         assert app.injector.injected == ["Hello from the GPU. "]
         assert not app._released
         app._cancel_idle_timer()
+
+
+class _GatedModelLoad:
+    """Holds the fake library's Model() until ``gate`` is set: a worker
+    whose start and load are slow (MCC-237)."""
+
+    def __init__(self, fake_tc, gate):
+        self.started = threading.Event()
+        original = fake_tc.module.Model
+        outer = self
+
+        class Model(original):
+            def __init__(self, *args, **kwargs):
+                outer.started.set()
+                assert gate.wait(5)
+                super().__init__(*args, **kwargs)
+
+        fake_tc.module.Model = Model
+
+
+class TestPressWhileReleased:
+    """MCC-237: the press starts the load while the audio records."""
+
+    def _released_app(self, fake_tc):
+        from tests.test_idle_release import _app
+
+        t = _transcriber()
+        t.load_model()
+        app = _app(t)
+        app._on_idle_timeout()
+        assert app._released
+        return app, t
+
+    def test_recording_starts_while_the_load_runs(self, fake_tc, model_file):
+        from tests.test_app_dictation import _FakeCapture
+        from tests.test_idle_release import _speech
+
+        app, t = self._released_app(fake_tc)
+        gate = threading.Event()
+        load = _GatedModelLoad(fake_tc, gate)
+        app.capture = _FakeCapture(_speech())
+        app._on_dictation_start()
+        # The press returned with the microphone open and the load running.
+        assert app.capture.started
+        assert load.started.wait(5) and not gate.is_set()
+        # A short dictation: released before the load finishes. It waits,
+        # then transcribes everything that was recorded.
+        stopper = threading.Thread(target=app._on_dictation_stop)
+        stopper.start()
+        stopper.join(timeout=0.2)
+        assert stopper.is_alive() and app.injector.injected == []
+        gate.set()
+        stopper.join(timeout=5)
+        assert fake_tc.runs[-1] == len(_speech())
+        assert app.injector.injected == ["Hello from the GPU. "]
+        assert t.device == "vulkan"
+        app._cancel_idle_timer()
+
+    def test_a_failed_load_is_transcribed_by_the_cpu_fallback(
+            self, fake_tc, model_file, fake_cpu):
+        from tests.test_app_dictation import _FakeCapture
+        from tests.test_idle_release import _speech
+
+        app, t = self._released_app(fake_tc)
+        fake_tc.fail_load = RuntimeError("vk::DeviceLostError")
+        app.capture = _FakeCapture(_speech())
+        app._on_dictation_start()
+        app._on_dictation_stop()
+        assert app.injector.injected == ["Hello from the CPU. "]
+        assert t.device == "cpu" and fake_cpu[0].audio == [len(_speech())]
+        app._cancel_idle_timer()

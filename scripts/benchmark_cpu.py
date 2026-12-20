@@ -139,6 +139,15 @@ class ClipResult:
     # thread of the child; gpu_ms is None when it couldn't be read.
     cpu_s: float | None = None
     gpu_ms: float | None = None
+    # --from-released (MCC-237): latency from the end of speech to text when
+    # the model was released and reloads while the clip "is spoken", and
+    # the warm latency it is compared with; medians over the runs.
+    released_ms: float | None = None
+    warm_ms: float | None = None
+
+
+#: The most a dictation from the released state may add (MCC-237).
+FROM_RELEASED_BUDGET_MS = 300
 
 
 @dataclass
@@ -508,6 +517,54 @@ def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = N
     return latency * 1000, latency / clip.seconds, text, _median(cpus), _median(gpus)
 
 
+def _time_from_released(transcriber, clip: Clip, runs: int,
+                        gap: float = 0.0) -> tuple[float, float]:
+    """``(released ms, warm ms)``, medians over ``runs`` (MCC-237).
+
+    A released run does what the app does on a hotkey press while the model
+    is released: unload, then start the load on a thread while the clip
+    plays in real time (the user speaking), then transcribe once speech
+    ends, after waiting for whatever is left of the load. Latency runs from
+    the end of speech to the text. A warm run follows each, on the model
+    just loaded, so both see the same GPU state.
+    """
+    import threading
+
+    released, warm = [], []
+    for _ in range(runs):
+        _idle(gap)
+        transcriber.unload_model()
+        loader = threading.Thread(target=transcriber.load_model)
+        loader.start()  # the hotkey press
+        time.sleep(clip.seconds)  # recording while the user speaks
+        t0 = time.perf_counter()  # the release
+        loader.join()
+        transcriber.transcribe_batch(clip.audio)
+        released.append(time.perf_counter() - t0)
+        _idle(gap)
+        t0 = time.perf_counter()
+        transcriber.transcribe_batch(clip.audio)
+        warm.append(time.perf_counter() - t0)
+    return statistics.median(released) * 1000, statistics.median(warm) * 1000
+
+
+def format_from_released(results: list[ModelResult]) -> str:
+    """One line per clip: released and warm latency, and the difference
+    against FROM_RELEASED_BUDGET_MS."""
+    lines = []
+    for r in results:
+        for c in r.clips:
+            if c.released_ms is None or c.warm_ms is None:
+                continue
+            extra = c.released_ms - c.warm_ms
+            verdict = "pass" if extra <= FROM_RELEASED_BUDGET_MS else "OVER"
+            lines.append(f"{r.engine} / {r.model} {c.clip}: released "
+                         f"{c.released_ms:.0f} ms, warm {c.warm_ms:.0f} ms, "
+                         f"+{extra:.0f} ms (budget {FROM_RELEASED_BUDGET_MS}): "
+                         f"{verdict}")
+    return "\n".join(lines)
+
+
 def _stream_once(transcriber, clip: Clip) -> str:
     """One live dictation: feed the clip in capture-sized chunks, flush."""
     transcriber.reset()
@@ -636,6 +693,7 @@ def benchmark_model(
     meter: UsageMeter | None = None,
     idle_gap: float = 0.0,
     soak_gap: float = 0.0,
+    from_released: bool = False,
 ) -> ModelResult:
     from verbal_code.transcriber import create_transcriber
 
@@ -669,6 +727,10 @@ def benchmark_model(
                                                cpu_s, gpu_ms))
             used = _settle_snapshot(sampler)
             result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
+            if from_released and not result.live:
+                for clip, clip_result in zip(clips, result.clips, strict=True):
+                    clip_result.released_ms, clip_result.warm_ms = \
+                        _time_from_released(transcriber, clip, runs, idle_gap)
             if soak:
                 _soak(transcriber, clips, soak, sampler, result, soak_gap)
     except Exception as exc:  # noqa: BLE001 — report and move on
@@ -689,10 +751,11 @@ def _child(queue, *args) -> None:
 
     pin_mmap_threshold()
     (engine, model, _clips, _runs, cpu_threads, device, _snap, _soak, overrides,
-     idle_gap, soak_gap) = args
+     idle_gap, soak_gap, from_released) = args
     apply_ct2_environment(benchmark_config(engine, model, device, cpu_threads,
                                            overrides))
-    queue.put(benchmark_model(*args[:9], idle_gap=idle_gap, soak_gap=soak_gap))
+    queue.put(benchmark_model(*args[:9], idle_gap=idle_gap, soak_gap=soak_gap,
+                              from_released=from_released))
 
 
 def run_isolated(
@@ -706,6 +769,7 @@ def run_isolated(
     overrides: list[str] | None = None,
     idle_gap: float = 0.0,
     soak_gap: float = 0.0,
+    from_released: bool = False,
 ) -> ModelResult:
     """Benchmark one model in a fresh process (true per-model peak memory;
     a crash in native code can't take the whole run down)."""
@@ -714,7 +778,7 @@ def run_isolated(
     proc = ctx.Process(
         target=_child,
         args=(queue, engine, model, clips, runs, cpu_threads, device, None, soak,
-              overrides, idle_gap, soak_gap),
+              overrides, idle_gap, soak_gap, from_released),
     )
     proc.start()
     try:
@@ -1329,6 +1393,13 @@ def main(argv: list[str] | None = None) -> int:
              "idle PSS/VRAM before and after (memory-growth check)",
     )
     parser.add_argument(
+        "--from-released", action="store_true",
+        help="after the timed runs, time each clip from the released state: "
+             "unload, reload while the clip plays in real time, transcribe; "
+             f"reports the latency against a warm run (budget "
+             f"{FROM_RELEASED_BUDGET_MS} ms; batch engines)",
+    )
+    parser.add_argument(
         "--switch-soak", type=int, default=0, metavar="N",
         help="switch N times between transcribe_cpp and Parakeet on the CPU "
              "(unload, load, one dictation on the first clip) and check that "
@@ -1419,7 +1490,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  benchmarking {engine} / {model} on {device} ...", flush=True)
         results.append(run_isolated(engine, model, clips, args.runs,
                                     args.cpu_threads, device, args.soak,
-                                    args.overrides, idle_gap, soak_gap))
+                                    args.overrides, idle_gap, soak_gap,
+                                    **({"from_released": True}
+                                       if args.from_released else {})))
 
     order = {key: i for i, key in enumerate(plan)}
     results.sort(key=lambda r: (r.error is not None,
@@ -1439,6 +1512,9 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"Idle gap before each timed run: {idle_gap:g} s")
     print(format_table(results))
+    if args.from_released:
+        print("\nFrom the released state (reload while speaking):")
+        print(format_from_released(results) or "  no batch-engine rows")
     soak_table = format_soak_table(results)
     if soak_table:
         print(f"\nMemory soak ({args.soak} dictations per model):")

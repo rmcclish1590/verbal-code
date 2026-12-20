@@ -12,6 +12,13 @@ below as MCC-NN).
 
 ### Added
 
+- `scripts/benchmark_cpu.py --from-released` measures a dictation that
+  starts with the model released: unload, reload while the clip plays,
+  transcribe. It reports the result against a warm run
+  ([MCC-237](https://linear.app/mcclish-products/issue/MCC-237)).
+  transcribe_cpp adds 4 ms on the 3.8 s clip, because the press starts the
+  worker and the model load while you speak.
+
 - Idle release is on by default for transcribe_cpp, at 60 s
   ([MCC-236](https://linear.app/mcclish-products/issue/MCC-236)).
   `stt.release_after_idle_seconds` takes `"auto"`, the new template
