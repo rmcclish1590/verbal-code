@@ -982,8 +982,11 @@ text Verbal Code should type (`expect`).
 ```bash
 $VENV/python scripts/benchmark_cpu.py --record-set     # record, or resume
 $VENV/python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
-    --engines parakeet,whisper --device cpu,cuda    # score engines on it
+    --engines parakeet --models nemo-parakeet-tdt-0.6b-v2    # score an engine on it
 ```
+
+Score GPU Whisper in a separate run with `--device cuda` (`--device cpu,cuda`
+would also run every Whisper model on the CPU, which takes about 15 minutes).
 
 `--record-set [DIR]` shows each prompt and records it from the microphone in
 `audio.device` of your config, at 16 kHz mono. You can play a take back and
@@ -1011,6 +1014,21 @@ Then it lists, per engine, every utterance typed wrong: a word error, or an
 expected address not typed exactly. WER can't see the second kind, because
 `doe@example.com` and `jane.doe@example.com` normalise to the same words.
 Prompts not yet recorded are left out, and the report says how many.
+
+**Baseline (MCC-226).** Recorded once on the reference machine (Ryzen 5 5600G,
+RX 9060 XT, Mint 27): one speaker, the 50 prompts, 5.8 minutes of audio.
+
+| Engine / model | Device | Raw WER | Typed WER | Typed wrong |
+|---|---|---|---|---|
+| Whisper `large-v3-turbo` | GPU (ROCm, float16) | 8.0% | 2.9% | 13 of 50 |
+| Parakeet TDT 0.6B v2 (`nemo-parakeet-tdt-0.6b-v2`) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
+
+Typed WER is what reaches the window. Whisper's raw WER is higher because it
+turns many spoken commands into punctuation itself ("comma" becomes ","),
+which raw WER counts as a missing word. The typed text is the same either
+way. Both engines got the code prompts wrong most often (5–6 of 12). The two
+Vulkan engines measured on the same recordings are in
+[docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md).
 
 ## Requirements
 

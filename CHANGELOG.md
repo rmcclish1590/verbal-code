@@ -21,7 +21,10 @@ below as MCC-NN).
   `~/.local/share/verbal-code-dictation-set/`, outside the repository.
   `--set-dir DIR` scores engines on the recordings: pooled WER on the raw
   output and on the typed text after Verbal Code's own processing, and
-  every utterance typed wrong.
+  every utterance typed wrong. The README has the baseline from one
+  speaker on the reference machine: Whisper `large-v3-turbo` on the GPU
+  types 2.9% of words wrong (13 of 50 utterances), Parakeet on the CPU
+  4.7% (15 of 50).
 - The benchmark waits 5 s before every timed run
   ([MCC-225](https://linear.app/mcclish-products/issue/MCC-225)), the way
   the GPU sits idle while you speak, so GPU numbers match a real dictation.
