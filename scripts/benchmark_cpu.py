@@ -144,6 +144,9 @@ class ClipResult:
     # the warm latency it is compared with; medians over the runs.
     released_ms: float | None = None
     warm_ms: float | None = None
+    # The first dictation after the model loaded (the untimed warm-up
+    # pass), in ms: what a fresh shader cache costs (MCC-238).
+    first_ms: float | None = None
 
 
 #: The most a dictation from the released state may add (MCC-237).
@@ -496,10 +499,15 @@ def _call(meter: UsageMeter | None, fn):
 
 
 def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None,
-                gap: float = 0.0):
+                gap: float = 0.0, first: list[float] | None = None):
     """``(latency ms, RTF, text, CPU s, GPU ms)``, medians over ``runs``.
-    Each timed run starts after ``gap`` idle seconds, outside its window."""
-    transcriber.transcribe_batch(clip.audio)  # untimed warm-up pass
+    Each timed run starts after ``gap`` idle seconds, outside its window.
+    ``first`` receives the warm-up pass's latency in ms: the first
+    dictation after the load (MCC-238)."""
+    t0 = time.perf_counter()
+    transcriber.transcribe_batch(clip.audio)  # warm-up pass: not in the medians
+    if first is not None:
+        first.append((time.perf_counter() - t0) * 1000)
     times, cpus, gpus, text = [], [], [], ""
     def transcribe():
         # Timed in here, so the meter's own reads stay outside the latency.
@@ -695,6 +703,9 @@ def benchmark_model(
     soak_gap: float = 0.0,
     from_released: bool = False,
 ) -> ModelResult:
+    # Imported up front, as the app does at startup: otherwise the first
+    # transcribe_batch pays sounddevice's ~0.3 s import (MCC-238).
+    import verbal_code.audio  # noqa: F401
     from verbal_code.transcriber import create_transcriber
 
     result = ModelResult(engine, model, device=device)
@@ -718,13 +729,18 @@ def benchmark_model(
             meter = meter or UsageMeter()
             result.gpu_busy_source = meter.select_source()
 
-            timer = _time_live if result.live else _time_batch
             for clip in clips:
-                latency_ms, rtf, text, cpu_s, gpu_ms = timer(transcriber, clip, runs,
-                                                             meter, idle_gap)
+                first: list[float] = []
+                if result.live:
+                    timed = _time_live(transcriber, clip, runs, meter, idle_gap)
+                else:
+                    timed = _time_batch(transcriber, clip, runs, meter, idle_gap,
+                                        first=first)
+                latency_ms, rtf, text, cpu_s, gpu_ms = timed
                 wer = word_error_rate(clip.reference, text) if clip.reference else None
                 result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer,
-                                               cpu_s, gpu_ms))
+                                               cpu_s, gpu_ms,
+                                               first_ms=first[0] if first else None))
             used = _settle_snapshot(sampler)
             result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
             if from_released and not result.live:
@@ -1393,6 +1409,17 @@ def main(argv: list[str] | None = None) -> int:
              "idle PSS/VRAM before and after (memory-growth check)",
     )
     parser.add_argument(
+        "--empty-shader-cache", action="store_true",
+        help="run every row with a new, empty MESA_SHADER_CACHE_DIR (as after "
+             "a Mesa update) and report each clip's first dictation after "
+             "load (MCC-238)",
+    )
+    parser.add_argument(
+        "--warm-shaders", action="store_true",
+        help="with --empty-shader-cache: run verbal_code.shader_warmup in its "
+             "own process first, as the installer and the app do",
+    )
+    parser.add_argument(
         "--from-released", action="store_true",
         help="after the timed runs, time each clip from the released state: "
              "unload, reload while the clip plays in real time, transcribe; "
@@ -1468,6 +1495,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give at least one --wav, or --record")
     else:
         clips = _load_clips(args)
+    if args.empty_shader_cache:
+        import subprocess
+        import tempfile
+
+        cache = tempfile.mkdtemp(prefix="vc-mesa-cache-", dir="/var/tmp")
+        os.environ["MESA_SHADER_CACHE_DIR"] = cache  # every child inherits it
+        print(f"Empty Mesa shader cache: {cache}")
+        if args.warm_shaders:
+            line = subprocess.run(
+                [sys.executable, "-m", "verbal_code.shader_warmup"],
+                capture_output=True, text=True, cwd="/").stdout.strip()
+            print(f"Shader warm-up: {line}")
     if args.switch_soak:
         print(f"Switching {args.switch_soak} times ...", flush=True)
         soak = run_switch_soak(DEFAULT_SWITCH_PAIR, args.switch_soak, clips[0],
@@ -1512,6 +1551,14 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(f"Idle gap before each timed run: {idle_gap:g} s")
     print(format_table(results))
+    if args.empty_shader_cache:
+        print("\nFirst dictation after load (empty shader cache"
+              + (", warmed first" if args.warm_shaders else "") + "):")
+        for r in results:
+            for c in r.clips:
+                if c.first_ms is not None:
+                    print(f"  {r.engine} / {r.model} {c.clip}: first "
+                          f"{c.first_ms:.0f} ms, then {c.latency_ms:.0f} ms")
     if args.from_released:
         print("\nFrom the released state (reload while speaking):")
         print(format_from_released(results) or "  no batch-engine rows")

@@ -336,6 +336,29 @@ across the app and its worker process. The release ends the worker, so the
 GPU gets every byte back. The reload times are Gate 0's: a fresh worker
 with the model file in the page cache, and with it cold.
 
+**Shader warm-up** (MCC-238). The GPU compiles a pipeline the first time
+it runs each kind of work, and Mesa keeps the result in its shared on-disk
+cache (`~/.cache/mesa_shader_cache_db` and `mesa_shader_cache`). A Mesa
+update empties it.
+`install.sh` and `update.sh` therefore run one warm-up as a step: noise of
+1 to 25 s through the transcribe_cpp model, about 1 s in total. The step is
+skipped with a note when there is no Vulkan GPU or the model isn't
+downloaded, and it never fails the install. It records the Mesa version in
+the installed-version stamp. On start, the app compares that with the
+running Mesa and, after an update, warms again in the background. Measured
+with `scripts/benchmark_cpu.py --empty-shader-cache` (a new, empty cache,
+as after a Mesa update), first dictation after load, RX 9060 XT:
+
+| | 3.8 s clip | 15 s clip |
+|---|---|---|
+| Mesa updated, no warm-up | 157 ms | 248 ms |
+| Mesa updated, warmed (`--warm-shaders`) | 62 ms | 110 ms |
+| New process, warm cache (as after a reboot) | 56 ms | 101 ms |
+| Later dictations | 50 ms | 98 ms |
+
+The targets are 150 and 250 ms. `uninstall.sh` leaves Mesa's caches in
+place, because other programs use them.
+
 The reload hides behind your speech (MCC-237).
 `scripts/benchmark_cpu.py --from-released` unloads the model, starts the
 reload, plays the clip in real time, then transcribes. It reports the time

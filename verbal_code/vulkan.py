@@ -22,6 +22,7 @@ library's own objects in the engine, :class:`VulkanDevice` from detection.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
@@ -36,6 +37,7 @@ _PROBE_TIMEOUT_S = 5.0
 #: The installed-version stamp (same file as gpu.STAMP_FILE; tests point
 #: this one at a scratch path).
 STAMP_FILE = gpu.STAMP_FILE
+logger = logging.getLogger(__name__)
 #: Where free_vram reads the card's memory counters (tests point it away).
 SYSFS_ROOT = "/sys"
 STAMP_KEY = "vulkan_device"
@@ -210,15 +212,43 @@ def free_vram(pci_address: str | None,
 
 def stamp_device(stamp_file: str | None = None) -> str | None:
     """The UUID the installer recorded (``vulkan_device=``), or None."""
+    value = stamp_field(STAMP_KEY, stamp_file)
+    return value if value != "none" else None
+
+
+def stamp_field(name: str, stamp_file: str | None = None) -> str | None:
+    """A ``name=value`` line of the installed-version stamp, or None."""
     try:
         with open(stamp_file or STAMP_FILE) as f:
             for line in f:
                 key, _, value = line.strip().partition("=")
-                if key == STAMP_KEY and value and value != "none":
+                if key == name and value:
                     return value
     except OSError:
         return None
     return None
+
+
+def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> bool:
+    """Write ``name=value`` into an existing stamp, replacing the line if
+    there is one; atomic (a temp file, then rename). False when there is no
+    stamp (a run from a source checkout) or it can't be written."""
+    import os
+    import tempfile
+
+    path = stamp_file or STAMP_FILE
+    try:
+        with open(path) as f:
+            lines = [line for line in f.read().splitlines()
+                     if line.partition("=")[0] != name]
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".stamp-")
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join([*lines, f"{name}={value}"]) + "\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.debug("Could not update %s: %s", path, exc)
+        return False
+    return True
 
 
 def machine_field(report: VulkanReport) -> str:

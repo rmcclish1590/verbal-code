@@ -303,6 +303,7 @@ ok "Desktop entry and icon installed"
 write_stamp "$(source_version "$SCRIPT_DIR")" "$(source_commit "$SCRIPT_DIR")" \
     "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
 INSTALL_DONE=true
+warm_shaders
 if [ "$VENV_SET_ASIDE" = true ]; then
     rm -rf "$PREVIOUS_VENV"
     ok "Rebuilt for Python $PY_VERSION; the old venv was removed"

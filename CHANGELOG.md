@@ -12,6 +12,19 @@ below as MCC-NN).
 
 ### Added
 
+- The install and update warm the GPU's shaders for transcribe_cpp, and the
+  app warms them again after a Mesa update
+  ([MCC-238](https://linear.app/mcclish-products/issue/MCC-238)). The new
+  step runs `python -m verbal_code.shader_warmup --record`, about 1 s, and
+  never fails. It records `mesa_version=` in the stamp; on start, a
+  different running Mesa triggers a background warm-up. With an emptied
+  shader cache, the first dictation took 157 / 248 ms on 3.8 / 15 s clips;
+  warmed, it takes 62 / 110 ms. `scripts/benchmark_cpu.py
+  --empty-shader-cache [--warm-shaders]` measures it and reports each clip's
+  first dictation after load. The benchmark now imports the audio module up
+  front, as the app does, so that first figure doesn't include its 0.3 s
+  import.
+
 - `scripts/benchmark_cpu.py --from-released` measures a dictation that
   starts with the model released: unload, reload while the clip plays,
   transcribe. It reports the result against a warm run

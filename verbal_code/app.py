@@ -919,6 +919,28 @@ class VerbalCode:
             action = f"hold {mods}+{key} to dictate"
         print(f"Verbal Code v{__version__} ready \u2014 {action}")
         self._arm_idle_timer()
+        if hasattr(self.transcriber, "warm_shaders"):
+            threading.Thread(target=self._warm_shaders_if_mesa_changed,
+                             args=(self.transcriber,), daemon=True,
+                             name="shader-warmup").start()
+
+    def _warm_shaders_if_mesa_changed(self, transcriber) -> None:
+        """MCC-238: Mesa's shader cache is empty after a Mesa update. When
+        the running Mesa isn't the one the last warm-up recorded in the
+        stamp, warm it now, in the background, and record it. Never raises."""
+        from verbal_code import shader_warmup, vulkan
+
+        try:
+            running = vulkan.mesa_version()
+            recorded = vulkan.stamp_field(shader_warmup.STAMP_KEY)
+            if running is None or running == recorded:
+                return
+            logger.info("Mesa %s differs from the warmed %s; warming the "
+                        "Vulkan shaders", running, recorded or "(none)")
+            if transcriber.warm_shaders():
+                vulkan.set_stamp_field(shader_warmup.STAMP_KEY, running)
+        except Exception as exc:  # noqa: BLE001 — a warm-up must never break the app
+            logger.warning("Shader warm-up failed: %s", exc)
 
     def stop(self) -> None:
         """Gracefully shut down all subsystems."""
