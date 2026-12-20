@@ -2,6 +2,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from verbal_code import APP_NAME
+
 logger = logging.getLogger("verbal_code")
 
 _GDK_MODIFIER_NAMES: dict[str, str] = {
@@ -77,7 +79,7 @@ class HotkeyEditorWindow:
         self._new_modifiers: list[str] | None = None
         self._new_key: str | None = None
 
-        self._window = gtk.Window(title="Verbal Code \u2014 Hotkeys")
+        self._window = gtk.Window(title=f"{APP_NAME} \u2014 Hotkeys")
         self._window.set_default_size(400, 180)
         self._window.set_position(gtk.WindowPosition.CENTER)
         self._window.set_keep_above(True)

@@ -17,6 +17,7 @@ import contextlib
 import logging
 from typing import Any
 
+from verbal_code import APP_NAME
 from verbal_code.dictionary import DictionaryEntry, DictionaryStore
 
 logger = logging.getLogger("verbal_code")
@@ -64,7 +65,7 @@ class DictionaryEditorWindow:
         self._store = store
         self._query = ""
 
-        self._window = gtk.Window(title="Verbal Code — Dictionary")
+        self._window = gtk.Window(title=f"{APP_NAME} — Dictionary")
         self._window.set_default_size(560, 420)
         self._window.set_position(gtk.WindowPosition.CENTER)
 

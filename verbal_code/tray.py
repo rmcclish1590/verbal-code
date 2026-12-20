@@ -6,6 +6,8 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
+from verbal_code import APP_ID, APP_NAME
+
 logger = logging.getLogger("verbal_code")
 
 _ICON_DIR = os.path.expanduser("~/.cache/verbal-code/icons")
@@ -41,10 +43,10 @@ _STATE_ICONS: dict[TrayState, tuple[str, str, str]] = {
 }
 
 _STATE_LABELS: dict[TrayState, str] = {
-    TrayState.IDLE: "Verbal Code \u2014 Idle",
-    TrayState.LISTENING: "Verbal Code \u2014 Listening...",
-    TrayState.PROCESSING: "Verbal Code \u2014 Processing...",
-    TrayState.ERROR: "Verbal Code \u2014 Error",
+    TrayState.IDLE: f"{APP_NAME} \u2014 Idle",
+    TrayState.LISTENING: f"{APP_NAME} \u2014 Listening...",
+    TrayState.PROCESSING: f"{APP_NAME} \u2014 Processing...",
+    TrayState.ERROR: f"{APP_NAME} \u2014 Error",
 }
 
 
@@ -83,6 +85,33 @@ def _import_appindicator(gi: Any) -> Any:
 
         logger.debug("Using legacy AppIndicator3")
         return AppIndicator3
+
+
+def set_program_name(glib: Any) -> None:
+    """Name the program before GTK starts (MCC-244). GTK otherwise takes
+    the name from ``sys.argv[0]``, "__main__.py" under ``python -m``, and
+    the panel shows it on the tray icon; windows get it as their WM_CLASS.
+    GLib's documentation asks for this once, before ``gtk_init``."""
+    glib.set_prgname(APP_ID)
+    glib.set_application_name(APP_NAME)
+
+
+def _import_glib() -> Any:
+    from gi.repository import GLib
+
+    return GLib
+
+
+def _import_gtk() -> tuple[Any, Any, Any]:
+    """``(Gtk, Gdk, AppIndicator3)``. Importing Gtk initialises it, so the
+    program name must already be set."""
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    app_indicator = _import_appindicator(gi)
+    from gi.repository import Gdk, Gtk
+
+    return Gtk, Gdk, app_indicator
 
 
 def _write_icons() -> None:
@@ -141,11 +170,9 @@ class SystemTray:
     def start(self) -> None:
         """Initialise the GTK main loop and register the tray indicator."""
         try:
-            import gi
-
-            gi.require_version("Gtk", "3.0")
-            AppIndicator3 = _import_appindicator(gi)
-            from gi.repository import Gdk, GLib, Gtk
+            GLib = _import_glib()
+            set_program_name(GLib)
+            Gtk, Gdk, AppIndicator3 = _import_gtk()
 
             self._gtk = Gtk
             self._gdk = Gdk
@@ -159,16 +186,19 @@ class SystemTray:
         _write_icons()
 
         self._indicator = AppIndicator3.Indicator.new(
-            "verbal-code",
+            APP_ID,
             "mic-idle",
             AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
+        # The panel's tooltip for the icon (Cinnamon's XApp applet reads the
+        # StatusNotifierItem title), whatever the state (MCC-244).
+        self._indicator.set_title(APP_NAME)
         self._indicator.set_icon_theme_path(_ICON_DIR)
         self._indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
 
         menu = self._gtk.Menu()
 
-        self._status_item = self._gtk.MenuItem(label="Verbal Code \u2014 Idle")
+        self._status_item = self._gtk.MenuItem(label=_STATE_LABELS[TrayState.IDLE])
         self._status_item.set_sensitive(False)
         menu.append(self._status_item)
 
@@ -201,7 +231,7 @@ class SystemTray:
 
         menu.append(self._gtk.SeparatorMenuItem())
 
-        quit_item = self._gtk.MenuItem(label="Quit Verbal Code")
+        quit_item = self._gtk.MenuItem(label=f"Quit {APP_NAME}")
         quit_item.connect("activate", self._on_quit_clicked)
         menu.append(quit_item)
 
@@ -223,7 +253,7 @@ class SystemTray:
         if not self._available:
             return
         icon_name = _STATE_ICONS[state][0]
-        label = _STATE_LABELS.get(state, "Verbal Code")
+        label = _STATE_LABELS.get(state, APP_NAME)
 
         def _update() -> None:
             self._indicator.set_icon_full(icon_name, state.value)
@@ -240,7 +270,7 @@ class SystemTray:
         safe_msg = str(msg)[:256]
         try:
             subprocess.run(
-                ["notify-send", "-a", "Verbal Code", "--", safe_title, safe_msg],
+                ["notify-send", "-a", APP_NAME, "--", safe_title, safe_msg],
                 capture_output=True,
                 timeout=_NOTIFY_TIMEOUT_SECONDS,
             )
