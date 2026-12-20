@@ -423,6 +423,23 @@ below as MCC-NN).
 
 ### Fixed
 
+- Saying "comma" typed three commas (`code base,,, run a test`), and "period"
+  at the end of a sentence typed `,..`, on engines that punctuate on their own,
+  most of all Parakeet on the GPU (`transcribe_cpp`): the engine writes marks
+  around the command word, and those stayed beside the command's mark. A spoken
+  command now types exactly one mark, its own, in place of whatever the engine
+  wrote directly before and after it. "new line" and "new paragraph" leave no
+  stray mark around the break, and when the engine's dropped period had
+  capitalised the next word, that capital goes too ("First, finish", not
+  "First, Finish"; "I", acronyms, names with another capital, days and months
+  keep theirs). A spoken ellipsis still types `...`, an ellipsis the engine
+  wrote is kept, and text without spoken commands is unchanged. When live
+  typing splits a command across two segments, the second segment's leading
+  mark is dropped. On the personal dictation set this changes how 21 of 50
+  transcribe_cpp dictations type, every change a fix; typed WER, which counts
+  words, is unchanged
+  ([MCC-245](https://linear.app/mcclish-products/issue/MCC-245)).
+
 - The tray icon's tooltip says "Verbal Code" instead of "__main__.py"
   ([MCC-244](https://linear.app/mcclish-products/issue/MCC-244)). The tray
   names the program (`GLib.set_prgname("verbal-code")`,

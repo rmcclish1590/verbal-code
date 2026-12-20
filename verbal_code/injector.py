@@ -324,30 +324,62 @@ class HybridInjector(InjectorBase):
         return self._typing.is_available() or self._clipboard.is_available()
 
 
-# Spoken command phrases → replacement text, tried in order (longer phrases
-# first so "new paragraph" wins over "new line" prefix handling). The \s*
-# before each phrase swallows the space the STT engine put in front of it, so
-# punctuation attaches to the preceding word.
-_PUNCTUATION_COMMANDS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\s*\bnew paragraph\b", re.IGNORECASE), "\n\n"),
-    (re.compile(r"\s*\bnew ?line\b", re.IGNORECASE), "\n"),
-    (re.compile(r"\s*\bfull stop\b", re.IGNORECASE), "."),
-    (re.compile(r"\s*\bperiod\b", re.IGNORECASE), "."),
-    (re.compile(r"\s*\bcomma\b", re.IGNORECASE), ","),
-    (re.compile(r"\s*\bquestion mark\b", re.IGNORECASE), "?"),
-    (re.compile(r"\s*\bexclamation (?:mark|point)\b", re.IGNORECASE), "!"),
-    (re.compile(r"\s*\bsemicolon\b", re.IGNORECASE), ";"),
-    (re.compile(r"\s*\bcolon\b", re.IGNORECASE), ":"),
-    (re.compile(r"\s*\bellipsis\b", re.IGNORECASE), "..."),
+# Spoken command phrases → replacement text, in the order the alternation
+# tries them (longer phrases first, so "new paragraph" wins over a "new
+# line" prefix). "semicolon" never matches "colon": \b needs a word start.
+_COMMAND_PHRASES: list[tuple[str, str]] = [
+    (r"new paragraph", "\n\n"),
+    (r"new ?line", "\n"),
+    (r"full stop", "."),
+    (r"period", "."),
+    (r"comma", ","),
+    (r"question mark", "?"),
+    (r"exclamation (?:mark|point)", "!"),
+    (r"semicolon", ";"),
+    (r"colon", ":"),
+    (r"ellipsis", "..."),
 ]
 
-# Punctuation the STT engine may already have attached to a command word,
-# e.g. Whisper emitting "period." — dropped after substitution. Exactly two
-# repeats collapse; longer runs (an ellipsis) are left alone.
+_MARKS = ".,!?;:"
+# A command word, plus whatever the engine wrote around it, typed as the
+# command's own mark (MCC-245). Engines that punctuate (Parakeet, Whisper)
+# often hear "comma" and write "base, comma, run": one mark the engine put
+# directly before the word (with the space after it) and one directly after
+# it belong to the command. A mark that is part of a run, such as an
+# ellipsis the engine wrote, is never taken, nor the last dot of a dotted
+# abbreviation ("e.g. comma" keeps "e.g."). The \s* swallows the space
+# before the word, so the mark attaches to the preceding word. One pass over
+# the text, so no command can take a mark another command produced.
+_COMMAND = re.compile(
+    rf"(?:(?<![{_MARKS}])(?<!\.\w)[{_MARKS}])?\s*"
+    r"\b(?:" + "|".join(f"(?P<c{i}>{phrase})"
+                        for i, (phrase, _) in enumerate(_COMMAND_PHRASES))
+    + rf")\b(?P<after>[{_MARKS}](?![{_MARKS}]))?",
+    re.IGNORECASE,
+)
+# The engine ended a sentence after the command word ("first, comma.
+# Finish") and capitalised the next word; when the command's comma, colon
+# or semicolon wins, that capital goes too. Not "I", not a word with
+# another capital (an acronym, a name like McClish), and not a day or
+# month, which keep their capital mid-sentence.
+_ENGINE_CAPITAL = re.compile(
+    r"^(\s+)([A-Z])([a-z]+(?:['\u2019][a-z]+)?)\b(?![@\w.-]\w)"
+)
+_KEEP_CAPITAL = frozenset({
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+})
+
+# Exactly two repeats of a mark collapse; longer runs (an ellipsis) are left
+# alone.
 _DUPLICATE_PUNCTUATION = re.compile(r"(?<![.,!?;:])([.,!?;:])\1(?!\1)")
 _PUNCT_BEFORE_NEWLINE = re.compile(r"[ \t]+(\n)")
 _SPACE_AFTER_NEWLINE = re.compile(r"(\n+)[ \t]+")
 _SENTENCE_START = re.compile(r"([.!?]\s+|\n\s*)([a-z]\S*)")
+# A segment's leading mark, when the segment before it already ended in one
+# (live typing, MCC-245): "code base, comma" then ", run a test".
+_LEADING_MARK = re.compile(rf"^\s*[{_MARKS}](?![{_MARKS}])\s*")
 
 
 def _capitalize_sentence_start(match: re.Match[str]) -> str:
@@ -357,9 +389,38 @@ def _capitalize_sentence_start(match: re.Match[str]) -> str:
     return match.group(1) + word[0].upper() + word[1:]
 
 
+def _command_mark(match: re.Match[str]) -> str:
+    for i, (_, mark) in enumerate(_COMMAND_PHRASES):
+        if match.group(f"c{i}") is not None:
+            return mark
+    return match.group(0)  # unreachable: one phrase group always matches
+
+
+def _lower_engine_capital(text: str) -> str:
+    match = _ENGINE_CAPITAL.match(text)
+    if not match or (match.group(2) + match.group(3)).lower() in _KEEP_CAPITAL:
+        return text
+    return match.group(1) + match.group(2).lower() + text[match.end(2):]
+
+
+def _replace_commands(text: str) -> str:
+    parts: list[str] = []
+    end = 0
+    lower_next = False
+    for match in _COMMAND.finditer(text):
+        between = text[end:match.start()]
+        parts.append(_lower_engine_capital(between) if lower_next else between)
+        mark = _command_mark(match)
+        parts.append(mark)
+        lower_next = mark in ",;:" and match.group("after") in (".", "!", "?")
+        end = match.end()
+    rest = text[end:]
+    parts.append(_lower_engine_capital(rest) if lower_next else rest)
+    return "".join(parts)
+
+
 def _apply_punctuation_commands(text: str) -> str:
-    for pattern, replacement in _PUNCTUATION_COMMANDS:
-        text = pattern.sub(replacement, text)
+    text = _replace_commands(text)
     text = _DUPLICATE_PUNCTUATION.sub(r"\1", text)
     text = _PUNCT_BEFORE_NEWLINE.sub(r"\1", text)
     text = _SPACE_AFTER_NEWLINE.sub(r"\1", text)
@@ -377,6 +438,9 @@ class TextProcessor:
     def __init__(self, punctuation_commands: bool = True) -> None:
         self._capitalize_next: bool = True
         self._commands_enabled = punctuation_commands
+        # The last segment ended in a mark: a mark that opens the next one
+        # is the same command split across two streamed chunks (MCC-245).
+        self._ended_with_mark = False
 
     def process(self, text: str) -> str:
         """Return ``text`` with commands applied, capitalisation, and a trailing
@@ -385,6 +449,8 @@ class TextProcessor:
             return text
         if self._commands_enabled:
             text = _apply_punctuation_commands(text)
+            if self._ended_with_mark:
+                text = _LEADING_MARK.sub("", text)
         if not text.strip():
             return text
 
@@ -395,6 +461,7 @@ class TextProcessor:
         # Carry sentence state across segments: after "…stop." the next
         # dictation should start capitalised.
         self._capitalize_next = text.rstrip(" ")[-1] in ".!?\n"
+        self._ended_with_mark = text.rstrip(" ")[-1] in _MARKS
 
         if not text[-1].isspace():
             text += " "
@@ -415,6 +482,7 @@ class TextProcessor:
     def reset(self) -> None:
         """Reset state so the next segment is treated as a new session start."""
         self._capitalize_next = True
+        self._ended_with_mark = False
 
 
 def _build_candidate_list(
