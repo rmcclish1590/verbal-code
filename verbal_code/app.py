@@ -583,7 +583,8 @@ def suggest_gpu_engine(
 
 
 def _unload_quietly(
-    transcriber: object, selection: tuple[str, str] | None = None
+    transcriber: object, selection: tuple[str, str] | None = None,
+    event: str = "after unload",
 ) -> None:
     """Release a transcriber's model; a failure here must not fail a switch.
     With ``selection`` (engine, model), log the memory left afterwards."""
@@ -597,7 +598,7 @@ def _unload_quietly(
     # until it is handed back (MCC-208; ~810 MB for large-v3-turbo int8).
     trim_heap()
     if selection is not None:
-        log_memory("after unload", selection, transcriber)
+        log_memory(event, selection, transcriber)
 
 
 #: Engines a tray switch to or from always unloads first (MCC-241).
@@ -639,8 +640,10 @@ def device_label(transcriber: object) -> str:
 
 
 def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> None:
-    """One INFO line with this process's host PSS and VRAM after a model
-    load or unload (MCC-205). Metadata only, never transcript content."""
+    """One INFO line with the host PSS and VRAM of this process (the
+    daemon) and of its speech worker, if one runs, after a model load or
+    unload, a worker start or crash, and an idle release (MCC-205,
+    MCC-240). Metadata only, never transcript content."""
     from verbal_code import memstats
 
     engine, model = selection
@@ -648,9 +651,20 @@ def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> N
     if device not in ("cuda", "vulkan", "cpu"):
         device = "cpu"  # Whisper and transcribe_cpp report a device
     logger.info(
-        "Memory %s: engine=%s model=%s device=%s %s",
+        "Memory %s: engine=%s model=%s device=%s daemon %s | %s",
         event, engine, model, device, memstats.snapshot().describe(),
+        memstats.describe_workers(memstats.find_worker_pids(os.getpid())),
     )
+
+
+def watch_memory(transcriber: object, selection: tuple[str, str]) -> None:
+    """Have a transcriber that runs a worker process (transcribe_cpp,
+    MCC-235) write the "Memory …" line when its worker starts outside an
+    app-driven load (a GPU retry, a reload in a dictation) and when the
+    worker crashes (MCC-240)."""
+    if hasattr(transcriber, "on_memory_event"):
+        transcriber.on_memory_event = (  # type: ignore[attr-defined]
+            lambda event: log_memory(event, selection, transcriber))
 
 
 
@@ -685,7 +699,7 @@ class VerbalCode:
         )
         from verbal_code.hotkeys import create_hotkey_listener
         from verbal_code.injector import TextProcessor, create_injector
-        from verbal_code.transcriber import create_transcriber
+        from verbal_code.transcriber import create_transcriber, current_selection
         from verbal_code.tray import SystemTray, TrayState
 
         self._TrayState = TrayState
@@ -730,6 +744,7 @@ class VerbalCode:
             device_index=audio_cfg.get("device"),
         )
         self.transcriber = create_transcriber(config)
+        watch_memory(self.transcriber, current_selection(config))
         self.injector = create_injector(config)
         self.text_processor = TextProcessor(
             punctuation_commands=config.get("injection", {}).get(
@@ -995,6 +1010,7 @@ class VerbalCode:
             new_config = copy.deepcopy(self.config)
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
+            watch_memory(transcriber, (engine, model))
             current = (self.config.get("stt") or {}).get("engine")
             if _UNLOAD_FIRST_ENGINES & {engine, current}:
                 # transcribe_cpp holds a Vulkan context (and, with MCC-235,
@@ -1473,7 +1489,8 @@ class VerbalCode:
                     transcriber = self.transcriber
                 logger.info("No dictation for %.0fs; releasing the model",
                             self._idle_release_seconds)
-                _unload_quietly(transcriber, current_selection(self.config))
+                _unload_quietly(transcriber, current_selection(self.config),
+                                "after idle release")
                 self.tray.set_device("released")
         finally:
             self._model_switch_lock.release()

@@ -347,3 +347,48 @@ class TestProcessTree:
                             lambda pid, root, **kw: snaps[pid])
         tree = memstats.tree_snapshot(1)
         assert (tree.rss, tree.pss, tree.vram) == (15, 12, 700)
+
+
+class TestWorkers:
+    """The speech worker (MCC-235) is found and reported apart (MCC-240)."""
+
+    WORKER = ["/venv/bin/python", "-m", "verbal_code.tcpp_worker",
+              "--parent", str(PID), "--log-level", "20"]
+
+    def _tree(self, tmp_path):
+        from verbal_code import memstats  # noqa: F401
+
+        root = _proc(tmp_path, cmdline=["/venv/bin/python", "-m", "verbal_code"])
+        worker = tmp_path / "proc" / "5151"
+        worker.mkdir()
+        (worker / "cmdline").write_bytes(
+            b"\0".join(a.encode() for a in self.WORKER) + b"\0")
+        (worker / "smaps_rollup").write_text(ROLLUP)
+        other = tmp_path / "proc" / "6161"  # another app's worker
+        other.mkdir()
+        (other / "cmdline").write_bytes(b"\0".join(
+            a.encode() for a in [*self.WORKER[:4], "999"]) + b"\0")
+        return root
+
+    def test_worker_parent(self):
+        from verbal_code import memstats
+
+        assert memstats.worker_parent(self.WORKER) == PID
+        assert memstats.worker_parent(["/venv/bin/python", "-m", "verbal_code"]) is None
+        assert memstats.worker_parent(self.WORKER[:4]) is None
+        assert not memstats.is_app_cmdline(self.WORKER)
+
+    def test_finds_only_this_apps_workers(self, tmp_path):
+        from verbal_code import memstats
+
+        root = self._tree(tmp_path)
+        assert memstats.find_worker_pids(PID, root, uid=os.getuid()) == [5151]
+        assert memstats.find_app_pids(root, uid=os.getuid(), exclude=1) == [PID]
+
+    def test_describe(self, tmp_path):
+        from verbal_code import memstats
+
+        root = self._tree(tmp_path)
+        assert memstats.describe_workers([], root) == "worker none"
+        text = memstats.describe_workers([5151], root)
+        assert text.startswith("worker pid 5151 pss=") and "vram=" in text

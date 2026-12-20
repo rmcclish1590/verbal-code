@@ -179,6 +179,7 @@ def run_doctor(
     env: dict[str, str] | None = None,
     find_app: Callable[[], list[int]] = memstats.find_app_pids,
     measure: Callable[[int], memstats.MemorySnapshot] = memstats.snapshot,
+    find_workers: Callable[[int], list[int]] = memstats.find_worker_pids,
     vulkan_report: vulkan.VulkanReport | None = None,
     vulkan_run: vulkan.Runner | None = None,
     workarounds: list | None = None,
@@ -227,7 +228,8 @@ def run_doctor(
         line("Fix", report.fix)
     line("Recommended backend", report.recommended_backend)
 
-    _print_app_memory(line, out, find_app, measure, show_vram=bool(report.devices))
+    _print_app_memory(line, out, find_app, measure, show_vram=bool(report.devices),
+                      find_workers=find_workers)
 
     print("\nCTranslate2", file=out)
     line("Backend marker", marker or "none (installed before GPU support)")
@@ -351,9 +353,11 @@ def _print_app_memory(
     find_app: Callable[[], list[int]],
     measure: Callable[[int], memstats.MemorySnapshot],
     show_vram: bool,
+    find_workers: Callable[[int], list[int]] = memstats.find_worker_pids,
 ) -> None:
-    """The running app's own host RAM and VRAM (MCC-205). Informational:
-    a failure here prints "unknown" and never changes the exit code."""
+    """The running app's host RAM and VRAM (MCC-205), the daemon and its
+    speech worker apart (MCC-240). Informational: a failure here prints
+    "unknown" and never changes the exit code."""
     print("\nRunning app", file=out)
     try:
         pids = find_app()
@@ -363,16 +367,28 @@ def _print_app_memory(
     if not pids:
         line("Process", "not running")
         return
-    for pid in pids:
+    def show(label: str, pid: int) -> None:
         try:
             snap = measure(pid)
         except Exception:  # noqa: BLE001
             snap = memstats.MemorySnapshot()
-        line("Process", f"pid {pid}")
+        line(label, f"pid {pid}")
         line("  Host RSS", memstats.format_bytes(snap.rss))
         line("  Host PSS", memstats.format_bytes(snap.pss))
         if show_vram:
             line("  Process VRAM", memstats.format_bytes(snap.vram))
+
+    for pid in pids:
+        show("Process", pid)
+        try:
+            workers = find_workers(pid)
+        except Exception:  # noqa: BLE001
+            line("Speech worker", "unknown (could not list processes)")
+            continue
+        if not workers:
+            line("Speech worker", "not running (none, or the model is released)")
+        for worker in workers:
+            show("Speech worker", worker)
 
 
 def _fix_rocm_sdk(report: gpu.GpuReport, out: TextIO,

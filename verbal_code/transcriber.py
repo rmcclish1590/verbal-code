@@ -1427,6 +1427,9 @@ class TranscribeCppTranscriber(TranscriberBase):
         self.fallback_notify = False
         #: retry_gpu() may move back to the GPU after a dictation.
         self.gpu_retry_pending = False
+        #: Called with "after worker start" / "after worker crash" (the app
+        #: logs its "Memory …" line, MCC-240); None: nobody listens.
+        self.on_memory_event: Any = None
         # The GPU in use came back through retry_gpu(): if it fails again,
         # stay on the CPU until the model reloads instead of flapping.
         self._retried = False
@@ -1496,6 +1499,14 @@ class TranscribeCppTranscriber(TranscriberBase):
             self._on_gpu()
             logger.info("transcribe.cpp model loaded and warmed up in %.2fs",
                         time.monotonic() - t0)
+            self._memory_event("after worker start")
+
+    def _memory_event(self, event: str) -> None:
+        if self.on_memory_event is not None:
+            try:
+                self.on_memory_event(event)
+            except Exception as exc:  # noqa: BLE001 — reporting never fails a load
+                logger.debug("Memory report failed: %s", exc)
 
     def _on_gpu(self) -> None:
         self.device, self.compute_type = "vulkan", "Q8_0"
@@ -1579,6 +1590,8 @@ class TranscribeCppTranscriber(TranscriberBase):
                     return self._transcribe_vulkan(audio)
                 except Exception as exc:  # noqa: BLE001 — retried on the CPU
                     self._release()
+                    if getattr(exc, "crashed", False):
+                        self._memory_event("after worker crash")
                     self._fall_back_to_cpu(
                         self._gpu_failure(exc, "GPU transcription failed"),
                         mid_session=True)
@@ -1643,6 +1656,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         cpu_before.unload_model()
         gc.collect()
         logger.info("transcribe.cpp is back on the GPU")
+        self._memory_event("after worker start")
         return True
 
     def reset(self) -> None:

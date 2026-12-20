@@ -31,6 +31,7 @@ def _report(backend: str, vendor: str = "amd") -> gpu.GpuReport:
 def _run(config=None, **kwargs) -> tuple[int, str]:
     out = io.StringIO()
     kwargs.setdefault("find_app", lambda: [])
+    kwargs.setdefault("find_workers", lambda pid: [])
     code = doctor.run_doctor(config or {}, out=out, env={}, **kwargs)
     return code, out.getvalue()
 
@@ -199,6 +200,26 @@ class TestRunningApp:
         assert "Host PSS" in out and "275 MiB" in out
         assert "Process VRAM" in out and "2287 MiB" in out
         assert code == 0
+
+    def test_the_speech_worker_is_reported_apart(self):
+        # MCC-240: the daemon, then its worker, each with its own numbers.
+        snaps = {4242: memstats.MemorySnapshot(rss=100 * 2**20, pss=90 * 2**20,
+                                               vram=0),
+                 5151: memstats.MemorySnapshot(rss=150 * 2**20, pss=131 * 2**20,
+                                               vram=707 * 2**20)}
+        _, out = _run(report=_report("rocm"), probe=OK, flavor=("rocm", "4.9.1"),
+                      marker="rocm", find_app=lambda: [4242],
+                      measure=snaps.__getitem__,
+                      find_workers=lambda pid: [5151] if pid == 4242 else [])
+        daemon, worker = out.split("Speech worker")
+        assert "pid 4242" in daemon and "90 MiB" in daemon
+        assert "pid 5151" in worker and "131 MiB" in worker and "707 MiB" in worker
+
+    def test_no_worker_says_so(self):
+        snap = memstats.MemorySnapshot(rss=1, pss=1, vram=0)
+        _, out = _run(report=_report("rocm"), probe=OK, flavor=("rocm", "4.9.1"),
+                      marker="rocm", find_app=lambda: [7], measure=lambda pid: snap)
+        assert "Speech worker" in out and "not running" in out
 
     def test_unreadable_values_print_unknown(self):
         code, out = _run(report=_report("rocm"), probe=OK,

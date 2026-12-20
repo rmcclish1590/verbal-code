@@ -800,13 +800,23 @@ inject logs no latency line. A dictation that had to reload a released model
 (see idle release under [STT Engine](#stt-engine)) ends with ` model_reload=1`,
 for example `dictation_latency_ms=1840 model_reload=1`.
 
-Startup, every model load and every unload also log one memory line: the
-engine, model and device, and the process's host PSS, RSS and VRAM. Use it
-to see where memory goes, for example when switching models from the tray:
+Startup, every model load and unload, and every idle release also log one
+memory line. It gives the engine, model and device, then host PSS, RSS and
+VRAM for the app itself (`daemon`) and for its speech worker, separately
+(MCC-240). Only transcribe_cpp runs a worker; the line says `worker none`
+when there is none. transcribe_cpp also logs the line when its worker
+starts and when it crashes. Use the line to see where memory goes, for
+example when switching models from the tray:
 
 ```
-2026-11-29 09:48:36,695 [INFO] verbal_code: Memory at startup: engine=whisper model=large-v3-turbo device=cuda pss=301 MiB rss=316 MiB vram=2287 MiB
+2026-11-29 09:48:36,695 [INFO] verbal_code: Memory at startup: engine=whisper model=large-v3-turbo device=cuda daemon pss=301 MiB rss=316 MiB vram=2287 MiB | worker none
+2026-12-20 10:12:03,114 [INFO] verbal_code: Memory after worker start: engine=transcribe_cpp model=parakeet-tdt-0.6b-v2 device=vulkan daemon pss=28 MiB rss=40 MiB vram=0 MiB | worker pid 899248 pss=127 MiB rss=160 MiB vram=705 MiB
+2026-12-20 10:13:03,201 [INFO] verbal_code: Memory after idle release: engine=transcribe_cpp model=parakeet-tdt-0.6b-v2 device=vulkan daemon pss=30 MiB rss=39 MiB vram=0 MiB | worker none
 ```
+
+(The two transcribe_cpp lines come from a bare test process, not the full
+app, so the daemon figures are small.) `verbal-code --doctor` lists the
+running app's process and its speech worker the same way.
 
 A figure that can't be read shows as `unknown`.
 

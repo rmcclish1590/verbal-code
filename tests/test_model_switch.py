@@ -162,7 +162,8 @@ class TestMemoryLogging:
                  if r.getMessage().startswith("Memory ")]
         assert lines[0].startswith(
             "Memory after load: engine=parakeet model=nemo-parakeet-tdt-0.6b-v2 "
-            "device=cpu pss=")
+            "device=cpu daemon pss=")
+        assert lines[0].endswith(" | worker none")  # MCC-240
         assert lines[1].startswith(
             "Memory after unload: engine=whisper model=distil-small.en")
         assert all("vram=" in line for line in lines)

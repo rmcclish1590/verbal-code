@@ -61,6 +61,8 @@ WATCHDOG_S = 2.0
 class WorkerCrashed(RuntimeError):
     """The worker process exited or its pipe broke mid-call."""
 
+    crashed = True
+
 
 class WorkerError(RuntimeError):
     """An exception the worker raised, carried back with its type name and
