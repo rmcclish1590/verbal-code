@@ -77,10 +77,12 @@ class FakeTc:
             set_log_callback=self._set_log_callback)
 
     @staticmethod
-    def device(kind, device_type, description, device_id=None, uuid=None):
+    def device(kind, device_type, description, device_id=None, uuid=None,
+               memory_total=8 << 30):
         return types.SimpleNamespace(kind=kind, device_type=device_type,
                                      description=description, name=description,
-                                     device_id=device_id, device_uuid=uuid)
+                                     device_id=device_id, device_uuid=uuid,
+                                     memory_total=memory_total)
 
     def _set_log_callback(self, handler):
         self.log_handler = handler
@@ -139,6 +141,27 @@ class TestLoad:
     def test_one_warm_up_runs_before_load_returns(self, fake_tc, model_file):
         _transcriber().load_model()
         assert fake_tc.runs == [16000]  # one second of silence
+
+    def test_opens_exactly_the_recorded_device(self, fake_tc, model_file):
+        from verbal_code import vulkan
+
+        with open(vulkan.STAMP_FILE, "w") as f:
+            f.write("version=0.1.0\nvulkan_device=igpu-uuid\n")
+        fake_tc.devices[0] = FakeTc.device(
+            "vulkan", "igpu", "AMD Radeon Graphics (RADV RENOIR)", uuid="igpu-uuid")
+        _transcriber().load_model()
+        assert fake_tc.loaded[0][2].device_uuid == "igpu-uuid"
+
+    def test_a_recorded_device_that_is_gone_is_named(self, fake_tc, model_file):
+        from verbal_code import vulkan
+        from verbal_code.tcpp_engine import NoVulkanDevice
+
+        with open(vulkan.STAMP_FILE, "w") as f:
+            f.write("vulkan_device=00000000-0300-0000-0000-000000000000\n")
+        with pytest.raises(NoVulkanDevice, match="Vulkan device 00000000-0300-"
+                                                 "0000-0000-000000000000 not found"):
+            _transcriber().load_model()
+        assert fake_tc.loaded == []
 
     def test_no_vulkan_gpu_fails_clearly(self, fake_tc, model_file):
         fake_tc.devices = [FakeTc.device("cpu", "cpu", "CPU")]

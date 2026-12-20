@@ -158,6 +158,11 @@ install_ct2_backend "$GPU_BACKEND"
 ensure_rocm_sdk
 # Parakeet on Vulkan (MCC-231): two wheels, hash-checked; never fatal.
 ensure_transcribe_cpp
+# The Vulkan device it opens, recorded in the stamp (MCC-232).
+detect_vulkan_device
+if [ -n "$VULKAN_DEVICE" ]; then
+    ok "Vulkan GPU for Parakeet: $VULKAN_DEVICE"
+fi
 
 # ── Config file ──
 CONFIG_CREATED=false
@@ -199,11 +204,11 @@ else
     MODEL_DEFAULT=1
 fi
 # Parakeet on the GPU through Vulkan (MCC-231): offered when the
-# transcribe.cpp wheels installed and a Vulkan driver is present. Not the
-# default yet (Phase 2 of the efficiency plan).
+# transcribe.cpp wheels installed and a Vulkan GPU was found with the
+# loader and Mesa's drivers in place (MCC-232). Not the default yet
+# (Phase 2 of the efficiency plan).
 HAVE_TCPP=false
-if grep -q '^transcribe_cpp ' < <("$PYTHON" -m verbal_code --list-models 2>/dev/null) \
-    && compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null; then
+if [ -n "$VULKAN_DEVICE" ] && [ -z "$VULKAN_MISSING" ]; then
     HAVE_TCPP=true
 fi
 PARAKEET_NOTE="~660 MB"

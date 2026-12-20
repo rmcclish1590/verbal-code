@@ -12,6 +12,19 @@ below as MCC-NN).
 
 ### Added
 
+- transcribe_cpp opens the Vulkan device the installer chose
+  ([MCC-232](https://linear.app/mcclish-products/issue/MCC-232)). The
+  installer prefers a discrete GPU and never picks the CPU or a software
+  renderer (llvmpipe). It records the device's UUID in the installed-version
+  stamp (`vulkan_device=`), and `./update.sh` re-detects it. A recorded
+  device that has gone fails the load with "Vulkan device <uuid> not found".
+  `--gpu-detect` adds `vulkan_device=`; device detection runs in a child
+  process with a timeout. `--doctor` gains a Vulkan section: the devices,
+  the one in use (description, UUID, PCI address) and the Mesa version.
+  The installer checks for `libvulkan1` and `mesa-vulkan-drivers`, names
+  any that are missing with the install command, and doesn't offer the
+  engine without them.
+
 - A new engine, `transcribe_cpp`: Parakeet TDT 0.6B v2 on the GPU through
   Vulkan ([MCC-231](https://linear.app/mcclish-products/issue/MCC-231)).
   On an RX 9060 XT it transcribes 3.8 s / 15 s clips in 57 / 119 ms, with

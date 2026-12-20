@@ -1,0 +1,219 @@
+"""Which Vulkan device the transcribe_cpp engine uses (MCC-232).
+
+transcribe.cpp left to itself picks a device and can quietly end up on the
+CPU, on integrated graphics or on Mesa's llvmpipe software renderer. The
+installer instead chooses one with :func:`choose` (a discrete GPU first,
+never a CPU device or a software renderer) and records its UUID in the
+installed-version stamp as ``vulkan_device=``. The engine then opens
+exactly that device, or reports "Vulkan device <uuid> not found".
+
+Listing devices needs the native library, which starts the Vulkan runtime.
+:func:`detect` therefore runs ``python -m verbal_code.tcpp_engine
+--list-devices`` in a child process with a timeout. Like ``gpu.detect()``,
+it never raises, and every probe is injectable. Nothing here imports
+``transcribe_cpp``.
+
+:func:`choose` works on anything with the attributes of
+``transcribe_cpp.BackendDevice`` (``kind``, ``device_type``,
+``description``, ``device_id``, ``device_uuid``, ``memory_total``): the
+library's own objects in the engine, :class:`VulkanDevice` from detection.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from verbal_code import gpu
+
+DETECT_TIMEOUT_S = 15.0
+_PROBE_TIMEOUT_S = 5.0
+
+#: The installed-version stamp (same file as gpu.STAMP_FILE; tests point
+#: this one at a scratch path).
+STAMP_FILE = gpu.STAMP_FILE
+STAMP_KEY = "vulkan_device"
+
+#: Debian packages the engine needs: the loader and Mesa's drivers (RADV).
+REQUIRED_PACKAGES = ("libvulkan1", "mesa-vulkan-drivers")
+
+_SOFTWARE_RENDERERS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader")
+
+
+@dataclass(frozen=True)
+class VulkanDevice:
+    """One device as the native library lists it."""
+
+    kind: str
+    device_type: str
+    description: str
+    device_id: str | None = None  # PCI address
+    device_uuid: str | None = None
+    memory_total: int = 0
+    memory_free: int = 0
+
+    @classmethod
+    def from_json(cls, item: dict) -> VulkanDevice:
+        return cls(
+            kind=str(item.get("kind", "")),
+            device_type=str(item.get("device_type", "")),
+            description=str(item.get("description", "")),
+            device_id=item.get("device_id"),
+            device_uuid=item.get("device_uuid"),
+            memory_total=int(item.get("memory_total") or 0),
+            memory_free=int(item.get("memory_free") or 0),
+        )
+
+
+def describe(device: Any) -> str:
+    """Description, UUID and PCI address on one line."""
+    parts = [device.description or "unnamed device"]
+    if device.device_uuid:
+        parts.append(f"UUID {device.device_uuid}")
+    if device.device_id:
+        parts.append(f"PCI {device.device_id}")
+    return ", ".join(parts)
+
+
+def is_software(device: Any) -> bool:
+    """A CPU device or a software renderer: never chosen."""
+    if device.device_type == "cpu":
+        return True
+    name = (device.description or "").lower()
+    return any(renderer in name for renderer in _SOFTWARE_RENDERERS)
+
+
+def choose(devices: Iterable[Any], uuid: str | None = None) -> Any | None:
+    """The device the engine should open.
+
+    With ``uuid`` (the stamp's): the Vulkan device with that UUID, or None.
+    Without: the best hardware Vulkan GPU, discrete before integrated, then
+    the one with the most memory; None when there is none.
+    """
+    vulkan = [d for d in devices if d.kind == "vulkan"]
+    if uuid:
+        return next((d for d in vulkan if d.device_uuid == uuid), None)
+    candidates = [d for d in vulkan if not is_software(d)
+                  and d.device_type in ("gpu", "igpu")]
+    if not candidates:
+        return None
+    return min(candidates,
+               key=lambda d: (d.device_type != "gpu",
+                              -(getattr(d, "memory_total", 0) or 0)))
+
+
+@dataclass
+class VulkanReport:
+    """What detection found. ``error`` says why nothing was listed."""
+
+    devices: list[VulkanDevice] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def chosen(self) -> VulkanDevice | None:
+        return choose(self.devices)
+
+
+Runner = Callable[..., Any]
+
+
+def _default_run(cmd: list[str], **kwargs: Any) -> Any:
+    return subprocess.run(cmd, **kwargs)
+
+
+def detect(run: Runner | None = None, timeout: float = DETECT_TIMEOUT_S,
+           python: str | None = None) -> VulkanReport:
+    """List the Vulkan devices from a child process. Never raises."""
+    run = run or _default_run
+    cmd = [python or sys.executable, "-m", "verbal_code.tcpp_engine",
+           "--list-devices"]
+    try:
+        result = run(cmd, capture_output=True, text=True, timeout=timeout,
+                     cwd="/")
+    except subprocess.TimeoutExpired:
+        return VulkanReport(error=f"device listing timed out after {timeout:.0f} s")
+    except OSError as exc:
+        return VulkanReport(error=f"device listing failed: {exc}")
+    if result.returncode != 0:
+        lines = (result.stderr or "").strip().splitlines()
+        why = lines[-1] if lines else f"exit {result.returncode}"
+        return VulkanReport(error=f"device listing failed: {why}")
+    try:
+        items = json.loads(result.stdout)
+        devices = [VulkanDevice.from_json(i) for i in items]
+    except (ValueError, TypeError, AttributeError) as exc:
+        return VulkanReport(error=f"device listing unreadable: {exc}")
+    return VulkanReport(devices=devices)
+
+
+def _dpkg_field(package: str, fmt: str, run: Runner | None) -> str | None:
+    run = run or _default_run
+    try:
+        result = run(["dpkg-query", "-W", "-f", fmt, package],
+                     capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "").strip() or None
+
+
+def mesa_version(run: Runner | None = None) -> str | None:
+    """The installed mesa-vulkan-drivers version, or None."""
+    return _dpkg_field("mesa-vulkan-drivers", "${Version}", run)
+
+
+def missing_packages(run: Runner | None = None) -> list[str]:
+    """Which of :data:`REQUIRED_PACKAGES` dpkg doesn't list as installed.
+    Empty when dpkg itself can't be asked (not a Debian system)."""
+    run = run or _default_run
+    try:
+        run(["dpkg-query", "--version"], capture_output=True,
+            timeout=_PROBE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [p for p in REQUIRED_PACKAGES
+            if _dpkg_field(p, "${Status}", run) != "install ok installed"]
+
+
+def stamp_device(stamp_file: str | None = None) -> str | None:
+    """The UUID the installer recorded (``vulkan_device=``), or None."""
+    try:
+        with open(stamp_file or STAMP_FILE) as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                if key == STAMP_KEY and value and value != "none":
+                    return value
+    except OSError:
+        return None
+    return None
+
+
+def machine_field(report: VulkanReport) -> str:
+    """``vulkan_device=<uuid>`` (or ``none``) for --gpu-detect's line."""
+    chosen = report.chosen
+    return f"{STAMP_KEY}={(chosen.device_uuid if chosen else None) or 'none'}"
+
+
+def install_hint(missing: list[str]) -> str:
+    """One line naming the missing packages and the command."""
+    names = " ".join(missing)
+    return (f"Parakeet on the GPU needs {names}: sudo apt install {names}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m verbal_code.vulkan``: one line for the install scripts,
+    ``vulkan_device=<uuid|none> missing=<packages|none>``. Exits 0 even
+    when nothing is found."""
+    del argv
+    missing = missing_packages()
+    print(machine_field(detect()), f"missing={','.join(missing) or 'none'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

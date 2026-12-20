@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from verbal_code import __version__, gguf_models, gpu, memstats, rocm_sdk
+from verbal_code import __version__, gguf_models, gpu, memstats, rocm_sdk, vulkan
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -171,6 +171,8 @@ def run_doctor(
     env: dict[str, str] | None = None,
     find_app: Callable[[], list[int]] = memstats.find_app_pids,
     measure: Callable[[int], memstats.MemorySnapshot] = memstats.snapshot,
+    vulkan_report: vulkan.VulkanReport | None = None,
+    vulkan_run: vulkan.Runner | None = None,
 ) -> int:
     """Print the report and return the exit code (R9.5)."""
     out = out or sys.stdout
@@ -235,6 +237,8 @@ def run_doctor(
     for name, default in MEMORY_ENV_VARS:
         line(name, env.get(name, f"({default})"))
 
+    _print_vulkan(line, out, vulkan_report or vulkan.detect(run=vulkan_run),
+                  vulkan_run)
     _print_gguf_models(line, out)
 
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
@@ -256,6 +260,35 @@ def run_doctor(
     if suggestion:
         print(f"Suggestion: {suggestion}", file=out)
     return result.exit_code
+
+
+def _print_vulkan(line: Callable[[str, object], None], out: TextIO,
+                  report: vulkan.VulkanReport,
+                  run: vulkan.Runner | None) -> None:
+    """The Vulkan devices and the one transcribe_cpp opens (MCC-232).
+    Informational: never changes the exit code."""
+    print("\nVulkan (transcribe_cpp)", file=out)
+    if report.error:
+        line("Devices", report.error)
+    elif not report.devices:
+        line("Devices", "none listed")
+    for device in report.devices:
+        note = " (never used: not a GPU)" if vulkan.is_software(device) else ""
+        line(f"{device.kind} {device.device_type}", vulkan.describe(device) + note)
+    recorded = vulkan.stamp_device()
+    if recorded:
+        in_use = vulkan.choose(report.devices, recorded)
+        line("Device in use", vulkan.describe(in_use) if in_use else
+             f"Vulkan device {recorded} not found (recorded at install)")
+    else:
+        chosen = report.chosen
+        line("Device in use", (vulkan.describe(chosen) + " (chosen at load; "
+                               "none recorded at install)") if chosen
+             else "none: no Vulkan GPU")
+    line("Mesa Vulkan drivers", vulkan.mesa_version(run) or "not installed")
+    missing = vulkan.missing_packages(run)
+    if missing:
+        line("Fix", vulkan.install_hint(missing))
 
 
 def _print_gguf_models(line: Callable[[str, object], None], out: TextIO) -> None:

@@ -214,6 +214,10 @@ write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
         if [ "${3:-}" = rocm ] && [ "${5:-0}" = 1 ]; then
             printf 'rocm_ld_path=1\n'
         fi
+        # The Vulkan device transcribe_cpp opens (MCC-232), by UUID.
+        if [ -n "${VULKAN_DEVICE:-}" ]; then
+            printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"
+        fi
     } > "$STAMP_FILE.new"
     mv -f "$STAMP_FILE.new" "$STAMP_FILE"
 }
@@ -617,6 +621,39 @@ ensure_transcribe_cpp() {
         ok "$message"
     else
         warn "${message:-transcribe.cpp was not installed}"
+    fi
+}
+
+# The Vulkan device transcribe_cpp should open (MCC-232), chosen by
+# verbal_code.vulkan in a child process with a timeout: a discrete GPU
+# first, never the CPU or a software renderer. Sets VULKAN_DEVICE (a UUID,
+# or empty) and VULKAN_MISSING (the Debian packages it lacks, or empty).
+# Needs the transcribe.cpp wheels, so it runs after ensure_transcribe_cpp.
+detect_vulkan_device() {
+    local line
+    line=$(cd / && "$PYTHON" -m verbal_code.vulkan 2>/dev/null) || line=""
+    VULKAN_DEVICE=$(sed -n 's/.*vulkan_device=\([^ ]*\).*/\1/p' <<< "$line")
+    [ "$VULKAN_DEVICE" = none ] && VULKAN_DEVICE=""
+    VULKAN_MISSING=$(sed -n 's/.*missing=\([^ ]*\).*/\1/p' <<< "$line")
+    [ "$VULKAN_MISSING" = none ] && VULKAN_MISSING=""
+    VULKAN_MISSING=${VULKAN_MISSING//,/ }
+    if [ -n "$VULKAN_MISSING" ]; then
+        warn "Parakeet on the GPU needs $VULKAN_MISSING: sudo apt install $VULKAN_MISSING"
+    fi
+    return 0
+}
+
+# Re-detects the Vulkan device and records it in the stamp (update.sh,
+# after the deploy). A device that isn't found leaves the recorded one: the
+# engine then reports it missing instead of moving to another card.
+record_vulkan_device() {
+    detect_vulkan_device
+    [ -n "$VULKAN_DEVICE" ] && [ -f "$STAMP_FILE" ] || return 0
+    if [ "$(read_stamp vulkan_device)" != "$VULKAN_DEVICE" ]; then
+        { grep -v '^vulkan_device=' "$STAMP_FILE"
+          printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"; } > "$STAMP_FILE.new"
+        mv -f "$STAMP_FILE.new" "$STAMP_FILE"
+        ok "Vulkan device recorded: $VULKAN_DEVICE"
     fi
 }
 

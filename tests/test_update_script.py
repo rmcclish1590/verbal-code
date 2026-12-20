@@ -135,6 +135,12 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.tcpp_wheels ]; then
     esac
     exit 0
 fi
+# The Vulkan device (MCC-232): FAKE_VULKAN_LINE.
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
+    echo "vulkan" >> "$FAKE_LOG"
+    echo "${FAKE_VULKAN_LINE:-vulkan_device=none missing=none}"
+    exit 0
+fi
 # install.sh reads the configured model through the app's own code.
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
     echo "parakeet nemo-parakeet-tdt-0.6b-v2"
@@ -1139,3 +1145,58 @@ def test_install_keeps_going_when_a_transcribe_cpp_wheel_is_refused(sandbox):
     assert result.returncode == 0, out
     assert "did not match its pinned SHA-256" in out
     assert "installed successfully" in out
+
+
+# ── The Vulkan device (MCC-232) ──
+
+RX_UUID = "00000000-1200-0000-0000-000000000000"
+
+
+def _stamp(sandbox) -> str:
+    return (sandbox.home / ".local/share/verbal-code/installed-version").read_text()
+
+
+def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install",
+                      FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert f"vulkan_device={RX_UUID}" in _stamp(sandbox)
+    assert "8) Parakeet TDT 0.6B v2 on your GPU (Vulkan)" in out
+
+
+def test_install_without_vulkan_packages_names_them_and_hides_the_option(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install",
+                      FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} "
+                                       "missing=mesa-vulkan-drivers")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "sudo apt install mesa-vulkan-drivers" in out
+    assert "8) Parakeet" not in out
+
+
+def test_install_without_a_vulkan_gpu_records_none(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    assert result.returncode == 0, _output(result)
+    assert "vulkan_device=" not in _stamp(sandbox)
+    assert "8) Parakeet" not in _output(result)
+
+
+def test_update_keeps_the_recorded_device_when_none_is_found(sandbox):
+    sandbox.install()
+    stamp = sandbox.home / ".local/share/verbal-code/installed-version"
+    stamp.write_text(stamp.read_text() + f"vulkan_device={RX_UUID}\n")
+    result = sandbox.run()
+    assert result.returncode == 0, _output(result)
+    assert f"vulkan_device={RX_UUID}" in _stamp(sandbox)
+
+
+def test_update_records_a_newly_found_device(sandbox):
+    sandbox.install()
+    result = sandbox.run(FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
+    assert result.returncode == 0, _output(result)
+    assert _stamp(sandbox).count(f"vulkan_device={RX_UUID}") == 1
+    assert "Vulkan device recorded" in _output(result)

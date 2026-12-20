@@ -288,6 +288,8 @@ fi
 ensure_ct2_backend ${CT2_MODE:+"$CT2_MODE"} \
     || fail "Could not keep the ROCm build of CTranslate2 (see above). If the ROCm runtime is gone, switch to CPU with verbal-code --doctor --fix, then update again."
 install_app_files "$SCRIPT_DIR"
+# Kept through the stamp rewrite below; re-detected after the deploy.
+VULKAN_DEVICE=$(read_stamp vulkan_device)
 health_check || fail "The updated Verbal Code failed its health check: it must start, list its models, and have consistent dependencies (see above)."
 if [ -n "$CT2_BACKEND" ]; then
     write_stamp "$NEW_VERSION" "$NEW_COMMIT" "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
@@ -303,6 +305,7 @@ ensure_rocm_sdk
 # The same for the transcribe.cpp wheels (MCC-231): a refused download
 # leaves the updated app working without that engine.
 ensure_transcribe_cpp
+record_vulkan_device
 
 # ── Verify user data ──
 snapshot_user_data > "$WORK_DIR/user-data.after"

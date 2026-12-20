@@ -1343,9 +1343,13 @@ class TranscribeCppTranscriber(TranscriberBase):
         model_name: str = "parakeet-tdt-0.6b-v2",
         n_threads: int = TCPP_DEFAULT_THREADS,
         sample_rate: int = _DEFAULT_SAMPLE_RATE,
+        device_uuid: str | None = None,
     ):
         self.model_name = model_name
         self.n_threads = n_threads
+        #: The Vulkan device to open: the installer's choice (MCC-232); None
+        #: lets the engine choose (an install that predates it).
+        self.device_uuid = device_uuid
         self.sample_rate = sample_rate
         #: Where the model runs: "vulkan" (the tray shows "on GPU").
         self.device = "vulkan"
@@ -1364,7 +1368,8 @@ class TranscribeCppTranscriber(TranscriberBase):
         logger.info("Loading transcribe.cpp model '%s' (threads=%d)...",
                     self.model_name, self.n_threads)
         t0 = time.monotonic()
-        engine = tcpp_engine.Engine(path, n_threads=self.n_threads)
+        engine = tcpp_engine.Engine(path, n_threads=self.n_threads,
+                                    device_uuid=self.device_uuid)
         with self._lock:
             engine.load()
             self._engine = engine
@@ -1552,11 +1557,14 @@ def create_transcriber(config: dict) -> TranscriberBase:
         return MoonshineTranscriber(model_name=model, sample_rate=sample_rate)
 
     if engine == "transcribe_cpp":
+        from verbal_code import vulkan
+
         tcpp_cfg = stt_cfg.get("transcribe_cpp") or {}
         return TranscribeCppTranscriber(
             model_name=model,
             n_threads=tcpp_cfg.get("n_threads") or TCPP_DEFAULT_THREADS,
             sample_rate=sample_rate,
+            device_uuid=vulkan.stamp_device(),
         )
 
     whisper_cfg = stt_cfg.get("whisper", {})
