@@ -742,6 +742,22 @@ with. Measured on an RX 9060 XT with only 2.2 GB of VRAM free, switching
 `large-v3-turbo` → `distil-large-v3.5` peaked at 2750 MiB of VRAM, one
 model's worth; with room for both it peaks at 4725 MiB.
 
+Each Model entry shows what that model costs to run, for example
+`parakeet: nemo-parakeet-tdt-0.6b-v2 · ~1.3 GB RAM (CPU)`. GPU models show
+RAM and VRAM.
+
+**transcribe_cpp** (MCC-241) needs ~160 MB of RAM and ~940 MB of free VRAM:
+the 770 MiB it peaks at (707 MiB in use) plus a 128 MiB margin, measured on
+an RX 9060 XT. It checks free VRAM on its card before it loads. With too
+little free, for example while Ollama holds a model, it uses Parakeet on
+the CPU, and the notification names how much was free and how much it
+needs. It tries the GPU again after each dictation until there is room,
+and when free VRAM can't be read the load goes ahead. A switch to or from
+it always unloads the current model first. Twenty switches between it and
+Parakeet on the CPU (`scripts/benchmark_cpu.py --wav clip.wav
+--switch-soak 20`) moved host PSS from 138 to 140 MB (+1.6%), and VRAM went
+back to where it started.
+
 ### Logging
 
 ```yaml

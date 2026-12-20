@@ -231,6 +231,36 @@ class TestSwitchOrdering:
         assert events == ["load new", "unload old"]
         assert app.transcriber is new
 
+    def test_a_switch_to_transcribe_cpp_always_unloads_first(
+            self, tmp_path, monkeypatch):
+        # MCC-241: even when both would fit.
+        app, new, events = _switch_app(tmp_path, monkeypatch, fits=True)
+        app._switch_model("transcribe_cpp", "parakeet-tdt-0.6b-v2")
+        assert events == ["unload old", "load new"]
+        assert app.transcriber is new
+
+    def test_a_switch_from_transcribe_cpp_always_unloads_first(
+            self, tmp_path, monkeypatch):
+        app, new, events = _switch_app(tmp_path, monkeypatch, fits=True)
+        app.config = {"stt": {"engine": "transcribe_cpp"}}
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+        assert events == ["unload old", "load new"]
+
+    def test_a_dictation_during_a_transcribe_cpp_switch_keeps_the_old_model(
+            self, tmp_path, monkeypatch):
+        # The MCC-44 guard on the unload-first path: a dictation that
+        # starts while the new model loads cancels the switch.
+        def start_dictation():
+            app._recording = True
+
+        app, new, events = _switch_app(tmp_path, monkeypatch, fits=True,
+                                       on_load=start_dictation)
+        old = app.transcriber
+        app._switch_model("transcribe_cpp", "parakeet-tdt-0.6b-v2")
+        assert app.transcriber is old and old.loaded
+        assert events == ["unload old", "load new", "unload new", "load old"]
+        assert app.config["stt"]["engine"] == "whisper"
+
     def test_not_fitting_unloads_the_old_one_first(self, tmp_path, monkeypatch, caplog):
         caplog.set_level("INFO", logger="verbal_code")
         app, new, events = _switch_app(tmp_path, monkeypatch, fits=False)

@@ -82,7 +82,42 @@ _WARMUP_SECONDS = 1.0
 
 
 class NoVulkanDevice(RuntimeError):
-    """No Vulkan GPU is usable, so the model can't load on the GPU."""
+    """No Vulkan GPU is usable, so the model can't load on the GPU. The
+    message is the whole reason the app shows."""
+
+    plain_reason = True
+
+
+class NotEnoughVram(NoVulkanDevice):
+    """The device lacks the free VRAM the model needs (MCC-241). Can clear
+    by itself, when another app frees memory."""
+
+    vram_shortfall = True
+
+
+def free_vram(device: Any) -> int | None:
+    """Free VRAM on ``device``: the driver's sysfs counters by PCI address,
+    else what the Vulkan memory budget reports; None when neither is known."""
+    free = vulkan.free_vram(getattr(device, "device_id", None))
+    if free is None:
+        free = getattr(device, "memory_free", None) or None
+    return free
+
+
+def check_vram(device: Any, need: int | None) -> None:
+    """Raise NotEnoughVram when ``device`` has less than ``need`` bytes
+    free. An unknown figure lets the load go ahead, as for Whisper."""
+    if not need:
+        return
+    free = free_vram(device)
+    if free is None or free >= need:
+        return
+    mib = 1024 * 1024
+    raise NotEnoughVram(
+        f"not enough free VRAM for Parakeet on the GPU ({free // mib} MiB "
+        f"free, ~{need // mib} MiB needed): another GPU app (for example "
+        "Ollama) is using it. Free it with `ollama stop <model>`, or set "
+        "OLLAMA_KEEP_ALIVE shorter")
 
 
 def _route_library_log(level: int, message: str) -> None:
@@ -122,8 +157,10 @@ class Engine:
     """One model on one Vulkan device, with one session."""
 
     def __init__(self, path: str, n_threads: int = DEFAULT_THREADS,
-                 device_uuid: str | None = None):
+                 device_uuid: str | None = None, vram_need: int | None = None):
         self.path = path
+        #: Free VRAM the device must have before the model loads (MCC-241).
+        self.vram_need = vram_need
         self.n_threads = n_threads
         #: The device to open (the stamp's vulkan_device=); None: choose.
         self.device_uuid = device_uuid
@@ -139,6 +176,7 @@ class Engine:
     def load(self) -> None:
         """Load the model on the selected Vulkan device, then warm it up."""
         device = select_device(self.device_uuid)
+        check_vram(device, self.vram_need)
         if os.environ.get(NO_MMAP_ENV, "") not in ("", "0"):
             _log.warning("%s is set: the model's weights are copied into RAM "
                          "instead of memory-mapped (about 730 MB more). Unset "

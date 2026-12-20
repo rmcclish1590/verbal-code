@@ -600,6 +600,10 @@ def _unload_quietly(
         log_memory("after unload", selection, transcriber)
 
 
+#: Engines a tray switch to or from always unloads first (MCC-241).
+_UNLOAD_FIRST_ENGINES = frozenset({"transcribe_cpp"})
+
+
 def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
     """Whether ``engine``/``model`` (selected in ``config``) can load while
     the current model stays loaded (MCC-209): free VRAM for a GPU model,
@@ -991,7 +995,13 @@ class VerbalCode:
             new_config = copy.deepcopy(self.config)
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
-            fits, why = self._switch_fits(new_config, engine, model)
+            current = (self.config.get("stt") or {}).get("engine")
+            if _UNLOAD_FIRST_ENGINES & {engine, current}:
+                # transcribe_cpp holds a Vulkan context (and, with MCC-235,
+                # a worker process): never beside another model (MCC-241).
+                fits, why = False, "transcribe_cpp never loads beside another model"
+            else:
+                fits, why = self._switch_fits(new_config, engine, model)
             if fits:
                 done = self._switch_load_beside(engine, model, transcriber)
             else:

@@ -4,7 +4,7 @@ GTK is replaced by minimal fakes so the menu-building and check-mark logic
 runs without a display.
 """
 
-from verbal_code.transcriber import AVAILABLE_MODELS
+from verbal_code.transcriber import AVAILABLE_MODELS, footprint_label
 from verbal_code.tray import SystemTray
 
 
@@ -77,9 +77,10 @@ class TestModelMenu:
         ]
         assert root.label == "Model"
         for (engine, model), label in zip(expected, _labels(root), strict=True):
-            assert label.strip().endswith(f"{engine}: {model} (CPU)")
+            size = footprint_label(engine, model, False)
+            assert label.strip().endswith(f"{engine}: {model} · {size} (CPU)")
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        assert checked == ["✓ parakeet: nemo-parakeet-tdt-0.6b-v2 (CPU)"]
+        assert checked == ["✓ parakeet: nemo-parakeet-tdt-0.6b-v2 · ~1.3 GB RAM (CPU)"]
 
     def test_set_model_moves_the_check_mark(self):
         tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
@@ -89,7 +90,8 @@ class TestModelMenu:
         tray.set_model("sherpa", sherpa)
 
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        assert checked == [f"✓ sherpa: {sherpa} (CPU)"]
+        size = footprint_label("sherpa", sherpa, False)
+        assert checked == [f"✓ sherpa: {sherpa} · {size} (CPU)"]
 
     def test_clicks_dispatch_except_on_the_current_model(self):
         selected: list[tuple[str, str]] = []

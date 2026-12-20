@@ -87,11 +87,12 @@ class FakeTc:
 
     @staticmethod
     def device(kind, device_type, description, device_id=None, uuid=None,
-               memory_total=8 << 30):
+               memory_total=8 << 30, memory_free=0):
         return types.SimpleNamespace(kind=kind, device_type=device_type,
                                      description=description, name=description,
                                      device_id=device_id, device_uuid=uuid,
-                                     memory_total=memory_total)
+                                     memory_total=memory_total,
+                                     memory_free=memory_free)
 
     def _set_log_callback(self, handler):
         self.log_handler = handler
@@ -598,3 +599,99 @@ class TestAppFallback:
         assert app.injector.injected == []
         assert app.tray.states[-1] == "error" and app.tray.device == "none"
         assert "GPU required but unavailable" in app.tray.notifications[-1]
+
+
+MIB = 1024 * 1024
+
+
+def _sysfs(free_mib, total_mib=16304, pci="0000:12:00.0"):
+    """The amdgpu VRAM counters of the fake RX at ``pci``."""
+    from verbal_code import vulkan
+
+    base = os.path.join(vulkan.SYSFS_ROOT, "bus/pci/devices", pci)
+    os.makedirs(base, exist_ok=True)
+    for name, value in (("total", total_mib), ("used", total_mib - free_mib)):
+        with open(os.path.join(base, f"mem_info_vram_{name}"), "w") as f:
+            f.write(f"{value * MIB}\n")
+
+
+class TestFootprintAndVram:
+    """MCC-241: measured footprint, and free VRAM checked before a load."""
+
+    def test_footprint_is_the_measured_one(self):
+        from verbal_code.transcriber import model_footprint
+
+        host, vram = model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
+                                     on_gpu=True)
+        assert host == 150 * MIB and vram == (770 + 128) * MIB
+        # Off the GPU it's the onnx Parakeet fallback.
+        assert model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
+                               on_gpu=False) == \
+            model_footprint("parakeet", "nemo-parakeet-tdt-0.6b-v2", on_gpu=False)
+
+    def test_tray_label(self):
+        from verbal_code.transcriber import footprint_label
+
+        assert footprint_label("transcribe_cpp", "parakeet-tdt-0.6b-v2",
+                               True) == "~160 MB RAM, ~940 MB VRAM"
+
+    def test_too_little_free_vram_falls_back_naming_both_amounts(
+            self, fake_tc, model_file, fake_cpu):
+        _sysfs(free_mib=600)
+        t = _transcriber()
+        t.load_model()
+        assert fake_tc.loaded == []  # never tried
+        assert t.device == "cpu" and t.fallback_notify
+        assert t.fallback_reason.startswith(
+            "not enough free VRAM for Parakeet on the GPU (600 MiB free, "
+            "~898 MiB needed)")
+
+    def test_gpu_required_stops_with_the_same_message(
+            self, fake_tc, model_file, fake_cpu):
+        from verbal_code.transcriber import GpuRequiredError
+
+        _sysfs(free_mib=600)
+        t = _transcriber(transcribe_cpp={"gpu_required": True})
+        with pytest.raises(GpuRequiredError,
+                           match=r"not enough free VRAM .*600 MiB free"):
+            t.load_model()
+        assert fake_cpu == []
+
+    def test_enough_free_vram_loads(self, fake_tc, model_file):
+        _sysfs(free_mib=12729)
+        t = _transcriber()
+        t.load_model()
+        assert t.device == "vulkan"
+
+    def test_without_sysfs_the_vulkan_budget_is_used(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.devices[1].memory_free = 300 * MIB
+        t = _transcriber()
+        t.load_model()
+        assert "300 MiB free" in t.fallback_reason
+
+    def test_unknown_free_vram_lets_the_load_go_ahead(self, fake_tc, model_file):
+        t = _transcriber()  # no sysfs counters, no budget
+        t.load_model()
+        assert t.device == "vulkan"
+
+    def test_retry_waits_for_the_vram_and_then_moves(
+            self, fake_tc, model_file, fake_cpu):
+        _sysfs(free_mib=600)
+        t = _transcriber()
+        t.load_model()
+        assert not t.retry_gpu()  # still short: keep trying
+        assert t.gpu_retry_pending and t.device == "cpu"
+        _sysfs(free_mib=4000)  # Ollama let its model go
+        assert t.retry_gpu()
+        assert t.device == "vulkan" and fake_cpu[0].unloaded
+
+
+class TestSysfsFreeVram:
+    def test_reads_the_amdgpu_counters(self):
+        from verbal_code import vulkan
+
+        _sysfs(free_mib=1000)
+        assert vulkan.free_vram("0000:12:00.0") == 1000 * MIB
+        assert vulkan.free_vram("0000:03:00.0") is None
+        assert vulkan.free_vram(None) is None

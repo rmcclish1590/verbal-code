@@ -263,9 +263,14 @@ class SystemTray:
         return root
 
     def _model_item_label(self, engine: str, model: str) -> str:
+        from verbal_code.transcriber import footprint_label
+
         prefix = "✓ " if (engine, model) == self._current_model else "   "
-        suffix = " (GPU)" if engine in self._gpu_engines else " (CPU)"
-        return f"{prefix}{engine}: {model}{suffix}"
+        on_gpu = engine in self._gpu_engines
+        suffix = " (GPU)" if on_gpu else " (CPU)"
+        # What the model costs to run (MCC-241): RAM, and VRAM on the GPU.
+        size = footprint_label(engine, model, on_gpu)
+        return f"{prefix}{engine}: {model} · {size}{suffix}"
 
     def set_model(self, engine: str, model: str) -> None:
         """Update the current-model display and submenu check mark."""

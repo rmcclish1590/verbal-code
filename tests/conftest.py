@@ -51,5 +51,7 @@ def _no_host_vulkan_probes(monkeypatch, tmp_path_factory):
         raise FileNotFoundError(f"test: {cmd[0]} not run")
 
     monkeypatch.setattr(vulkan, "_default_run", no_run)
+    monkeypatch.setattr(vulkan, "SYSFS_ROOT",
+                        str(tmp_path_factory.mktemp("sysfs")))
     monkeypatch.setattr(vulkan, "STAMP_FILE",
                         str(tmp_path_factory.mktemp("stamp") / "installed-version"))
