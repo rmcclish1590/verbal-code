@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from verbal_code import vulkan
+from verbal_code import vulkan, vulkan_workarounds
 
 _log = logging.getLogger("verbal_code.transcribe_cpp")
 
@@ -59,6 +59,13 @@ def _stderr_to_debug_log() -> Iterator[None]:
                 if line.strip():
                     _log.debug("%s", line.rstrip())
 
+
+# Known driver workarounds (MCC-234) must be in the environment before the
+# native library loads; this is the only place transcribe_cpp is imported.
+_workarounds = vulkan_workarounds.apply()
+if _workarounds:
+    _log.info("Vulkan driver workarounds applied: %s",
+              ", ".join(f"{k}={v}" for k, v in sorted(_workarounds.items())))
 
 with _stderr_to_debug_log():
     import transcribe_cpp as tc

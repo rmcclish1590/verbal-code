@@ -14,7 +14,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from verbal_code import __version__, gguf_models, gpu, memstats, rocm_sdk, vulkan
+from verbal_code import (
+    __version__,
+    gguf_models,
+    gpu,
+    memstats,
+    rocm_sdk,
+    vulkan,
+    vulkan_workarounds,
+)
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -173,6 +181,7 @@ def run_doctor(
     measure: Callable[[int], memstats.MemorySnapshot] = memstats.snapshot,
     vulkan_report: vulkan.VulkanReport | None = None,
     vulkan_run: vulkan.Runner | None = None,
+    workarounds: list | None = None,
 ) -> int:
     """Print the report and return the exit code (R9.5)."""
     out = out or sys.stdout
@@ -238,7 +247,7 @@ def run_doctor(
         line(name, env.get(name, f"({default})"))
 
     _print_vulkan(line, out, vulkan_report or vulkan.detect(run=vulkan_run),
-                  vulkan_run)
+                  vulkan_run, env, workarounds)
     _print_gguf_models(line, out)
 
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
@@ -264,7 +273,9 @@ def run_doctor(
 
 def _print_vulkan(line: Callable[[str, object], None], out: TextIO,
                   report: vulkan.VulkanReport,
-                  run: vulkan.Runner | None) -> None:
+                  run: vulkan.Runner | None,
+                  env: dict[str, str] | None = None,
+                  workarounds: list | None = None) -> None:
     """The Vulkan devices and the one transcribe_cpp opens (MCC-232).
     Informational: never changes the exit code."""
     print("\nVulkan (transcribe_cpp)", file=out)
@@ -286,6 +297,16 @@ def _print_vulkan(line: Callable[[str, object], None], out: TextIO,
                                "none recorded at install)") if chosen
              else "none: no Vulkan GPU")
     line("Mesa Vulkan drivers", vulkan.mesa_version(run) or "not installed")
+    if any("RADV GFX12" in (d.description or "") for d in report.devices):
+        line("Note", "Mesa prints \"radv is not a conformant Vulkan "
+             "implementation\" for GFX12 cards; it is informational and "
+             "harmless here")
+    settings = vulkan_workarounds.plan(env, workarounds)
+    if not settings:
+        line("ggml settings", "none (no workaround needed for this GPU and "
+             "Mesa)")
+    for name, (value, source) in sorted(settings.items()):
+        line(name, f"{value} (from {source})")
     missing = vulkan.missing_packages(run)
     if missing:
         line("Fix", vulkan.install_hint(missing))
