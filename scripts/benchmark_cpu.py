@@ -16,6 +16,14 @@ engines are CPU-only and run only when ``cpu`` is among the devices. A GPU
 row whose model fell back to the CPU is reported as skipped, never as a GPU
 result.
 
+CPU and GPU time (MCC-224): every timed run also records the CPU seconds the
+child used (``/proc/self/stat``, all threads) and the GPU busy time. GPU time
+comes from the process's own DRM fdinfo engine counters (Vulkan; 0 for a
+CPU-only engine). ROCm work bypasses those counters, so for a ROCm process it
+is amdgpu's device-wide ``gpu_busy_percent`` integrated over the run above
+its idle level, marked ``*`` in the table. ``--app-idle-cpu`` measures a
+running app's idle CPU use instead of benchmarking.
+
 Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
 the clip in capture-sized chunks like a real dictation; ``latency`` is then
@@ -38,6 +46,9 @@ Examples::
     # and after:
     python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
         --models large-v3-turbo --device cuda --soak 50
+
+    # Idle CPU use of the running app over 60 s, as % of one core:
+    python scripts/benchmark_cpu.py --app-idle-cpu
 
     # Whisper on the GPU and the CPU, raw numbers saved as JSON:
     python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
@@ -74,6 +85,9 @@ DEVICES = ("cpu", "cuda")
 GPU_ENGINES = frozenset({"whisper"})  # engines that can run on "cuda"
 SAMPLE_INTERVAL_S = 0.05  # memory sampler period
 SETTLE_S = 0.5  # pause before the idle-memory reading
+DEVICE_SAMPLE_S = 0.005  # gpu_busy_percent sampler period (ROCm rows)
+DEVICE_BASELINE_READS = 5  # idle gpu_busy_percent reads before each run
+APP_IDLE_SECONDS = 60
 MiB = 1024 * 1024
 
 
@@ -95,6 +109,10 @@ class ClipResult:
     rtf: float
     text: str
     wer: float | None
+    # MCC-224, medians over the timed runs like latency. cpu_s is every
+    # thread of the child; gpu_ms is None when it couldn't be read.
+    cpu_s: float | None = None
+    gpu_ms: float | None = None
 
 
 @dataclass
@@ -119,6 +137,9 @@ class ModelResult:
     soak_before_vram_mb: float | None = None
     soak_after_vram_mb: float | None = None
     peak_vram_mb: float | None = None
+    # Where gpu_ms comes from: "process" (own fdinfo counters), "device"
+    # (ROCm: the whole GPU's gpu_busy_percent) or None (unreadable).
+    gpu_busy_source: str | None = None
     clips: list[ClipResult] = field(default_factory=list)
     error: str | None = None
 
@@ -247,15 +268,140 @@ class MemorySampler:
         self.sample()
 
 
-def _time_batch(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
+class UsageMeter:
+    """CPU seconds and GPU busy time of this process over one timed run
+    (MCC-224). Every probe is injectable, so tests need no /proc or GPU.
+
+    :meth:`select_source` runs once the model has loaded and picks where
+    GPU time comes from:
+
+    * ``"process"``: the process's own fdinfo engine counters. Vulkan
+      work shows there, and a CPU-only engine reads 0.
+    * ``"device"``: a ROCm process, whose work the counters never see.
+      amdgpu's ``gpu_busy_percent`` for its GPU is sampled through the run
+      and integrated above the idle level read just before it. It covers
+      every process on that GPU, so keep the GPU otherwise idle.
+    * ``None``: neither can be read; the run still completes.
+    """
+
+    def __init__(self, cpu=None, engine_ns=None, devices=None, busy=None,
+                 interval: float | None = None):
+        from verbal_code import memstats
+
+        self._cpu = cpu or memstats.cpu_seconds
+        self._engine_ns = engine_ns or memstats.gpu_engine_ns
+        self._devices = devices or memstats.gpu_devices
+        self._busy = busy or memstats.device_busy_percent
+        self._interval = DEVICE_SAMPLE_S if interval is None else interval
+        self.source: str | None = None
+        self._pdev: str | None = None
+
+    def select_source(self) -> str | None:
+        if self._engine_ns() is not None:
+            self.source = "process"
+        else:
+            readable = [d for d in self._devices() if self._busy(d) is not None]
+            self._pdev = readable[0] if readable else None
+            self.source = "device" if self._pdev else None
+        return self.source
+
+    def _device_baseline(self) -> float:
+        reads = []
+        for _ in range(DEVICE_BASELINE_READS):
+            value = self._busy(self._pdev)
+            if value is not None:
+                reads.append(value)
+            time.sleep(self._interval)
+        return statistics.median(reads) if reads else 0.0
+
+    def measure(self, fn):
+        """``(fn(), cpu seconds, GPU busy ms)`` for one call; a value that
+        can't be read is None. Only ``fn`` itself is inside the window."""
+        sampler = None
+        if self.source == "device":
+            sampler = _BusyIntegrator(self._busy, self._pdev, self._interval,
+                                      self._device_baseline())
+        ns0 = self._engine_ns() if self.source == "process" else None
+        cpu0 = self._cpu()
+        if sampler:
+            sampler.start()
+        value = fn()
+        if sampler:
+            sampler.stop()
+        cpu1 = self._cpu()
+        ns1 = self._engine_ns() if self.source == "process" else None
+        cpu_s = None if cpu0 is None or cpu1 is None else cpu1 - cpu0
+        if self.source == "process":
+            gpu_ms = None if ns0 is None or ns1 is None else (ns1 - ns0) / 1e6
+        else:
+            gpu_ms = sampler.busy_ms if sampler else None
+        return value, cpu_s, gpu_ms
+
+
+class _BusyIntegrator:
+    """Integrates a 0-100 busy reading above ``baseline`` over time, on a
+    thread, into milliseconds of fully busy GPU."""
+
+    def __init__(self, busy, pdev, interval, baseline):
+        self._busy, self._pdev, self._interval = busy, pdev, interval
+        self._baseline = baseline
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last = 0.0
+        self.busy_ms: float | None = 0.0
+
+    def _sample(self) -> None:
+        value = self._busy(self._pdev)
+        now = time.perf_counter()
+        if value is None:
+            self.busy_ms = None
+        elif self.busy_ms is not None:
+            above = max(value - self._baseline, 0) / 100
+            self.busy_ms += above * (now - self._last) * 1000
+        self._last = now
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            self._sample()
+
+    def start(self) -> None:
+        self._last = time.perf_counter()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._sample()
+
+
+def _median(values: list) -> float | None:
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known and len(known) == len(values) else None
+
+
+def _call(meter: UsageMeter | None, fn):
+    return meter.measure(fn) if meter else (fn(), None, None)
+
+
+def _time_batch(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None):
+    """``(latency ms, RTF, text, CPU s, GPU ms)``, medians over ``runs``."""
     transcriber.transcribe_batch(clip.audio)  # untimed warm-up pass
-    times, text = [], ""
-    for _ in range(runs):
+    times, cpus, gpus, text = [], [], [], ""
+    def transcribe():
+        # Timed in here, so the meter's own reads stay outside the latency.
         t0 = time.perf_counter()
-        text = transcriber.transcribe_batch(clip.audio)
+        out = transcriber.transcribe_batch(clip.audio)
         times.append(time.perf_counter() - t0)
+        return out
+
+    for _ in range(runs):
+        text, cpu_s, gpu_ms = _call(meter, transcribe)
+        cpus.append(cpu_s)
+        gpus.append(gpu_ms)
     latency = statistics.median(times)
-    return latency * 1000, latency / clip.seconds, text
+    return latency * 1000, latency / clip.seconds, text, _median(cpus), _median(gpus)
 
 
 def _stream_once(transcriber, clip: Clip) -> str:
@@ -269,25 +415,33 @@ def _stream_once(transcriber, clip: Clip) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _time_live(transcriber, clip: Clip, runs: int) -> tuple[float, float, str]:
-    finalize_times, compute_times, text = [], [], ""
-    for _ in range(runs + 1):  # first pass is an untimed warm-up
+def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None):
+    """Like :func:`_time_batch`; CPU and GPU time cover the whole streamed
+    dictation, not just the final flush."""
+    def dictate():
+        """(parts, [start, last chunk fed, flushed]) for one dictation."""
         transcriber.reset()
         parts: list[str] = []
-        t0 = time.perf_counter()
+        marks = [time.perf_counter()]
         for start in range(0, len(clip.audio), CHUNK_SAMPLES):
-            parts.extend(
-                transcriber.transcribe_stream(clip.audio[start : start + CHUNK_SAMPLES])
-            )
-        t1 = time.perf_counter()
+            parts.extend(transcriber.transcribe_stream(
+                clip.audio[start : start + CHUNK_SAMPLES]))
+        marks.append(time.perf_counter())
         parts.append(transcriber.stream_finalize())
-        t2 = time.perf_counter()
+        marks.append(time.perf_counter())
+        return parts, marks
+
+    finalize_times, compute_times, cpus, gpus, text = [], [], [], [], ""
+    for _ in range(runs + 1):  # first pass is an untimed warm-up
+        (parts, (t0, t1, t2)), cpu_s, gpu_ms = _call(meter, dictate)
         compute_times.append(t2 - t0)
         finalize_times.append(t2 - t1)
+        cpus.append(cpu_s)
+        gpus.append(gpu_ms)
         text = " ".join(p for p in parts if p)
     finalize = statistics.median(finalize_times[1:])
     rtf = statistics.median(compute_times[1:]) / clip.seconds
-    return finalize * 1000, rtf, text
+    return finalize * 1000, rtf, text, _median(cpus[1:]), _median(gpus[1:])
 
 
 def apply_overrides(config: dict, overrides: list[str]) -> dict:
@@ -370,6 +524,7 @@ def benchmark_model(
     snapshot=None,
     soak: int = 0,
     overrides: list[str] | None = None,
+    meter: UsageMeter | None = None,
 ) -> ModelResult:
     from verbal_code.transcriber import create_transcriber
 
@@ -391,12 +546,16 @@ def benchmark_model(
                 raise RuntimeError(f"fell back to the CPU ({reason})")
             idle = _settle_snapshot(sampler)
             result.idle_pss_mb, result.idle_vram_mb = _mb(idle.pss), _mb(idle.vram)
+            meter = meter or UsageMeter()
+            result.gpu_busy_source = meter.select_source()
 
             timer = _time_live if result.live else _time_batch
             for clip in clips:
-                latency_ms, rtf, text = timer(transcriber, clip, runs)
+                latency_ms, rtf, text, cpu_s, gpu_ms = timer(transcriber, clip, runs,
+                                                             meter)
                 wer = word_error_rate(clip.reference, text) if clip.reference else None
-                result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer))
+                result.clips.append(ClipResult(clip.name, latency_ms, rtf, text, wer,
+                                               cpu_s, gpu_ms))
             used = _settle_snapshot(sampler)
             result.used_pss_mb, result.used_vram_mb = _mb(used.pss), _mb(used.vram)
             if soak:
@@ -459,13 +618,28 @@ def run_isolated(
 
 HEADER = (
     "engine", "model", "device", "mode", "load s", "clip", "latency ms", "RTF",
-    "peak RSS MB", "peak PSS MB", "idle PSS MB", "used PSS MB", "peak VRAM MB",
-    "WER", "text",
+    "CPU s", "GPU ms", "peak RSS MB", "peak PSS MB", "idle PSS MB", "used PSS MB",
+    "peak VRAM MB", "WER", "text",
 )
 
 
 def _num(value: float | None) -> str:
     return "-" if value is None else f"{value:.0f}"
+
+
+DEVICE_BUSY_NOTE = (
+    "* GPU ms of a ROCm row: the whole GPU's gpu_busy_percent integrated over "
+    "the run, above its idle level.\n  ROCm work has no per-process counters.")
+
+
+def _cpu_cell(c: ClipResult) -> str:
+    return "unread" if c.cpu_s is None else f"{c.cpu_s:.2f}"
+
+
+def _gpu_cell(r: ModelResult, c: ClipResult) -> str:
+    if c.gpu_ms is None:
+        return "unread"
+    return f"{c.gpu_ms:.0f}" + ("*" if r.gpu_busy_source == "device" else "")
 
 
 def _device_label(r: ModelResult) -> str:
@@ -494,6 +668,8 @@ def format_table(results: list[ModelResult]) -> str:
                 c.clip,
                 f"{c.latency_ms:.0f}",
                 f"{c.rtf:.3f}",
+                _cpu_cell(c),
+                _gpu_cell(r, c),
                 _num(r.peak_rss_mb) if first else "",
                 _num(r.peak_pss_mb) if first else "",
                 _num(r.idle_pss_mb) if first else "",
@@ -508,6 +684,8 @@ def format_table(results: list[ModelResult]) -> str:
     out = [line(h.ljust(w) for h, w in zip(HEADER, widths, strict=True))]
     out.append(line("-" * w for w in widths))
     out += [line(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
+    if any(r.gpu_busy_source == "device" and not r.error for r in results):
+        out += ["", DEVICE_BUSY_NOTE]
     return "\n".join(out)
 
 
@@ -542,6 +720,29 @@ def results_json(results: list[ModelResult], clips: list[Clip]) -> str:
         "clips": [{"name": c.name, "seconds": round(c.seconds, 3)} for c in clips],
         "results": [dataclasses.asdict(r) for r in results],
     }, indent=2)
+
+
+# --- Idle app --------------------------------------------------------------
+
+
+def app_idle_cpu(seconds: float, find=None, cpu=None, sleep=time.sleep):
+    """``(pid, % of one core)`` the running app used over ``seconds``, or
+    None when no app is running or its CPU time can't be read (MCC-224).
+    With several apps running, the first (lowest pid) is measured."""
+    from verbal_code import memstats
+
+    find = find or memstats.find_app_pids
+    cpu = cpu or memstats.cpu_seconds
+    pids = find()
+    if not pids:
+        return None
+    pid = pids[0]
+    before, t0 = cpu(pid), time.monotonic()
+    sleep(seconds)
+    after, elapsed = cpu(pid), time.monotonic() - t0
+    if before is None or after is None or elapsed <= 0:
+        return None
+    return pid, 100 * (after - before) / elapsed
 
 
 # --- CLI ------------------------------------------------------------------
@@ -654,10 +855,27 @@ def main(argv: list[str] | None = None) -> int:
         help="after the timed runs, N more dictations per model, reporting "
              "idle PSS/VRAM before and after (memory-growth check)",
     )
+    parser.add_argument(
+        "--app-idle-cpu", type=float, nargs="?", const=APP_IDLE_SECONDS,
+        metavar="SECONDS",
+        help="measure the running app's CPU use while idle (default "
+             f"{APP_IDLE_SECONDS} s) as a percentage of one core, then exit",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
 
+    if args.app_idle_cpu is not None:
+        print(f"Measuring the running app's idle CPU for {args.app_idle_cpu:g} s; "
+              "don't dictate ...", flush=True)
+        measured = app_idle_cpu(args.app_idle_cpu)
+        if measured is None:
+            print("No running Verbal Code app found (or its CPU time is unreadable).")
+            return 1
+        pid, percent = measured
+        print(f"App pid {pid}: {percent:.2f}% of one core over "
+              f"{args.app_idle_cpu:g} s")
+        return 0
     if not args.wav and not args.record:
         parser.error("give at least one --wav, or --record")
     clips = _load_clips(args)

@@ -392,3 +392,153 @@ class TestSoak:
     def test_growth_is_unknown_without_a_baseline(self):
         assert bench.soak_growth(None, 5) is None
         assert bench.soak_growth(0, 5) is None
+
+
+def _counter(values):
+    """A probe returning the given values in turn, then the last one."""
+    it = iter(values)
+    last = [None]
+
+    def probe(*_args):
+        last[0] = next(it, last[0])
+        return last[0]
+
+    return probe
+
+
+class TestUsage:
+    """CPU seconds and GPU busy time per dictation (MCC-224)."""
+
+    def test_process_counters_give_cpu_and_gpu_deltas(self):
+        meter = bench.UsageMeter(cpu=_counter([10.0, 10.75]),
+                                 engine_ns=_counter([5_000_000, 5_000_000, 9_000_000]),
+                                 devices=lambda: [], busy=lambda pdev: None)
+        assert meter.select_source() == "process"
+        value, cpu_s, gpu_ms = meter.measure(lambda: "text")
+        assert value == "text"
+        assert cpu_s == pytest.approx(0.75) and gpu_ms == pytest.approx(4.0)
+
+    def test_cpu_only_engine_reads_zero_gpu_time(self):
+        meter = bench.UsageMeter(cpu=_counter([1.0, 1.5]), engine_ns=lambda: 0,
+                                 devices=lambda: [], busy=lambda pdev: None)
+        meter.select_source()
+        assert meter.measure(lambda: None)[2] == 0
+
+    def test_rocm_process_integrates_device_busy_above_idle(self, monkeypatch):
+        clock = [0.0]
+        monkeypatch.setattr(bench.time, "perf_counter", lambda: clock[0])
+        monkeypatch.setattr(bench.time, "sleep", lambda s: None)
+        # select_source's own probe read, the idle reads, then 52% busy.
+        reads = iter([2] + [2] * bench.DEVICE_BASELINE_READS + [52])
+
+        def busy(pdev):
+            assert pdev == "0000:12:00.0"
+            return next(reads, 52)
+
+        meter = bench.UsageMeter(cpu=lambda: 1.0, engine_ns=lambda: None,
+                                 devices=lambda: ["0000:12:00.0"], busy=busy,
+                                 interval=3600)
+        assert meter.select_source() == "device"
+
+        def work():
+            clock[0] += 0.4  # 400 ms at 50% above the 2% idle level
+            return "ok"
+
+        assert meter.measure(work) == ("ok", 0.0, pytest.approx(200.0))
+
+    def test_unreadable_gpu_is_unread_and_the_run_completes(self, fake_engine):
+        fake_engine(_FakeBatch)
+        meter = bench.UsageMeter(cpu=lambda: None, engine_ns=lambda: None,
+                                 devices=lambda: [], busy=lambda pdev: None)
+        result = bench.benchmark_model("parakeet", "m", [_clip()], 2, None,
+                                       snapshot=lambda: _Snap(1, None), meter=meter)
+        assert result.error is None and result.gpu_busy_source is None
+        assert (result.clips[0].cpu_s, result.clips[0].gpu_ms) == (None, None)
+        row = bench.format_table([result]).splitlines()[2]
+        assert row.count("unread") == 2
+
+    def test_meter_reads_stay_outside_the_latency(self, monkeypatch):
+        import verbal_code.transcriber as transcriber_module
+
+        clock = [0.0]
+        monkeypatch.setattr(bench.time, "perf_counter", lambda: clock[0])
+
+        class Slow(_FakeBatch):
+            def transcribe_batch(self, audio):
+                clock[0] += 0.25
+                return super().transcribe_batch(audio)
+
+        monkeypatch.setattr(transcriber_module, "create_transcriber",
+                            lambda config: Slow())
+
+        def slow_cpu_probe():
+            clock[0] += 1.0  # a meter read that takes a whole second
+            return clock[0]
+
+        meter = bench.UsageMeter(cpu=slow_cpu_probe, engine_ns=lambda: 0,
+                                 devices=lambda: [], busy=lambda pdev: None)
+        result = bench.benchmark_model("parakeet", "m", [_clip()], 3, None,
+                                       snapshot=lambda: _Snap(1, None), meter=meter)
+        assert result.error is None
+        assert result.clips[0].latency_ms == pytest.approx(250)
+        assert result.clips[0].cpu_s == pytest.approx(1.25)  # probe + call
+
+    def test_live_usage_covers_the_whole_dictation(self, fake_engine):
+        fake_engine(_FakeLive)
+        windows = []
+
+        class Meter(bench.UsageMeter):
+            def measure(self, fn):
+                windows.append(fn)
+                return fn(), 0.5, 0.0
+
+        meter = Meter(cpu=lambda: 0.0, engine_ns=lambda: 0, devices=lambda: [],
+                      busy=lambda pdev: None)
+        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+                                       snapshot=lambda: _Snap(1, None), meter=meter)
+        assert result.error is None and len(windows) == 3  # warm-up + 2 runs
+        assert (result.clips[0].cpu_s, result.clips[0].gpu_ms) == (0.5, 0.0)
+
+    def test_table_and_json_carry_cpu_and_gpu(self):
+        cpu = bench.ModelResult("parakeet", "v2", gpu_busy_source="process")
+        cpu.clips.append(bench.ClipResult("a.wav", 173, 0.05, "Hi.", None, 1.234, 0.0))
+        rocm = bench.ModelResult("whisper", "turbo", device="cuda",
+                                 gpu_busy_source="device")
+        rocm.clips.append(bench.ClipResult("a.wav", 395, 0.1, "Hi.", None, 1.33, 361))
+        table = bench.format_table([cpu, rocm])
+        header, _rule, cpu_row, rocm_row = table.splitlines()[:4]
+        assert "CPU s" in header and "GPU ms" in header
+        assert "1.23" in cpu_row and " 0 " in cpu_row  # 0, not blank
+        assert "361*" in rocm_row
+        assert bench.DEVICE_BUSY_NOTE in table
+        assert bench.DEVICE_BUSY_NOTE not in bench.format_table([cpu])
+
+        row = bench.json.loads(bench.results_json([rocm], [_clip()]))["results"][0]
+        assert row["gpu_busy_source"] == "device"
+        assert (row["clips"][0]["cpu_s"], row["clips"][0]["gpu_ms"]) == (1.33, 361)
+
+
+class TestAppIdleCpu:
+    def test_percent_of_one_core(self, monkeypatch):
+        clock = [100.0]
+        monkeypatch.setattr(bench.time, "monotonic", lambda: clock[0])
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        cpu = _counter([20.0, 20.3])
+        assert bench.app_idle_cpu(60, find=lambda: [77, 99], cpu=cpu,
+                                  sleep=sleep) == (77, pytest.approx(0.5))
+
+    def test_no_app_or_unreadable(self):
+        assert bench.app_idle_cpu(60, find=lambda: [], cpu=lambda p: 1.0,
+                                  sleep=lambda s: None) is None
+        assert bench.app_idle_cpu(0.01, find=lambda: [5], cpu=lambda p: None,
+                                  sleep=lambda s: None) is None
+
+    def test_cli_runs_without_clips(self, monkeypatch, capsys):
+        monkeypatch.setattr(bench, "app_idle_cpu", lambda s: (42, 0.25))
+        assert bench.main(["--app-idle-cpu", "5"]) == 0
+        assert "App pid 42: 0.25% of one core over 5 s" in capsys.readouterr().out
+        monkeypatch.setattr(bench, "app_idle_cpu", lambda s: None)
+        assert bench.main(["--app-idle-cpu"]) == 1
