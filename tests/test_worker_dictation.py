@@ -450,7 +450,11 @@ def test_6_worker_killed_while_idle_the_next_dictation_starts_one(rig):
     app = _make_app(rig)
     [first] = _workers()
     os.kill(first, signal.SIGKILL)
-    assert _wait_for(lambda: not _workers())
+    # Its /proc cmdline empties before it can be reaped: wait until the
+    # app's own poll() sees it gone too, or the dictation can still reach
+    # the dead pipe and take the CPU fallback (seen once in CI).
+    assert _wait_for(lambda: not _workers()
+                     and not app.transcriber._engine.alive)
     _dictate(app, 1.0)
     # A new worker, on the GPU: not a fallback, no notification.
     _assert_settled(app, [_gpu_text(1.0)], workers=1, device="vulkan")
