@@ -761,3 +761,26 @@ class TestMemoryEvents:
                     if r.getMessage().startswith("Memory after worker start"))
         assert "engine=transcribe_cpp" in line and "device=vulkan daemon pss=" in line
         assert "| worker" in line
+
+
+class TestIdleRelease:
+    """MCC-236: the release closes the engine (in the app: ends the worker),
+    and the next hotkey press reloads it while recording runs."""
+
+    def test_release_then_a_dictation_reloads_without_losing_audio(
+            self, fake_tc, model_file, fake_cpu):
+        from tests.test_idle_release import _app, _dictate, _speech
+
+        t = _transcriber()
+        t.load_model()
+        app = _app(t)
+        app._on_idle_timeout()
+        assert app._released and t._engine is None
+        assert fake_tc.closed == ["session", "model"]
+        _dictate(app)
+        assert len(fake_tc.loaded) == 2  # reloaded on the hotkey press
+        # The whole recording reached the engine, none lost to the reload.
+        assert fake_tc.runs[-1] == len(_speech())
+        assert app.injector.injected == ["Hello from the GPU. "]
+        assert not app._released
+        app._cancel_idle_timer()

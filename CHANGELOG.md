@@ -12,6 +12,16 @@ below as MCC-NN).
 
 ### Added
 
+- Idle release is on by default for transcribe_cpp, at 60 s
+  ([MCC-236](https://linear.app/mcclish-products/issue/MCC-236)).
+  `stt.release_after_idle_seconds` takes `"auto"`, the new template
+  default: 60 s for transcribe_cpp, never for the other engines. A number,
+  `null` or `0` in your config still wins, so existing configs keep their
+  setting. The release ends the speech worker. Measured on the running app,
+  it then holds 50 MB of RAM and no VRAM, down from 177 MB and 705 MiB. The
+  next hotkey press reloads the model while you speak, in about 0.35 s. A
+  tray switch applies the new engine's default.
+
 - The "Memory …" log line and `--doctor` report the app and its speech
   worker separately
   ([MCC-240](https://linear.app/mcclish-products/issue/MCC-240)). Each line

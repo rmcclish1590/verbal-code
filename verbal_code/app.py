@@ -269,6 +269,25 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
 
 # Numeric options where null means "off".
 _NULLABLE_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
+# Numeric options that also take "auto" (a default per engine).
+_AUTO_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
+
+#: Idle release per engine when stt.release_after_idle_seconds is "auto" or
+#: absent (MCC-236). transcribe_cpp reloads in ~0.35 s (a fresh worker,
+#: 0.58 s with the model file cold) and its idle release ends the worker,
+#: which returns all of its RAM and VRAM. The others take 1.5-2.1 s to
+#: reload, so they keep the model unless asked.
+IDLE_RELEASE_DEFAULTS = {"transcribe_cpp": 60}
+
+
+def idle_release_seconds(config: dict) -> float:
+    """Seconds without a dictation before the model is released; 0 means
+    never. An explicit number, null or 0 in the config always wins."""
+    stt = config.get("stt") or {}
+    value = stt.get("release_after_idle_seconds", "auto")
+    if value == "auto":
+        return IDLE_RELEASE_DEFAULTS.get(stt.get("engine", "parakeet"), 0)
+    return value or 0
 
 
 def _assert_numeric_values(config: dict) -> None:
@@ -283,6 +302,8 @@ def _assert_numeric_values(config: dict) -> None:
         value = section[key]
         dotted = ".".join((*path, key))
         if value is None and dotted in _NULLABLE_NUMERIC:
+            continue
+        if value == "auto" and dotted in _AUTO_NUMERIC:
             continue
         kind = "an integer" if expected is int else "a number"
         if isinstance(value, bool) or not isinstance(value, expected):
@@ -821,8 +842,7 @@ class VerbalCode:
         # Idle release (MCC-208): unload the model after this many seconds
         # without a dictation; the next hotkey press reloads it while the
         # user speaks. None/0 = never.
-        self._idle_release_seconds: float = stt_cfg.get(
-            "release_after_idle_seconds") or 0
+        self._idle_release_seconds: float = idle_release_seconds(config)
         self._idle_timer: threading.Timer | None = None
         # Serializes every load/unload the app does outside a model switch
         # (idle release, reload), and a switch's unload of the old model.
@@ -1137,6 +1157,8 @@ class VerbalCode:
         log_memory("after reload", selection, transcriber)
 
     def _finish_switch(self, engine: str, model: str) -> None:
+        # "auto" idle release follows the engine (MCC-236).
+        self._idle_release_seconds = idle_release_seconds(self.config)
         self._arm_idle_timer()
         self._save_stt_selection(engine, model)
         self.tray.set_model(engine, model)
