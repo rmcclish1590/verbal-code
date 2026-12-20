@@ -380,6 +380,16 @@ and the Mesa version. The installer also checks for the Vulkan loader and
 Mesa's drivers (`libvulkan1`, `mesa-vulkan-drivers`): when one is missing it
 prints the `sudo apt install` command and doesn't offer the engine.
 
+Known driver bugs are worked around automatically (MCC-234). A table in
+`verbal_code/vulkan_workarounds.py` lists ggml settings by GPU (PCI IDs) and
+Mesa version range, for example `GGML_VK_DISABLE_COOPMAT=1` for a card
+that returns empty text. Matching entries are set before the library
+loads, and a variable you export yourself always wins. The table is empty
+today: the RX 9060 XT on Mesa 26.2.4 needs nothing. `verbal-code --doctor`
+lists every `GGML_*` setting in effect and where it came from. Mesa prints
+"radv is not a conformant Vulkan implementation" for GFX12 cards; that is
+informational and harmless.
+
 **Supported hardware**
 
 - **AMD Radeon** through ROCm, using the ROCm build of CTranslate2 that the

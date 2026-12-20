@@ -12,6 +12,14 @@ below as MCC-NN).
 
 ### Added
 
+- Known Vulkan driver workarounds for transcribe_cpp are applied
+  automatically ([MCC-234](https://linear.app/mcclish-products/issue/MCC-234)).
+  A table keyed by GPU (PCI vendor and device ID) and Mesa version range
+  lists ggml environment variables. Matching ones are set before the
+  library loads, and never over a variable you exported. The table starts
+  empty: the reference RX 9060 XT on Mesa 26.2.4 needs none (MCC-227 spike).
+  `--doctor` lists every `GGML_*` variable in effect with its source.
+
 - transcribe_cpp opens the Vulkan device the installer chose
   ([MCC-232](https://linear.app/mcclish-products/issue/MCC-232)). The
   installer prefers a discrete GPU and never picks the CPU or a software
