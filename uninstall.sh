@@ -217,7 +217,7 @@ if [ "$DICT_CHOICE" = purge ]; then
     fi
 fi
 
-# ── Remove cache (sherpa-onnx and vosk models, icons) ──
+# ── Remove cache (sherpa-onnx, vosk and GGUF models, icons) ──
 if [ -d "$CACHE_DIR" ]; then
     rm -rf "$CACHE_DIR"
     ok "Removed cache: ~/.cache/verbal-code/"

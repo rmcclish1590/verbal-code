@@ -55,7 +55,8 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   $CONFIG_DIR   config.yaml (incl. saved hotkeys, MCC-32, and the selected
 #                 model, MCC-33), dictionary.json, a log kept there
 #   a custom dictionary.path or logging.file set in config.yaml
-#   $CACHE_DIR    sherpa-onnx and vosk models, tray icons
+#   $CACHE_DIR    sherpa-onnx and vosk models, transcribe.cpp GGUF models
+#                 (gguf/, MCC-230), tray icons
 #   $HF_HUB_DIR   whisper, moonshine and parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 
