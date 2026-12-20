@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TextIO
 
-from verbal_code import __version__, gpu, memstats, rocm_sdk
+from verbal_code import __version__, gguf_models, gpu, memstats, rocm_sdk
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -235,6 +235,8 @@ def run_doctor(
     for name, default in MEMORY_ENV_VARS:
         line(name, env.get(name, f"({default})"))
 
+    _print_gguf_models(line, out)
+
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
     device = whisper_cfg.get("device", "auto")
     compute = whisper_cfg.get("compute_type", "auto")
@@ -254,6 +256,21 @@ def run_doctor(
     if suggestion:
         print(f"Suggestion: {suggestion}", file=out)
     return result.exit_code
+
+
+def _print_gguf_models(line: Callable[[str, object], None], out: TextIO) -> None:
+    """Each allow-listed transcribe.cpp model file: not downloaded,
+    verified, or failing its size/SHA-256 check (MCC-230). Reports only;
+    the engine removes a failing file on its next load."""
+    print("\ntranscribe.cpp models", file=out)
+    for name in gguf_models.GGUF_MODELS:
+        if not os.path.exists(gguf_models.model_path(name)):
+            line(name, "not downloaded")
+            continue
+        problem = gguf_models.check_file(name)
+        line(name, "verified (size and SHA-256)" if problem is None
+             else f"FAILED its check: {problem}; it is removed and downloaded "
+                  "again on the next load")
 
 
 def gpu_suggestion(config: dict, report: gpu.GpuReport, result: Verdict) -> str | None:

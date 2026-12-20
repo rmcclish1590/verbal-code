@@ -12,6 +12,15 @@ below as MCC-NN).
 
 ### Added
 
+- Verified model downloads for the coming transcribe.cpp engine
+  ([MCC-230](https://linear.app/mcclish-products/issue/MCC-230)). Only
+  allow-listed GGUF files are downloaded, each pinned to a Hugging Face
+  commit, a size and a SHA-256. The first entry is Parakeet TDT 0.6B v2
+  Q8_0 (730 MB). Downloads land in `~/.cache/verbal-code/gguf/` only after
+  passing both checks. A cached file is checked again before its first load,
+  and a file that fails is removed and downloaded again. `verbal-code
+  --doctor` has a "transcribe.cpp models" section with each file's state.
+
 - `docs/transcribe-cpp-vulkan-spike.md`: Parakeet TDT 0.6B v2 and Granite
   Speech 5.0 TurboCTC measured on an RX 9060 XT through transcribe.cpp and
   Vulkan, with the Gate 0 decision: go, Parakeet on Vulkan
