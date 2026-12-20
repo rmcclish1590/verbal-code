@@ -581,6 +581,7 @@ _LIVE_STREAMING_CONTRACT = {
     "whisper": False,
     "moonshine": False,
     "vosk": True,
+    "transcribe_cpp": False,
 }
 
 
@@ -1123,9 +1124,15 @@ class TestHostRamTuning:
         assert gpu_whisper.constructed[0][1]["cpu_threads"] == 6
 
     @pytest.mark.parametrize(("engine", "forbidden"), [
-        ("whisper", ("onnx_asr", "sherpa_onnx")),
-        ("parakeet", ("sherpa_onnx", "ctranslate2", "faster_whisper")),
-        ("sherpa", ("onnx_asr", "ctranslate2", "faster_whisper")),
+        ("whisper", ("onnx_asr", "sherpa_onnx", "transcribe_cpp")),
+        ("parakeet", ("sherpa_onnx", "ctranslate2", "faster_whisper",
+                      "transcribe_cpp")),
+        ("sherpa", ("onnx_asr", "ctranslate2", "faster_whisper",
+                    "transcribe_cpp")),
+        # MCC-231: validation only finds the package; nothing imports it
+        # (it starts the native runtime) until a model loads.
+        ("transcribe_cpp", ("onnx_asr", "sherpa_onnx", "ctranslate2",
+                            "faster_whisper", "transcribe_cpp")),
     ])
     def test_only_the_selected_engine_is_imported(self, engine, forbidden, tmp_path):
         """Validation, construction and the tray's engine list import no other

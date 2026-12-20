@@ -1324,6 +1324,106 @@ class SherpaOnnxTranscriber(TranscriberBase):
         ensure_sherpa_model_downloaded(self.model_name, self._cache_root())
 
 
+TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
+
+
+class TranscribeCppTranscriber(TranscriberBase):
+    """Parakeet (GGUF) on a Vulkan GPU through transcribe.cpp (MCC-231).
+
+    Batch only, like the onnx Parakeet engine: one pass on hotkey release.
+    It loads only allow-listed GGUF files that passed their size and SHA-256
+    check (``gguf_models``, MCC-230). ``transcribe_cpp`` is imported only
+    when a model loads (``tcpp_engine``), so selecting another engine never
+    imports it. Measured in the MCC-227 spike on an RX 9060 XT: 54 / 116 ms
+    on 3.8 / 15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "parakeet-tdt-0.6b-v2",
+        n_threads: int = TCPP_DEFAULT_THREADS,
+        sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    ):
+        self.model_name = model_name
+        self.n_threads = n_threads
+        self.sample_rate = sample_rate
+        #: Where the model runs: "vulkan" (the tray shows "on GPU").
+        self.device = "vulkan"
+        self.compute_type = "Q8_0"
+        self._engine: Any = None
+        self._lock = threading.Lock()
+
+    def load_model(self) -> None:
+        """Download (if needed) and verify the GGUF, load it on the Vulkan
+        GPU, and warm it up before returning."""
+        from verbal_code import gguf_models
+
+        path = gguf_models.ensure_downloaded(self.model_name)
+        from verbal_code import tcpp_engine
+
+        logger.info("Loading transcribe.cpp model '%s' (threads=%d)...",
+                    self.model_name, self.n_threads)
+        t0 = time.monotonic()
+        engine = tcpp_engine.Engine(path, n_threads=self.n_threads)
+        with self._lock:
+            engine.load()
+            self._engine = engine
+        logger.info("transcribe.cpp model loaded and warmed up in %.2fs",
+                    time.monotonic() - t0)
+
+    def is_model_downloaded(self) -> bool:
+        from verbal_code import gguf_models
+
+        return gguf_models.is_downloaded(self.model_name)
+
+    def download_model(self) -> None:
+        """Download and verify the GGUF without loading it."""
+        from verbal_code import gguf_models
+
+        gguf_models.ensure_downloaded(self.model_name)
+
+    def transcribe_batch(self, audio: np.ndarray) -> str:
+        """Transcribe ``audio``, cut at quiet points into windows of at most
+        ``_PARAKEET_CHUNK_SECONDS`` as the onnx engine does."""
+        from verbal_code.audio import split_at_quiet_points
+
+        if self._engine is None:
+            self.load_model()
+
+        audio = np.asarray(audio, dtype=np.float32)
+        duration = len(audio) / self.sample_rate
+        logger.info("Transcribing %.2fs of audio (transcribe.cpp)...", duration)
+        if duration < _PARAKEET_MIN_SECONDS:
+            return ""
+
+        t0 = time.monotonic()
+        parts: list[str] = []
+        with self._lock:
+            for segment in split_at_quiet_points(
+                audio, self.sample_rate, _PARAKEET_CHUNK_SECONDS
+            ):
+                if len(segment) / self.sample_rate < _PARAKEET_MIN_SECONDS:
+                    continue
+                text = self._engine.transcribe(segment)
+                if text:
+                    parts.append(text)
+        logger.info("transcribe.cpp transcription done in %.2fs",
+                    time.monotonic() - t0)
+        return " ".join(parts)
+
+    def reset(self) -> None:
+        """No per-session state."""
+        return
+
+    def unload_model(self) -> None:
+        """Close the model: frees its VRAM and unmaps the file."""
+        with self._lock:
+            engine, self._engine = self._engine, None
+            if engine is not None:
+                engine.close()
+        gc.collect()
+
+
 # Model choices offered in the tray's quick-switch menu, per engine.  The
 # first entry of each list is that engine's default model.
 AVAILABLE_MODELS: dict[str, list[str]] = {
@@ -1353,6 +1453,9 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
     ],
     "moonshine": ["moonshine/base", "moonshine/tiny"],
     "vosk": ["vosk-model-small-en-us-0.15"],
+    # Parakeet TDT 0.6B v2 Q8_0 on a Vulkan GPU (MCC-231); the names are
+    # gguf_models.GGUF_MODELS keys.
+    "transcribe_cpp": ["parakeet-tdt-0.6b-v2"],
 }
 
 _ENGINE_PACKAGES: dict[str, str] = {
@@ -1361,6 +1464,7 @@ _ENGINE_PACKAGES: dict[str, str] = {
     "whisper": "faster_whisper",
     "moonshine": "moonshine_onnx",
     "vosk": "vosk",
+    "transcribe_cpp": "transcribe_cpp",
 }
 
 # Where each engine's model name lives in the config: stt.<section>.<key>.
@@ -1370,6 +1474,7 @@ _MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "whisper": ("whisper", "model"),
     "moonshine": ("moonshine", "model"),
     "vosk": ("vosk", "model_name"),
+    "transcribe_cpp": ("transcribe_cpp", "model"),
 }
 
 
@@ -1414,7 +1519,7 @@ def create_transcriber(config: dict) -> TranscriberBase:
     """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
 
     Supported engines: ``"whisper"`` (default), ``"parakeet"``, ``"sherpa"``,
-    ``"moonshine"``, and ``"vosk"``.
+    ``"moonshine"``, ``"vosk"`` and ``"transcribe_cpp"``.
     """
     stt_cfg = config.get("stt", {})
     engine: str = stt_cfg.get("engine", "whisper")
@@ -1445,6 +1550,14 @@ def create_transcriber(config: dict) -> TranscriberBase:
 
     if engine == "moonshine":
         return MoonshineTranscriber(model_name=model, sample_rate=sample_rate)
+
+    if engine == "transcribe_cpp":
+        tcpp_cfg = stt_cfg.get("transcribe_cpp") or {}
+        return TranscribeCppTranscriber(
+            model_name=model,
+            n_threads=tcpp_cfg.get("n_threads") or TCPP_DEFAULT_THREADS,
+            sample_rate=sample_rate,
+        )
 
     whisper_cfg = stt_cfg.get("whisper", {})
     return WhisperTranscriber(

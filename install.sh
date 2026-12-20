@@ -156,6 +156,8 @@ elif [ -n "${GPU_DESCRIPTION[1]:-}" ]; then
 fi
 install_ct2_backend "$GPU_BACKEND"
 ensure_rocm_sdk
+# Parakeet on Vulkan (MCC-231): two wheels, hash-checked; never fatal.
+ensure_transcribe_cpp
 
 # ── Config file ──
 CONFIG_CREATED=false
@@ -196,6 +198,14 @@ elif [ "$HAVE_GPU" = true ]; then
 else
     MODEL_DEFAULT=1
 fi
+# Parakeet on the GPU through Vulkan (MCC-231): offered when the
+# transcribe.cpp wheels installed and a Vulkan driver is present. Not the
+# default yet (Phase 2 of the efficiency plan).
+HAVE_TCPP=false
+if grep -q '^transcribe_cpp ' < <("$PYTHON" -m verbal_code --list-models 2>/dev/null) \
+    && compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null; then
+    HAVE_TCPP=true
+fi
 PARAKEET_NOTE="~660 MB"
 [ "$HAVE_GPU" = true ] || PARAKEET_NOTE="~660 MB, recommended"
 
@@ -213,6 +223,9 @@ echo "  6) Skip the download (it happens on the app's first start)"
 if [ "$HAVE_GPU" = true ]; then
     echo "  7) Whisper $GPU_WHISPER_MODEL on your GPU ($CT2_BACKEND) - $GPU_MODEL_NOTE, recommended"
 fi
+if [ "$HAVE_TCPP" = true ]; then
+    echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB)"
+fi
 echo ""
 # `|| true`: a piped install (e.g. `echo 1 | ./install.sh`) hits EOF here
 # and takes the default rather than aborting under `set -e`.
@@ -226,7 +239,8 @@ case "$MODEL_CHOICE" in
     2) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt-0.6b-v3) ;;
     3) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt_ctc-110m) ;;
     4)
-        mapfile -t OTHER_MODELS < <("$PYTHON" -m verbal_code --list-models | grep -v '^parakeet ')
+        mapfile -t OTHER_MODELS < <("$PYTHON" -m verbal_code --list-models \
+            | grep -v -e '^parakeet ' -e '^transcribe_cpp ')
         echo ""
         for i in "${!OTHER_MODELS[@]}"; do
             echo "  $((i + 1))) ${OTHER_MODELS[$i]}"
@@ -248,6 +262,13 @@ case "$MODEL_CHOICE" in
     7)
         if [ "$HAVE_GPU" = true ]; then
             MODEL_ARGS=(--set-model whisper "$GPU_WHISPER_MODEL" --whisper-gpu)
+        else
+            warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
+        fi
+        ;;
+    8)
+        if [ "$HAVE_TCPP" = true ]; then
+            MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
         else
             warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
         fi

@@ -121,6 +121,20 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.rocm_sdk ]; then
     esac
     exit 0
 fi
+# The transcribe.cpp wheels (MCC-231): FAKE_TCPP=install|fail|current.
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.tcpp_wheels ]; then
+    echo "tcpp ${*:3}" >> "$FAKE_LOG"
+    case "${3:-}:${FAKE_TCPP:-current}" in
+        ensure:install) echo "transcribe.cpp 0.6.0 installed (SHA-256 verified)" ;;
+        ensure:fail) echo "transcribe.cpp 0.6.0 was not installed:" \
+                          "a wheel did not match its pinned SHA-256" >&2
+                     exit 1 ;;
+        ensure:*) echo "transcribe.cpp 0.6.0 already installed" ;;
+        status:current) exit 0 ;;
+        status:*) exit 1 ;;
+    esac
+    exit 0
+fi
 # install.sh reads the configured model through the app's own code.
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
     echo "parakeet nemo-parakeet-tdt-0.6b-v2"
@@ -1074,3 +1088,54 @@ def test_install_sets_up_amd_rocm_libraries(sandbox):
     assert result.returncode == 0, out
     assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
     assert "rocm_sdk ensure" in sandbox.calls()
+
+
+# ── transcribe.cpp wheels (MCC-231) ──
+
+def _tcpp_calls(sandbox) -> list[str]:
+    return [c for c in sandbox.calls() if c.startswith("tcpp ")]
+
+
+def test_update_installs_the_transcribe_cpp_wheels_after_deploying(sandbox):
+    sandbox.install()
+    result = sandbox.run(FAKE_TCPP="install")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "transcribe.cpp 0.6.0 installed (SHA-256 verified)" in out
+    assert _tcpp_calls(sandbox) == ["tcpp ensure"]
+    assert out.index("Deployed") < out.index("transcribe.cpp 0.6.0 installed")
+
+
+def test_a_refused_transcribe_cpp_wheel_never_rolls_the_update_back(sandbox):
+    sandbox.install()
+    result = sandbox.run(FAKE_TCPP="fail")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "did not match its pinned SHA-256" in out.replace("\n", " ")
+    assert "rolling back" not in out
+    assert (sandbox.venv / "deployed-marker").exists()
+
+
+def test_dry_run_reports_the_transcribe_cpp_plan(sandbox):
+    sandbox.install()
+    result = sandbox.run("--dry-run", FAKE_TCPP="install")
+    assert result.returncode == 0, _output(result)
+    assert "transcribe.cpp: install the pinned wheels" in _output(result)
+    assert _tcpp_calls(sandbox) == ["tcpp status"]
+
+
+def test_install_sets_up_the_transcribe_cpp_wheels(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "transcribe.cpp 0.6.0 installed (SHA-256 verified)" in out
+
+
+def test_install_keeps_going_when_a_transcribe_cpp_wheel_is_refused(sandbox):
+    sandbox.install()
+    result = _install(sandbox, "\n\n", FAKE_TCPP="fail")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "did not match its pinned SHA-256" in out
+    assert "installed successfully" in out
