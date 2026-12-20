@@ -29,6 +29,11 @@ short job, so every timed run waits ``--idle-gap`` seconds (default 5) first,
 outside every measured window. ``--idle-gap 0`` runs back to back, as before.
 ``--soak`` dictations keep their own cadence unless ``--idle-gap`` is given.
 
+Personal dictation set (MCC-226): ``--record-set [DIR]`` walks through the 50
+prompts in ``scripts/dictation_prompts.json`` and records each from the
+configured microphone; ``--set-dir DIR`` scores engines on those recordings,
+on raw engine output and after Verbal Code's own text processing.
+
 Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
 the clip in capture-sized chunks like a real dictation; ``latency`` is then
@@ -51,6 +56,11 @@ Examples::
     # and after:
     python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
         --models large-v3-turbo --device cuda --soak 50
+
+    # Record the personal dictation set, then score engines on it:
+    python scripts/benchmark_cpu.py --record-set
+    python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
+        --engines parakeet,whisper --device cpu,cuda
 
     # Idle CPU use of the running app over 60 s, as % of one core:
     python scripts/benchmark_cpu.py --app-idle-cpu
@@ -94,6 +104,11 @@ DEVICE_SAMPLE_S = 0.005  # gpu_busy_percent sampler period (ROCm rows)
 DEVICE_BASELINE_READS = 5  # idle gpu_busy_percent reads before each run
 APP_IDLE_SECONDS = 60
 IDLE_GAP_S = 5.0  # default --idle-gap: the pause before every timed run
+PROMPTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "dictation_prompts.json")
+# Outside the repository, and outside ~/.local/share/verbal-code/ so that
+# uninstall.sh and update.sh never touch the recordings.
+DEFAULT_SET_DIR = os.path.expanduser("~/.local/share/verbal-code-dictation-set")
 MiB = 1024 * 1024
 
 
@@ -102,6 +117,7 @@ class Clip:
     name: str
     audio: np.ndarray
     reference: str | None = None
+    expect: str | None = None  # the typed text, for the processed WER (MCC-226)
 
     @property
     def seconds(self) -> float:
@@ -182,18 +198,41 @@ def load_wav(path: str) -> np.ndarray:
     return audio.astype(np.float32)
 
 
-def record_clips(seconds_list=RECORD_SECONDS) -> list[Clip]:
-    """Record one clip per duration from the default microphone."""
+def record_audio(wait, device=None) -> np.ndarray:
+    """Record 16 kHz mono from ``device`` (default: the system's) until
+    ``wait()`` returns."""
     from verbal_code.audio import AudioCapture
 
+    capture = AudioCapture(sample_rate=SAMPLE_RATE, device_index=device)
+    capture.start()
+    try:
+        wait()
+    finally:
+        audio = capture.stop()
+    return audio
+
+
+def record_clips(seconds_list=RECORD_SECONDS) -> list[Clip]:
+    """Record one clip per duration from the default microphone."""
     clips = []
     for seconds in seconds_list:
         input(f"Press Enter, then speak for {seconds}s... ")
-        capture = AudioCapture(sample_rate=SAMPLE_RATE)
-        capture.start()
-        time.sleep(seconds)
-        clips.append(Clip(f"rec-{seconds}s", capture.stop()))
+        clips.append(Clip(f"rec-{seconds}s",
+                          record_audio(lambda s=seconds: time.sleep(s))))
     return clips
+
+
+def write_wav(path: str, audio: np.ndarray) -> None:
+    """16-bit 16 kHz mono WAV, written to a temporary file and renamed, so
+    an interrupted take never leaves a half-written file that looks done."""
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+    tmp = path + ".part"
+    with wave.open(tmp, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm.tobytes())
+    os.replace(tmp, path)
 
 
 # --- Accuracy -------------------------------------------------------------
@@ -207,9 +246,51 @@ def _words(text: str) -> list[str]:
 
 def word_error_rate(reference: str, hypothesis: str) -> float:
     """(substitutions + deletions + insertions) / reference word count."""
+    errors, words = word_errors(reference, hypothesis)
+    if not words:
+        return 0.0 if not errors else 1.0
+    return errors / words
+
+
+_ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+         "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+         "sixteen", "seventeen", "eighteen", "nineteen"]
+_TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+         "eighty", "ninety"]
+
+
+def number_words(n: int) -> list[str]:
+    """``30`` -> ``["thirty"]``, ``1250`` -> ``["one", "thousand", "two",
+    "hundred", "fifty"]``; below a million."""
+    if n < 20:
+        return [_ONES[n]]
+    if n < 100:
+        return [_TENS[n // 10]] + ([_ONES[n % 10]] if n % 10 else [])
+    if n < 1000:
+        return [_ONES[n // 100], "hundred"] + (number_words(n % 100) if n % 100
+                                               else [])
+    return number_words(n // 1000) + ["thousand"] + (number_words(n % 1000)
+                                                     if n % 1000 else [])
+
+
+def _spelled(words: list[str]) -> list[str]:
+    out: list[str] = []
+    for w in words:
+        out += number_words(int(w)) if w.isdigit() and int(w) < 10**6 else [w]
+    return out
+
+
+def word_errors(reference: str, hypothesis: str,
+                spell_numbers: bool = False) -> tuple[int, int]:
+    """(substitutions + deletions + insertions, reference word count), so a
+    set's WER can be pooled over every word rather than averaged per clip.
+    ``spell_numbers`` writes digits as words on both sides first, so an
+    engine typing "30 seconds" for "thirty seconds" isn't counted wrong."""
     ref, hyp = _words(reference), _words(hypothesis)
+    if spell_numbers:
+        ref, hyp = _spelled(ref), _spelled(hyp)
     if not ref:
-        return 0.0 if not hyp else 1.0
+        return len(hyp), 0
     previous = list(range(len(hyp) + 1))
     for i, ref_word in enumerate(ref, 1):
         current = [i] + [0] * len(hyp)
@@ -220,7 +301,7 @@ def word_error_rate(reference: str, hypothesis: str) -> float:
                 previous[j - 1] + (ref_word != hyp_word),
             )
         previous = current
-    return previous[-1] / len(ref)
+    return previous[-1], len(ref)
 
 
 # --- Benchmark (runs inside a child process) -------------------------------
@@ -741,13 +822,234 @@ def format_soak_table(results: list[ModelResult]) -> str:
 
 
 def results_json(results: list[ModelResult], clips: list[Clip],
-                 idle_gap: float | None = None) -> str:
+                 idle_gap: float | None = None,
+                 set_scores: list | None = None) -> str:
     """Every raw number, for the README table and later comparisons."""
+    extra = ({"set_scores": [dataclasses.asdict(s) for s in set_scores]}
+             if set_scores is not None else {})
     return json.dumps({
+        **extra,
         "idle_gap_s": idle_gap,
         "clips": [{"name": c.name, "seconds": round(c.seconds, 3)} for c in clips],
         "results": [dataclasses.asdict(r) for r in results],
     }, indent=2)
+
+
+# --- Personal dictation set (MCC-226) ---------------------------------------
+
+
+@dataclass
+class Prompt:
+    id: str
+    category: str
+    say: str  # what to read aloud, spoken commands included
+    expect: str  # what Verbal Code should type
+
+
+def load_prompts(path: str = PROMPTS_PATH) -> list[Prompt]:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    return [Prompt(p["id"], p["category"], p["say"], p["expect"])
+            for p in data["prompts"]]
+
+
+def _take_warning(audio: np.ndarray) -> str | None:
+    if len(audio) < SAMPLE_RATE // 2:
+        return "under half a second: was Enter pressed twice?"
+    peak = float(np.max(np.abs(audio)))
+    if peak < 0.01:
+        return "almost silent: check the microphone"
+    if peak >= 0.999:
+        return "clipped: move back from the microphone or lower its gain"
+    return None
+
+
+def record_set(directory: str, prompts: list[Prompt], record, ask=input,
+               play=None, out=print) -> int:
+    """Walk through ``prompts`` and record each one not yet in ``directory``
+    as ``<id>.wav``, with what was read in ``<id>.txt``. A take can be
+    played back and redone before it is kept; quitting keeps every take
+    saved so far, and the next run resumes at the first missing prompt.
+    ``record(wait)`` returns the audio captured until ``wait()`` returns.
+    Returns the number of takes saved."""
+    os.makedirs(directory, exist_ok=True)
+    have = sum(os.path.exists(os.path.join(directory, f"{p.id}.wav"))
+               for p in prompts)
+    out(f"{have} of {len(prompts)} prompts already recorded in {directory}")
+    saved = 0
+    for n, prompt in enumerate(prompts, 1):
+        wav = os.path.join(directory, f"{prompt.id}.wav")
+        if os.path.exists(wav):
+            continue
+        while True:
+            out(f"\n[{n}/{len(prompts)}] {prompt.category}. Read this aloud, "
+                f"spoken commands included:\n\n    {prompt.say}\n")
+            if ask("Enter to start recording, q to stop for now: ").strip() == "q":
+                return saved
+            audio = record(lambda: ask("Recording... Enter to stop: "))
+            warning = _take_warning(audio)
+            out(f"  {len(audio) / SAMPLE_RATE:.1f} s"
+                + (f"  ({warning})" if warning else ""))
+            choice = "p"
+            while choice == "p":
+                choice = ask("Enter = keep, r = redo, p = play back, "
+                             "q = quit without keeping it: ").strip().lower()
+                if choice == "p" and play is not None:
+                    play(audio)
+            if choice == "q":
+                return saved
+            if choice == "r":
+                continue
+            write_wav(wav, audio)
+            with open(os.path.join(directory, f"{prompt.id}.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write(prompt.say + "\n")
+            saved += 1
+            break
+    out(f"\nAll {len(prompts)} prompts are recorded in {directory}.")
+    return saved
+
+
+def load_set(directory: str, prompts: list[Prompt]) -> tuple[list[Clip], int]:
+    """The recorded prompts as clips, in prompt order, and how many prompts
+    have no recording yet."""
+    clips, missing = [], 0
+    for prompt in prompts:
+        wav = os.path.join(directory, f"{prompt.id}.wav")
+        if not os.path.exists(wav):
+            missing += 1
+            continue
+        clips.append(Clip(prompt.id, load_wav(wav), prompt.say, prompt.expect))
+    return clips, missing
+
+
+class TextPipeline:
+    """Verbal Code's own text processing, in the order of
+    ``VerbalCode._postprocess``: dictionary, then address rules, then the
+    punctuation commands and capitals. Built from the user's config; it only
+    reads the dictionary (no spelled-term suggestions are saved)."""
+
+    def __init__(self, config: dict):
+        from verbal_code.app import _create_address_normalizer
+        from verbal_code.dictionary import DictionaryStore, default_dictionary_path
+        from verbal_code.dictionary_corrector import (
+            DEFAULT_FUZZY_THRESHOLD,
+            DictionaryCorrector,
+        )
+        from verbal_code.injector import TextProcessor
+
+        dictionary = config.get("dictionary") or {}
+        self._corrector = None
+        if dictionary.get("enabled", True):
+            self._corrector = DictionaryCorrector(
+                DictionaryStore(dictionary.get("path") or default_dictionary_path()),
+                fuzzy_threshold=dictionary.get("fuzzy_threshold",
+                                               DEFAULT_FUZZY_THRESHOLD))
+        self._address = _create_address_normalizer(config, on_spelled=None)
+        self._punctuation = (config.get("injection") or {}).get(
+            "punctuation_commands", True)
+        self._text_processor_cls = TextProcessor
+
+    def __call__(self, text: str) -> str:
+        if self._corrector is not None:
+            text = self._corrector.correct(text)
+        if self._address is not None:
+            text = self._address.normalize(text)
+        # A fresh processor per utterance: each recording is one dictation.
+        processor = self._text_processor_cls(punctuation_commands=self._punctuation)
+        return processor.process(text).strip()
+
+
+@dataclass
+class SetMiss:
+    id: str
+    expect: str
+    raw: str
+    processed: str
+
+
+@dataclass
+class SetScore:
+    engine: str
+    model: str
+    device: str
+    utterances: int = 0
+    raw_wer: float | None = None  # raw output against what was read
+    processed_wer: float | None = None  # typed text against the expected text
+    misses: list[SetMiss] = field(default_factory=list)
+    error: str | None = None
+
+
+_ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|"
+                      r"\b[\w-]+(?:\.[\w-]+)+(?:/[\w./-]*)?")
+
+
+def _addresses(text: str) -> list[str]:
+    """Email addresses, domains and URLs in typed text, without sentence
+    punctuation. WER can't see them: ``doe@example.com`` and
+    ``jane.doe@example.com`` normalise to the same words."""
+    return [m.rstrip(".").lower() for m in _ADDRESS.findall(text)]
+
+
+def score_set(result: ModelResult, clips: list[Clip], pipeline) -> SetScore:
+    """Pooled WER over the set (errors over every reference word, numbers
+    compared as words), raw and after ``pipeline``, plus each utterance
+    whose typed text is wrong: a word error, or an expected address not
+    typed exactly."""
+    score = SetScore(result.engine, result.model, _device_label(result),
+                     error=result.error)
+    if result.error:
+        return score
+    by_name = {c.name: c for c in clips}
+    raw_err = raw_words = out_err = out_words = 0
+    for c in result.clips:
+        clip = by_name[c.clip]
+        processed = pipeline(c.text)
+        e, n = word_errors(clip.reference or "", c.text, spell_numbers=True)
+        raw_err, raw_words = raw_err + e, raw_words + n
+        e, n = word_errors(clip.expect or "", processed, spell_numbers=True)
+        out_err, out_words = out_err + e, out_words + n
+        typed = set(_addresses(processed))
+        if e or any(a not in typed for a in _addresses(clip.expect or "")):
+            score.misses.append(SetMiss(c.clip, clip.expect or "", c.text, processed))
+    score.utterances = len(result.clips)
+    score.raw_wer = raw_err / raw_words if raw_words else None
+    score.processed_wer = out_err / out_words if out_words else None
+    return score
+
+
+def format_set_report(scores: list[SetScore], missing: int = 0) -> str:
+    def pct(value):
+        return "-" if value is None else f"{value:.1%}"
+
+    header = ("engine", "model", "device", "utterances", "raw WER", "typed WER",
+              "wrong")
+    rows = []
+    for s in scores:
+        if s.error:
+            rows.append((s.engine, s.model, s.device, "-", "-", "-",
+                         f"SKIPPED: {s.error}"))
+        else:
+            rows.append((s.engine, s.model, s.device, str(s.utterances),
+                         pct(s.raw_wer), pct(s.processed_wer), str(len(s.misses))))
+    widths = [max(len(r[i]) for r in (header, *rows)) for i in range(len(header))]
+    line = "  ".join
+    out = [line(h.ljust(w) for h, w in zip(header, widths, strict=True)),
+           line("-" * w for w in widths)]
+    out += [line(c.ljust(w) for c, w in zip(r, widths, strict=True)) for r in rows]
+    if missing:
+        out.append(f"\n{missing} prompts have no recording yet; they are not "
+                   "counted.")
+    for s in scores:
+        if s.error or not s.misses:
+            continue
+        out.append(f"\n{s.engine} / {s.model} ({s.device}): "
+                   f"{len(s.misses)} utterances typed wrong")
+        for miss in s.misses:
+            out.append(f"  {miss.id}  expected: {miss.expect!r}")
+            out.append(f"      typed:    {miss.processed!r}")
+            out.append(f"      raw:      {miss.raw!r}")
+    return "\n".join(out)
 
 
 # --- Idle app --------------------------------------------------------------
@@ -839,6 +1141,28 @@ def _devices(value: str) -> tuple[str, ...]:
     return devices
 
 
+def _run_record_set(args) -> int:
+    from verbal_code.app import load_config
+
+    device = (load_config(args.config).get("audio") or {}).get("device")
+
+    def play(audio):
+        import sounddevice as sd
+
+        sd.play(audio, SAMPLE_RATE)
+        sd.wait()
+
+    print("Recording the personal dictation set. Read each prompt as you would "
+          "dictate it,\nspoken commands included. Recordings stay on this "
+          "machine; nothing is uploaded.")
+    try:
+        record_set(args.record_set, load_prompts(args.prompts),
+                   lambda wait: record_audio(wait, device), play=play)
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped. Takes saved so far are kept; run again to resume.")
+    return 0
+
+
 def _seconds(value: str) -> float:
     try:
         seconds = float(value)
@@ -906,6 +1230,22 @@ def main(argv: list[str] | None = None) -> int:
              "back to back). Not counted in any measurement. Applies to --soak "
              "dictations only when given explicitly",
     )
+    parser.add_argument(
+        "--record-set", nargs="?", const=DEFAULT_SET_DIR, metavar="DIR",
+        help="record the personal dictation set from the configured microphone "
+             f"(default DIR {DEFAULT_SET_DIR}); resumes a partial set",
+    )
+    parser.add_argument(
+        "--set-dir", metavar="DIR",
+        help="score engines on a recorded dictation set: WER on raw output and "
+             "after Verbal Code's text processing, and every utterance typed wrong",
+    )
+    parser.add_argument("--prompts", default=PROMPTS_PATH, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "-c", "--config", metavar="PATH",
+        help="Verbal Code config for --record-set's microphone and --set-dir's "
+             "text processing (default: the user's)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     idle_gap = IDLE_GAP_S if args.idle_gap is None else args.idle_gap
@@ -923,9 +1263,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"App pid {pid}: {percent:.2f}% of one core over "
               f"{args.app_idle_cpu:g} s")
         return 0
-    if not args.wav and not args.record:
+    if args.record_set is not None:
+        return _run_record_set(args)
+    set_missing = 0
+    if args.set_dir:
+        if args.wav or args.record:
+            parser.error("--set-dir doesn't combine with --wav or --record")
+        clips, set_missing = load_set(args.set_dir, load_prompts(args.prompts))
+        if not clips:
+            parser.error(f"no recordings in {args.set_dir}; record them with "
+                         "--record-set")
+        # Accuracy only: one timed pass per utterance, back to back unless a
+        # gap is asked for.
+        args.runs = 1
+        idle_gap = soak_gap = args.idle_gap or 0.0
+    elif not args.wav and not args.record:
         parser.error("give at least one --wav, or --record")
-    clips = _load_clips(args)
+    else:
+        clips = _load_clips(args)
     plan, results = _model_plan(args.engines, args.models, args.device)
     for r in results:
         if r.device == "cuda" and r.error:
@@ -944,6 +1299,18 @@ def main(argv: list[str] | None = None) -> int:
     order = {key: i for i, key in enumerate(plan)}
     results.sort(key=lambda r: (r.error is not None,
                                 order.get((r.engine, r.model, r.device), 99)))
+    if args.set_dir:
+        from verbal_code.app import load_config
+
+        pipeline = TextPipeline(load_config(args.config))
+        scores = [score_set(r, clips, pipeline) for r in results]
+        print()
+        print(format_set_report(scores, set_missing))
+        if args.json:
+            with open(args.json, "w") as f:
+                f.write(results_json(results, clips, idle_gap, scores) + "\n")
+            print(f"\nRaw results written to {args.json}")
+        return 0
     print()
     print(f"Idle gap before each timed run: {idle_gap:g} s")
     print(format_table(results))

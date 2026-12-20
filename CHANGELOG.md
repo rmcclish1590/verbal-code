@@ -12,6 +12,16 @@ below as MCC-NN).
 
 ### Added
 
+- A personal dictation test set
+  ([MCC-226](https://linear.app/mcclish-products/issue/MCC-226)): 50
+  prompts in `scripts/dictation_prompts.json` (code and terminal talk,
+  prose, punctuation commands, dictionary terms, email addresses and
+  URLs). `scripts/benchmark_cpu.py --record-set` records them in your own
+  voice, with redo, playback and resume, into
+  `~/.local/share/verbal-code-dictation-set/`, outside the repository.
+  `--set-dir DIR` scores engines on the recordings: pooled WER on the raw
+  output and on the typed text after Verbal Code's own processing, and
+  every utterance typed wrong.
 - The benchmark waits 5 s before every timed run
   ([MCC-225](https://linear.app/mcclish-products/issue/MCC-225)), the way
   the GPU sits idle while you speak, so GPU numbers match a real dictation.

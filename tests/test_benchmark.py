@@ -650,3 +650,176 @@ class TestIdleGap:
         assert calls[-1] == (0.0, 0.0)
         bench.main(["--wav", str(wav), "--idle-gap", "2", "--soak", "3"])
         assert calls[-1] == (2.0, 2.0)
+
+
+class TestDictationSet:
+    """The personal dictation set (MCC-226). Synthetic audio only."""
+
+    def test_committed_prompts(self):
+        prompts = bench.load_prompts()
+        assert len(prompts) == 50
+        assert len({p.id for p in prompts}) == 50
+        assert {p.category for p in prompts} >= {"code", "prose", "punctuation",
+                                                  "dictionary", "address"}
+        for p in prompts:
+            # Spoken forms only: nothing to read that isn't a word.
+            assert "@" not in p.say and "." not in p.say, p.id
+        addresses = [p.expect for p in prompts if p.category == "address"]
+        assert all("example." in a or "python.org" in a or "github.com" in a
+                   for a in addresses)
+
+    def test_prompts_type_their_expected_text(self, tmp_path):
+        """Each spoken form, transcribed perfectly, types exactly what the
+        prompt expects through the app's own processing."""
+        pipeline = bench.TextPipeline(
+            {"dictionary": {"path": str(tmp_path / "none.json")}})
+        for p in bench.load_prompts():
+            assert pipeline(p.say) == p.expect, p.id
+
+    def test_pipeline_runs_dictionary_before_addresses(self, tmp_path):
+        import json
+
+        path = tmp_path / "dictionary.json"
+        path.write_text(json.dumps({"entries": [{"term": "Kokoro",
+                                                 "variants": ["cocoa row"]}]}))
+        before = path.read_text()
+        pipeline = bench.TextPipeline({"dictionary": {"path": str(path)}})
+        assert pipeline("try cocoa row period") == "Try Kokoro."
+        assert pipeline("mail bo at example dot com") == "Mail bo@example.com"
+        assert path.read_text() == before  # read only
+        off = bench.TextPipeline({"dictionary": {"path": str(path),
+                                                 "enabled": False},
+                                  "injection": {"punctuation_commands": False}})
+        assert off("try cocoa row period") == "Try cocoa row period"
+
+    def test_numbers_compare_as_words(self):
+        assert bench.number_words(30) == ["thirty"]
+        assert bench.number_words(1250) == ["one", "thousand", "two", "hundred",
+                                            "fifty"]
+        assert bench.number_words(7) == ["seven"]
+        assert bench.word_errors("after thirty seconds", "after 30 seconds",
+                                 spell_numbers=True) == (0, 3)
+        assert bench.word_errors("after thirty seconds",
+                                 "after 30 seconds") == (1, 3)
+
+    def test_word_errors_pool(self):
+        assert bench.word_errors("the quick brown fox", "the quick fox") == (1, 4)
+        assert bench.word_errors("", "noise words") == (2, 0)
+        assert bench.word_error_rate("", "noise") == 1.0
+
+    def _prompts(self, n=3):
+        return [bench.Prompt(f"{i:02d}", "prose", f"say {i}", f"Say {i}.")
+                for i in range(1, n + 1)]
+
+    @staticmethod
+    def _audio(seconds=1.0):
+        return np.full(int(16000 * seconds), 0.2, np.float32)
+
+    def test_record_redo_play_and_resume(self, tmp_path):
+        answers = iter([
+            "", "", "r",          # 01: start, stop, redo
+            "", "", "p", "",      # 01 again: start, stop, play, keep
+            "", "", "q",          # 02: start, stop, quit without keeping
+        ])
+        takes, played = [], []
+
+        def record(wait):
+            wait()
+            takes.append(self._audio(1 + len(takes)))
+            return takes[-1]
+
+        out = []
+        saved = bench.record_set(str(tmp_path), self._prompts(), record,
+                                 ask=lambda _q: next(answers),
+                                 play=played.append, out=out.append)
+        assert saved == 1 and len(takes) == 3 and len(played) == 1
+        assert sorted(os.listdir(tmp_path)) == ["01.txt", "01.wav"]
+        assert len(bench.load_wav(str(tmp_path / "01.wav"))) == 32000  # 2nd take
+        assert (tmp_path / "01.txt").read_text() == "say 1\n"
+
+        # Resume: 01 is skipped, 02 and 03 are recorded.
+        answers = iter(["", "", ""] * 2)
+        saved = bench.record_set(str(tmp_path), self._prompts(), record,
+                                 ask=lambda _q: next(answers), out=out.append)
+        assert saved == 2
+        assert {f for f in os.listdir(tmp_path) if f.endswith(".wav")} == {
+            "01.wav", "02.wav", "03.wav"}
+        assert any("1 of 3 prompts already recorded" in o for o in out)
+
+    def test_stop_before_recording_keeps_nothing(self, tmp_path):
+        saved = bench.record_set(str(tmp_path), self._prompts(), lambda w: None,
+                                 ask=lambda _q: "q", out=lambda *_: None)
+        assert saved == 0 and os.listdir(tmp_path) == []
+
+    def test_take_warnings(self):
+        assert "half a second" in bench._take_warning(self._audio(0.2))
+        assert "silent" in bench._take_warning(np.zeros(16000, np.float32))
+        assert "clipped" in bench._take_warning(np.ones(16000, np.float32))
+        assert bench._take_warning(self._audio()) is None
+
+    def test_load_set_skips_missing_recordings(self, tmp_path):
+        prompts = self._prompts()
+        bench.write_wav(str(tmp_path / "02.wav"), self._audio())
+        clips, missing = bench.load_set(str(tmp_path), prompts)
+        assert missing == 2 and [c.name for c in clips] == ["02"]
+        assert (clips[0].reference, clips[0].expect) == ("say 2", "Say 2.")
+
+    def test_score_and_report(self, tmp_path):
+        clips = [bench.Clip("01", np.zeros(16000, np.float32),
+                            "send it period", "Send it."),
+                 bench.Clip("02", np.zeros(16000, np.float32),
+                            "jane dot doe at example dot com",
+                            "jane.doe@example.com")]
+        result = bench.ModelResult("parakeet", "v2")
+        result.clips = [bench.ClipResult("01", 1, 0.1, "Send it.", None),
+                        bench.ClipResult("02", 1, 0.1, "Jane doe at example.com",
+                                         None)]
+        pipeline = bench.TextPipeline(
+            {"dictionary": {"path": str(tmp_path / "none.json")}})
+        score = bench.score_set(result, clips, pipeline)
+        assert score.utterances == 2
+        # raw: "period" missing (1/3); "dot", "dot" missing... pooled over 10.
+        assert score.raw_wer == pytest.approx((1 + 2) / 10)
+        # The address pass typed "Jane doe@example.com": the same words as
+        # the reference, so WER is 0, but the address is wrong.
+        assert score.processed_wer == 0.0
+        assert [m.id for m in score.misses] == ["02"]
+        assert bench._addresses("Mail jane.doe@example.com, see "
+                                "docs.python.org/3/library. Done.") == [
+            "jane.doe@example.com", "docs.python.org/3/library"]
+
+        skipped = bench.score_set(bench.ModelResult("whisper", "t", error="boom"),
+                                  clips, pipeline)
+        report = bench.format_set_report([score, skipped], missing=48)
+        assert "30.0%" in report and "SKIPPED: boom" in report
+        assert "48 prompts have no recording yet" in report
+        assert "expected: 'jane.doe@example.com'" in report
+        data = bench.json.loads(bench.results_json([result], clips, 0.0, [score]))
+        assert data["set_scores"][0]["misses"][0]["id"] == "02"
+
+    def test_cli_set_dir(self, monkeypatch, tmp_path, capsys):
+        calls = []
+
+        def run(engine, model, clips, runs, threads, device, soak, overrides,
+                idle_gap, soak_gap):
+            calls.append((runs, idle_gap, [c.name for c in clips]))
+            r = bench.ModelResult(engine, model)
+            r.clips = [bench.ClipResult(c.name, 1, 0.1, c.reference, None)
+                       for c in clips]
+            return r
+
+        monkeypatch.setattr(bench, "run_isolated", run)
+        monkeypatch.setattr(bench, "_model_plan",
+                            lambda *a, **k: ([("parakeet", "v2", "cpu")], []))
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(f"dictionary:\n  path: {tmp_path / 'none.json'}\n")
+        bench.write_wav(str(tmp_path / "01.wav"), self._audio())
+        assert bench.main(["--set-dir", str(tmp_path), "-c", str(cfg)]) == 0
+        assert calls == [(1, 0.0, ["01"])]
+        out = capsys.readouterr().out
+        assert "0.0%" in out and "49 prompts have no recording yet" in out
+
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        with pytest.raises(SystemExit):
+            bench.main(["--set-dir", str(empty)])
