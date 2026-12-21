@@ -8,6 +8,7 @@ finish path.
 import os
 import tempfile
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -131,6 +132,10 @@ def _make_app(audio, transcriber, live=False):
     app._log_transcripts = False
     app._max_record_seconds = 300.0
     app._max_record_timer = None
+    app._release_tail_s = 0.0
+    app._tail_cancel = threading.Event()
+    app._capture_free = threading.Event()
+    app._capture_free.set()
     app._dictionary_enabled = True
     app.dictionary_store = DictionaryStore(
         os.path.join(tempfile.mkdtemp(), "dictionary.json")
@@ -312,6 +317,154 @@ class TestMaxRecordingDuration:
         assert app._max_record_timer is None
         timer.join(timeout=1.0)  # cancelled timer thread exits promptly
         assert not timer.is_alive()
+
+
+class _Mic:
+    """A microphone with a clock (MCC-247): ``heard`` is what it delivered
+    by the release; after ``release()`` it keeps hearing ``after`` until
+    the stream stops. Opening a second stream is an error."""
+
+    def __init__(self, heard, after=None, sample_rate=16000):
+        self.heard = heard
+        self.after = (after if after is not None
+                      else np.full(sample_rate * 3, 0.25, np.float32))
+        self.sample_rate = sample_rate
+        self.open = True  # the helper's app is already recording
+        self.released_at = None
+        self.stopped_at = None
+        self.starts = 0
+
+    def release(self):
+        self.released_at = time.monotonic()
+
+    def start(self):
+        assert not self.open, "two streams open"
+        self.open = True
+        self.starts += 1
+
+    def stop(self):
+        assert self.open
+        self.open = False
+        self.stopped_at = time.monotonic()
+        since = self.stopped_at - (self.released_at or self.stopped_at)
+        audio = np.concatenate(
+            [self.heard, self.after[: int(since * self.sample_rate)]])
+        self.released_at = None
+        return audio
+
+    def get_chunk(self, timeout=0.1):
+        return None
+
+    def get_all_chunks(self):
+        return []
+
+
+class _AudioSpy(_FakeTranscriber):
+    def __init__(self):
+        super().__init__()
+        self.audio = []
+
+    def transcribe_batch(self, audio):
+        self.audio.append(audio)
+        return super().transcribe_batch(audio)
+
+
+def _tail_app(tail_s=0.3, heard=None):
+    app = _make_app(None, _AudioSpy())
+    app.capture = _Mic(_speech() if heard is None else heard)
+    app._trim_silence_enabled = False  # count every sample the engine gets
+    app._release_tail_s = tail_s
+    return app
+
+
+def _release(app):
+    app.capture.release()
+    app._on_dictation_stop()
+
+
+class TestReleaseTail:
+    """MCC-247: the microphone keeps recording after the release."""
+
+    def test_records_the_tail_after_the_release(self):
+        app = _tail_app(0.3)
+        _release(app)
+        (audio,) = app.transcriber.audio
+        tail = len(audio) - 16000
+        assert 0.3 * 16000 <= tail < 0.45 * 16000
+        assert np.all(audio[16000:] == 0.25)  # what followed the release
+        assert app.injector.injected == ["Hello world "]
+
+    def test_zero_turns_the_tail_off(self):
+        app = _tail_app(0.0)
+        _release(app)
+        (audio,) = app.transcriber.audio
+        assert len(audio) == 16000
+
+    def test_processing_shows_at_the_release(self):
+        app = _tail_app(0.5)
+        worker = threading.Thread(target=_release, args=(app,))
+        worker.start()
+        time.sleep(0.15)
+        assert app.tray.states[-1] == "processing"
+        assert app.capture.open  # still recording the tail
+        assert not app._recording and app._processing
+        worker.join()
+        assert app.tray.states[-1] == "idle"
+
+    def test_watchdog_stop_adds_no_tail(self):
+        app = _tail_app(1.0)
+        app.capture.release()
+        t0 = time.monotonic()
+        app._on_max_duration_reached()
+        assert app.capture.stopped_at - t0 < 0.2
+        (audio,) = app.transcriber.audio
+        assert len(audio) < 16000 + 0.2 * 16000
+
+    def test_latency_still_counts_from_the_release(self, caplog):
+        app = _tail_app(0.3)
+        with caplog.at_level("INFO", logger="verbal_code"):
+            _release(app)
+        (ms,) = [int(r.message.split("=")[1]) for r in caplog.records
+                 if r.message.startswith("dictation_latency_ms=")]
+        assert ms >= 300
+
+    def test_a_tap_is_still_too_short(self):
+        app = _tail_app(0.3, heard=_speech(seconds=0.1))
+        _release(app)
+        assert app.transcriber.batch_calls == 0
+        assert app.tray.states[-1] == "idle"
+
+    def test_a_press_during_the_tail_ends_it_and_keeps_its_audio(self):
+        app = _tail_app(1.0)
+        first = threading.Thread(target=_release, args=(app,))
+        first.start()
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        app._on_dictation_start()  # the next dictation, mid-tail
+        assert time.monotonic() - t0 < 0.5  # it didn't sit out the tail
+        assert app._recording
+        assert app.capture.starts == 1  # one stream at a time (_Mic asserts)
+        first.join()
+        (audio,) = app.transcriber.audio
+        # The first dictation kept what followed its release, up to the press.
+        assert 0.15 * 16000 <= len(audio) - 16000 <= 0.45 * 16000
+        # The second one records and transcribes normally.
+        app.capture.heard = _speech()
+        _release(app)
+        assert len(app.transcriber.audio) == 2
+        assert app._capture_free.is_set()
+
+    def test_capture_failure_still_ends_the_dictation(self):
+        app = _tail_app(0.0)
+
+        def boom():
+            raise RuntimeError("stream died")
+
+        app.capture.stop = boom
+        with pytest.raises(RuntimeError):
+            app._on_dictation_stop()
+        assert not app._processing
+        assert app._capture_free.is_set()
 
 
 class TestBatchAudioLogLine:

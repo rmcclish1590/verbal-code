@@ -643,10 +643,24 @@ audio:
   channels: 1
   chunk_size: 1024
   device: null         # null = default mic, or device index
+  release_tail_ms: 300 # keep recording this long after the release (0-2000)
 ```
 
 The whisper engine requires 16 kHz input (faster-whisper does not resample raw
 audio); the app refuses to start with another rate. Vosk accepts other rates.
+
+`release_tail_ms` keeps the microphone recording for a moment after you
+release the hotkey (or press it again in toggle mode). Most people let go
+while they are still saying the last word. The audio also reaches the app
+about 100 ms after it is spoken, so stopping at the release cut the last word
+short (MCC-247). The tray shows "processing" at the release. The tail adds
+its length to every dictation's latency, 300 ms by default. Pressing the
+hotkey again during the tail ends it early, and the first dictation keeps
+what was recorded up to that press. A dictation stopped by `max_seconds`
+gets no tail. `0` stops recording at the release, as before. With the 300 ms
+tail, a release 100 ms before the end of the last word keeps that word in
+83–88% of the recordings in the last-words set, up from 61–68%
+([docs/last-words.md](docs/last-words.md)).
 
 ### Text Injection
 
@@ -849,7 +863,8 @@ second press in toggle mode) to the text being on screen, as one line:
 | `verbal_code` | The logger that wrote the line |
 | `dictation_latency_ms=412` | Milliseconds from hotkey release to injection complete |
 
-The latency covers everything after release: silence trimming, transcription,
+The latency covers everything after release: the release tail
+(`audio.release_tail_ms`, 300 ms by default), silence trimming, transcription,
 dictionary, address and punctuation processing, and typing or pasting the text. With a
 live-streaming engine (sherpa or vosk and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A

@@ -329,6 +329,10 @@ def _make_dictation_app(engine, audio):
     app._log_transcripts = False
     app._max_record_seconds = 0  # no watchdog timer thread
     app._max_record_timer = None
+    app._release_tail_s = 0.0
+    app._tail_cancel = threading.Event()
+    app._capture_free = threading.Event()
+    app._capture_free.set()
     app._dictionary_enabled = False
     app.address_normalizer = AddressNormalizer()
     app.dictionary_corrector = DictionaryCorrector(

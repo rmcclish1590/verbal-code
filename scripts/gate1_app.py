@@ -62,16 +62,27 @@ _WORKER = re.compile(r"worker pid \d+ pss=(?P<pss>\d+) MiB.*?vram=(?P<vram>\d+) 
 
 
 class ClipMic:
-    """The microphone: hands back the queued clip on release."""
+    """The microphone: hands back the queued clip, plus what it heard
+    between the release and the stop. The app keeps recording for
+    ``audio.release_tail_ms`` after the release (MCC-247); this mic hears
+    digital silence then."""
 
     def __init__(self):
         self.audio = np.zeros(0, np.float32)
+        self.after = np.zeros(3 * SAMPLE_RATE, np.float32)
+        self._released_at: float | None = None
+
+    def release(self):
+        self._released_at = time.monotonic()
 
     def start(self):
-        pass
+        self._released_at = None
 
     def stop(self):
-        return self.audio
+        since = (time.monotonic() - self._released_at
+                 if self._released_at is not None else 0.0)
+        return np.concatenate([self.audio,
+                               self.after[: int(since * SAMPLE_RATE)]])
 
     def get_chunk(self, timeout=0.1):
         return None
@@ -193,6 +204,7 @@ def dictate(app, audio: np.ndarray, hold: float) -> tuple[int | None, bool]:
     app._on_hotkey_pressed()
     time.sleep(hold)
     cpu0 = memstats.tree_cpu_seconds()
+    app.capture.release()
     app._on_hotkey_released()
     cpu1 = memstats.tree_cpu_seconds()
     dictate.last_cpu = (cpu1 - cpu0) if cpu0 is not None and cpu1 is not None else None

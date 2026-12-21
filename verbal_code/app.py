@@ -253,6 +253,8 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("audio",), "channels", int, 1, 8),
     (("audio",), "chunk_size", int, 64, 65536),
     (("audio",), "max_seconds", (int, float), 0, 86400),
+    # Recording after the hotkey is released, in ms; 0 = none (MCC-247).
+    (("audio",), "release_tail_ms", (int, float), 0, 2000),
     (("stt",), "cpu_threads", int, 1, 256),
     # null or 0 = never release (MCC-208).
     (("stt",), "release_after_idle_seconds", (int, float), 0, 7 * 86400),
@@ -714,7 +716,7 @@ class VerbalCode:
     def __init__(self, config: dict, config_path: str | None = None):
         # Deferred imports keep startup fast and avoid circular dependencies
         # at module load time — all subsystems import from each other indirectly.
-        from verbal_code.audio import AudioCapture
+        from verbal_code.audio import AudioCapture, release_tail_seconds
         from verbal_code.dictionary import DictionaryStore, default_dictionary_path
         from verbal_code.dictionary_corrector import (
             DEFAULT_FUZZY_THRESHOLD,
@@ -840,6 +842,16 @@ class VerbalCode:
             "max_seconds", self.DEFAULT_MAX_RECORD_SECONDS
         )
         self._max_record_timer: threading.Timer | None = None
+        # Release tail (MCC-247): the microphone keeps recording this long
+        # after the hotkey is released, so the last word, the capture block
+        # in progress and the audio still in the sound pipeline (~105 ms
+        # on PipeWire) reach the recording. A press during the tail ends it
+        # early (_tail_cancel); _capture_free is clear while a stopped
+        # dictation's stream is still open.
+        self._release_tail_s: float = release_tail_seconds(config)
+        self._tail_cancel = threading.Event()
+        self._capture_free = threading.Event()
+        self._capture_free.set()
 
         # Idle release (MCC-208): unload the model after this many seconds
         # without a dictation; the next hotkey press reloads it while the
@@ -1230,6 +1242,7 @@ class VerbalCode:
         with self._dictation_lock:
             if self._recording:
                 return
+            self._end_release_tail()
             self._recording = True
             self._record_start = time.monotonic()
             self._cancel_idle_timer()
@@ -1277,7 +1290,7 @@ class VerbalCode:
         self.tray.notify(
             APP_NAME, "Maximum recording length reached — transcribing"
         )
-        self._on_dictation_stop()
+        self._on_dictation_stop(tail=False)
 
     def _streaming_loop(self) -> None:
         # A live engine needs its recognizer before the first chunk; until a
@@ -1324,16 +1337,23 @@ class VerbalCode:
                 self.tray.set_state(self._TrayState.ERROR)
                 self.tray.notify(f"{APP_NAME}: can't type", str(exc))
 
-    def _on_dictation_stop(self) -> None:
+    def _on_dictation_stop(self, tail: bool = True) -> None:
+        """End a dictation: keep recording for the release tail (unless
+        ``tail`` is False, as for the max-duration watchdog), then transcribe
+        and inject what was captured."""
         # Timer for the release→text-on-screen latency metric; this handler
         # runs the moment the hotkey is released.
         released_at = time.monotonic()
 
-        audio, duration = self._stop_recording()
-        if audio is None:
+        if not self._end_recording():
             return
         try:
-            self._process_dictation(audio, duration, released_at)
+            audio, duration, tail_s = self._stop_capture(
+                self._release_tail_s if tail else 0.0)
+            # A tap is judged without the tail, which must not turn it into
+            # a dictation (MCC-247).
+            self._process_dictation(audio, max(0.0, duration - tail_s),
+                                    released_at)
         finally:
             with self._dictation_lock:
                 self._processing = False
@@ -1412,27 +1432,58 @@ class VerbalCode:
         self.tray.set_state(self._TrayState.IDLE)
         return True
 
-    def _stop_recording(self) -> tuple[object, float]:
-        """Stop the audio stream and return (audio, duration).
+    def _end_recording(self) -> bool:
+        """At the release: mark the dictation as processing and show it.
 
-        Returns (None, 0.0) if no recording was active so callers can guard
-        early without duplicating the lock check.
+        Returns False if no recording was active. The stream stays open for
+        the release tail; ``_stop_capture`` closes it.
         """
         with self._dictation_lock:
             if not self._recording:
-                return None, 0.0
+                return False
             self._recording = False
             self._processing = True
             if self._max_record_timer is not None:
                 self._max_record_timer.cancel()
                 self._max_record_timer = None
-            audio = self.capture.stop()
-            sample_rate = self.config.get("audio", {}).get("sample_rate", 16000)
-            duration = len(audio) / sample_rate
+            self._tail_cancel.clear()
+            self._capture_free.clear()
+            # "Processing" shows at the release, not after the tail.
             self.tray.set_state(self._TrayState.PROCESSING)
-            logger.info("Dictation stopped (%.2fs of audio)", duration)
+        return True
 
-        return audio, duration
+    def _stop_capture(self, tail_s: float) -> tuple[object, float, float]:
+        """Record ``tail_s`` more (a new press cuts it short), then stop the
+        stream. Returns (audio, its duration, the tail actually recorded).
+        Runs outside _dictation_lock, so a press during the tail isn't
+        blocked behind it."""
+        waited = 0.0
+        try:
+            if tail_s > 0:
+                t0 = time.monotonic()
+                self._tail_cancel.wait(tail_s)
+                waited = time.monotonic() - t0
+            audio = self.capture.stop()
+        finally:
+            self._capture_free.set()
+        sample_rate = self.config.get("audio", {}).get("sample_rate", 16000)
+        duration = len(audio) / sample_rate
+        if waited:
+            logger.info("Dictation stopped (%.2fs of audio, %.0f ms after "
+                        "the release)", duration, waited * 1000)
+        else:
+            logger.info("Dictation stopped (%.2fs of audio)", duration)
+        return audio, duration, waited
+
+    def _end_release_tail(self) -> None:
+        """Called under _dictation_lock at a press: if the last dictation's
+        release tail is still recording, end it now and wait for its stream
+        to close. Its audio up to this press is kept, and only one stream is
+        ever open (MCC-247)."""
+        if self._capture_free.is_set():
+            return
+        self._tail_cancel.set()
+        self._capture_free.wait()
 
     def _trim_batch_audio(self, audio: object) -> object | None:
         """Trim leading/trailing silence before batch transcription.

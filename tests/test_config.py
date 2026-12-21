@@ -159,6 +159,9 @@ class TestNumericConfigValidation:
             {"audio__chunk_size": 1024.5},  # float for int field
             {"audio__max_seconds": -1},
             {"audio__max_seconds": "forever"},
+            {"audio__release_tail_ms": -1},
+            {"audio__release_tail_ms": 2001},
+            {"audio__release_tail_ms": "short"},
             {"stt__cpu_threads": 0},
             {"stt__cpu_threads": 1000},
             {"stt__cpu_threads": 2.5},
@@ -174,6 +177,10 @@ class TestNumericConfigValidation:
     def test_bad_values_exit(self, overrides):
         with pytest.raises(SystemExit):
             validate_config(self._config(**overrides))
+
+    @pytest.mark.parametrize("tail", [0, 300, 2000, 150.5])
+    def test_release_tail_in_range_passes(self, tail):
+        validate_config(self._config(audio__release_tail_ms=tail))
 
     def test_cpu_threads_in_range_passes(self):
         validate_config(self._config(stt__cpu_threads=6))
