@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from verbal_code.audio import (
+    end_threshold_db,
     prepare_batch_audio,
     speech_bounds,
     split_at_quiet_points,
@@ -232,6 +233,17 @@ def _kept(audio: np.ndarray, **kw) -> tuple[float, float]:
 
 class TestTrailingTrim:
     """MCC-248: quiet last words survive the trailing trim."""
+
+    def test_threshold_below_the_end_minimum_never_drops_all_speech(self):
+        """vad.trim_threshold_db below END_THRESHOLD_MIN_DB (-75): frames
+        between the two still count, so the end search always finds one
+        (review of MCC-248: IndexError at -80 dB)."""
+        sr = 16000
+        rng = np.random.default_rng(0)
+        quiet = (rng.standard_normal(2 * sr) * 10 ** (-78 / 20)).astype(np.float32)
+        start, end = speech_bounds(quiet, sr, threshold_db=-80.0)
+        assert 0 <= start < end <= len(quiet)
+        assert end_threshold_db(np.array([-78.0, -77.0]), -80.0) == -80.0
 
     def test_quiet_last_two_words_are_kept(self):
         # The issue's case: a 2 s phrase at -20 dBFS, then two words at

@@ -96,13 +96,14 @@ def speech_bounds(
 def end_threshold_db(level: np.ndarray, threshold_db: float) -> float:
     """The level a frame must pass to count as speech when looking for the
     end of a recording: the noise floor (``_FLOOR_PERCENTILE`` of the frame
-    levels, digital silence left out) plus ``END_MARGIN_DB``, at most
-    ``threshold_db`` and at least ``END_THRESHOLD_MIN_DB``."""
+    levels, digital silence left out) plus ``END_MARGIN_DB``, at least
+    ``END_THRESHOLD_MIN_DB`` and never stricter than ``threshold_db``, so
+    every frame that started the speech also counts for its end."""
     room = level[level > _DIGITAL_SILENCE_DB]
     if room.size == 0:
         return threshold_db
     floor = float(np.percentile(room, _FLOOR_PERCENTILE))
-    return max(END_THRESHOLD_MIN_DB, min(threshold_db, floor + END_MARGIN_DB))
+    return min(threshold_db, max(END_THRESHOLD_MIN_DB, floor + END_MARGIN_DB))
 
 
 #: audio.release_tail_ms when the config doesn't set it (MCC-247).

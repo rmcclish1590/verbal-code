@@ -141,8 +141,8 @@ whichever is later:
 
 - 500 ms after the last frame 10 dB above the recording's noise floor (the
   10th percentile of its frame levels, digital silence left out). This
-  threshold is never stricter than `trim_threshold_db`, and never below
-  -75 dBFS.
+  threshold is never stricter than `trim_threshold_db`. It is never below
+  -75 dBFS either, unless `trim_threshold_db` itself is lower.
 - 1 s after the last frame above `trim_threshold_db`.
 
 **Why 10 dB.** Room noise in the set's recordings, measured before the
