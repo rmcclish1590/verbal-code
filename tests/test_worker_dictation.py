@@ -318,6 +318,8 @@ def _make_app(rig, engine="transcribe_cpp", idle_seconds=0, **tcpp) -> VerbalCod
     app._tail_cancel = threading.Event()
     app._capture_free = threading.Event()
     app._capture_free.set()
+    app._press_waiting = False
+    app._released_while_waiting = False
     app._dictionary_enabled = True
     app.dictionary_store = DictionaryStore(
         os.path.join(tempfile.mkdtemp(), "dictionary.json"))

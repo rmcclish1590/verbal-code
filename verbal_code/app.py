@@ -708,7 +708,7 @@ class _Stopped:
     audio: object
     duration: float  # seconds of audio, the release tail included
     tail_s: float  # how much of it was recorded after the release
-    live_tail: str = ""  # live engines: the text the flush returned
+    live_tail: str = ""  # live engines: the flushed text, post-processed
     stream_failure: Exception | None = None  # the stream thread failed
     finalize_failure: Exception | None = None  # stream_finalize raised
 
@@ -865,6 +865,10 @@ class VerbalCode:
         self._tail_cancel = threading.Event()
         self._capture_free = threading.Event()
         self._capture_free.set()
+        # A press that is waiting for the last dictation's tail to close
+        # (_press_waiting), and whether the key was released meanwhile.
+        self._press_waiting = False
+        self._released_while_waiting = False
 
         # Idle release (MCC-208): unload the model after this many seconds
         # without a dictation; the next hotkey press reloads it while the
@@ -1252,10 +1256,11 @@ class VerbalCode:
             self._on_dictation_stop()
 
     def _on_dictation_start(self) -> None:
+        if not self._end_release_tail():
+            return
         with self._dictation_lock:
             if self._recording:
                 return
-            self._end_release_tail()
             self._recording = True
             self._record_start = time.monotonic()
             self._cancel_idle_timer()
@@ -1427,7 +1432,10 @@ class VerbalCode:
             stopped.stream_failure, self._stream_failure = self._stream_failure, None
             return
         try:
-            stopped.live_tail = self.transcriber.stream_finalize()
+            tail = self.transcriber.stream_finalize()
+            # Post-processed here too: the next press resets the text
+            # processor, whose capitalization carries across segments.
+            stopped.live_tail = self._postprocess(tail) if tail.strip() else ""
         except Exception as exc:  # noqa: BLE001 — reported by the caller
             stopped.finalize_failure = exc
 
@@ -1446,9 +1454,8 @@ class VerbalCode:
             logger.error("Stream finalize failed: %s", stopped.finalize_failure)
             self.tray.set_state(self._TrayState.ERROR)
             return False
-        if stopped.live_tail.strip():
-            text = self._postprocess(stopped.live_tail)
-            return self._inject_text(text)
+        if stopped.live_tail:
+            return self._inject_text(stopped.live_tail)
         self.tray.set_state(self._TrayState.IDLE)
         return True
 
@@ -1460,16 +1467,21 @@ class VerbalCode:
         """
         with self._dictation_lock:
             if not self._recording:
+                if self._press_waiting:
+                    # A press waiting for the last tail: it must not start.
+                    self._released_while_waiting = True
                 return False
             self._recording = False
             self._processing = True
             if self._max_record_timer is not None:
                 self._max_record_timer.cancel()
                 self._max_record_timer = None
-            self._tail_cancel.clear()
-            self._capture_free.clear()
             # "Processing" shows at the release, not after the tail.
             self.tray.set_state(self._TrayState.PROCESSING)
+            # Last: nothing between here and _stop_capture's finally may
+            # raise, or the next press would wait for a free capture forever.
+            self._tail_cancel.clear()
+            self._capture_free.clear()
         return True
 
     def _stop_capture(self, tail_s: float) -> _Stopped:
@@ -1497,15 +1509,36 @@ class VerbalCode:
             self._capture_free.set()
         return stopped
 
-    def _end_release_tail(self) -> None:
-        """Called under _dictation_lock at a press: if the last dictation's
-        release tail is still recording, end it now and wait for its stream
-        to close. Its audio up to this press is kept, and only one stream is
-        ever open (MCC-247)."""
-        if self._capture_free.is_set():
-            return
-        self._tail_cancel.set()
+    def _end_release_tail(self) -> bool:
+        """At a press: if the last dictation's release tail is still
+        recording, end it now and wait for its capture to close. Its audio
+        up to this press is kept, and only one stream is ever open
+        (MCC-247).
+
+        The wait happens outside _dictation_lock: a live engine's stream
+        can be waiting for a model reload, and the reload needs that lock
+        before it reports the model ready. Returns False when this press
+        must not start a dictation: another press is already waiting, or
+        the key was released (toggle mode: pressed again) meanwhile.
+        """
+        with self._dictation_lock:
+            if self._press_waiting:
+                if self._hotkey_mode == "toggle":
+                    self._released_while_waiting = True
+                return False
+            if self._recording or self._capture_free.is_set():
+                return True
+            self._press_waiting = True
+            self._released_while_waiting = False
+            self._tail_cancel.set()
         self._capture_free.wait()
+        with self._dictation_lock:
+            self._press_waiting = False
+            if self._released_while_waiting:
+                logger.info("Hotkey released before the last dictation's "
+                            "release tail closed; nothing recorded")
+                return False
+        return True
 
     def _trim_batch_audio(self, audio: object) -> object | None:
         """Trim leading/trailing silence before batch transcription.

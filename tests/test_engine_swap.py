@@ -333,6 +333,9 @@ def _make_dictation_app(engine, audio):
     app._tail_cancel = threading.Event()
     app._capture_free = threading.Event()
     app._capture_free.set()
+    app._press_waiting = False
+    app._released_while_waiting = False
+    app._hotkey_mode = "hold"
     app._dictionary_enabled = False
     app.address_normalizer = AddressNormalizer()
     app.dictionary_corrector = DictionaryCorrector(

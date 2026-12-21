@@ -136,6 +136,9 @@ def _make_app(audio, transcriber, live=False):
     app._tail_cancel = threading.Event()
     app._capture_free = threading.Event()
     app._capture_free.set()
+    app._press_waiting = False
+    app._released_while_waiting = False
+    app._hotkey_mode = "hold"
     app._dictionary_enabled = True
     app.dictionary_store = DictionaryStore(
         os.path.join(tempfile.mkdtemp(), "dictionary.json")
@@ -518,6 +521,97 @@ class TestReleaseTail:
             app._stream_stop.set()
             if app._max_record_timer is not None:
                 app._max_record_timer.cancel()
+
+    def test_press_in_the_tail_during_a_reload_does_not_deadlock(self):
+        """A live engine whose model is reloading after an idle release:
+        the first dictation's stream waits for the model, and the reload
+        needs _dictation_lock before it reports ready, so a press that
+        waits for the tail must not hold that lock (review of MCC-247)."""
+
+        class _Live(_FakeTranscriber):
+            supports_live_streaming = True
+
+            def transcribe_stream(self, chunk):
+                return iter(())
+
+            def stream_finalize(self):
+                return ""
+
+            def reset(self):
+                pass
+
+            def load_model(self):
+                time.sleep(0.5)
+
+        app = _make_app(None, _Live(), live=True)
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._release_tail_s = 0.3
+        app._recording = False
+        app._released = True
+        app._model_ready.clear()
+        try:
+            app._on_dictation_start()  # starts the reload
+            first = threading.Thread(target=_release, args=(app,), daemon=True)
+            first.start()
+            time.sleep(0.1)
+            second = threading.Thread(target=app._on_dictation_start, daemon=True)
+            second.start()  # mid-tail, mid-reload
+            second.join(timeout=3)
+            first.join(timeout=3)
+            assert not second.is_alive() and not first.is_alive()
+            assert app._model_ready.is_set()
+            assert app._recording and app.capture.open
+            _release(app)
+            assert not app._recording
+        finally:
+            app._stream_stop.set()
+            app._model_ready.set()
+            if app._max_record_timer is not None:
+                app._max_record_timer.cancel()
+
+    def test_release_while_a_press_waits_for_the_tail_records_nothing(self):
+        """A press and release that both land while the last dictation's
+        capture is still closing must not leave a recording running."""
+        app = _make_app(None, _FakeTranscriber())
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()  # the last dictation's tail is closing
+        press = threading.Thread(target=app._on_dictation_start, daemon=True)
+        press.start()
+        time.sleep(0.1)
+        assert app._tail_cancel.is_set() and app._press_waiting
+        release = threading.Thread(target=app._on_dictation_stop, daemon=True)
+        release.start()
+        release.join(timeout=5)
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert not release.is_alive() and not press.is_alive()
+        assert not app._recording and not app.capture.open
+        assert not app._press_waiting
+        # The next press starts normally.
+        app._on_dictation_start()
+        assert app._recording and app.capture.open
+        _release(app)
+
+    def test_toggle_press_while_a_press_waits_cancels_it(self):
+        app = _make_app(None, _FakeTranscriber())
+        app._hotkey_mode = "toggle"
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()
+        press = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        press.start()
+        time.sleep(0.1)
+        stop = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        stop.start()  # the second toggle press
+        stop.join(timeout=5)
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert not stop.is_alive() and not press.is_alive()
+        assert not app._recording and not app.capture.open
 
     def test_capture_failure_still_ends_the_dictation(self):
         app = _tail_app(0.0)
