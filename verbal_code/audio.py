@@ -14,24 +14,50 @@ _PCM_MIN_AMPLITUDE = -32768
 _PCM_SAMPLE_WIDTH = 2
 
 
+#: The trailing trim (MCC-248). Voices fade at the end of a sentence, so the
+#: end is judged against the recording's own noise floor instead of the fixed
+#: ``threshold_db`` alone: a frame this many dB above the floor still counts
+#: as speech there. Never stricter than ``threshold_db`` (a noisy room keeps
+#: the old rule), never below ``END_THRESHOLD_MIN_DB``. Room noise in the
+#: personal set peaks 9.6 dB above that floor, so 10 dB never mistakes it for
+#: speech, and a key held over 10 s of silence is still cut short.
+END_MARGIN_DB = 10.0
+END_THRESHOLD_MIN_DB = -75.0
+#: Audio kept after the last speech frame. Engines need some silence after the
+#: last word; 150 ms (the leading padding) cut into word endings.
+END_PADDING_MS = 500
+#: Audio always kept after the last frame above ``threshold_db``: quiet last
+#: words that are within 10 dB of a loud room's floor still fit in it. Costs
+#: 50 ms of audio per dictation on the personal set.
+END_HANGOVER_MS = 1000
+#: Frames quieter than this are digital silence (a stream starting), not the
+#: room: they never set the noise floor.
+_DIGITAL_SILENCE_DB = -100.0
+_FLOOR_PERCENTILE = 10
+
+
 def trim_silence(
     audio: np.ndarray,
     sample_rate: int,
     threshold_db: float = -40.0,
     frame_ms: int = 30,
     padding_ms: int = 150,
+    end_padding_ms: int = END_PADDING_MS,
 ) -> np.ndarray:
     """Trim leading and trailing silence from float32 audio in [-1, 1].
 
-    Frames of ``frame_ms`` are classified by RMS energy against
-    ``threshold_db`` (relative to full scale); everything before the first and
-    after the last voiced frame is dropped, keeping ``padding_ms`` of context
-    on each side so soft utterance onsets aren't clipped.  Returns an empty
-    array when no frame crosses the threshold, and the input unchanged when it
-    is shorter than one frame.
+    Frames of ``frame_ms`` are classified by RMS energy. The recording has
+    speech when a frame crosses ``threshold_db`` (dBFS); the start is the
+    first such frame, less ``padding_ms`` so soft onsets aren't clipped.
+    The end is the last frame above the recording's noise floor plus
+    ``END_MARGIN_DB`` (capped at ``threshold_db``), plus ``end_padding_ms``,
+    and never less than ``END_HANGOVER_MS`` after the last frame above
+    ``threshold_db``, so a quiet last word is kept (MCC-248). Returns an
+    empty array when no frame crosses ``threshold_db``, and the input
+    unchanged when it is shorter than one frame.
     """
     start, end = speech_bounds(audio, sample_rate, threshold_db, frame_ms,
-                               padding_ms)
+                               padding_ms, end_padding_ms)
     return audio[start:end]
 
 
@@ -41,6 +67,7 @@ def speech_bounds(
     threshold_db: float = -40.0,
     frame_ms: int = 30,
     padding_ms: int = 150,
+    end_padding_ms: int = END_PADDING_MS,
 ) -> tuple[int, int]:
     """The ``[start, end)`` sample range ``trim_silence`` keeps; ``(0, 0)``
     when nothing crosses the threshold."""
@@ -51,15 +78,31 @@ def speech_bounds(
 
     frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
-    threshold = 10.0 ** (threshold_db / 20.0)
-    voiced = np.flatnonzero(rms > threshold)
+    level = 20.0 * np.log10(np.maximum(rms, 1e-12))
+    voiced = np.flatnonzero(level > threshold_db)
     if voiced.size == 0:
         return 0, 0
 
     padding = int(sample_rate * padding_ms / 1000)
     start = max(0, int(voiced[0]) * frame_len - padding)
-    end = min(len(audio), (int(voiced[-1]) + 1) * frame_len + padding)
-    return start, end
+    last = int(np.flatnonzero(level > end_threshold_db(level, threshold_db))[-1])
+    end_padding = int(sample_rate * end_padding_ms / 1000)
+    hangover = int(sample_rate * END_HANGOVER_MS / 1000)
+    end = max((last + 1) * frame_len + end_padding,
+              (int(voiced[-1]) + 1) * frame_len + hangover)
+    return start, min(len(audio), end)
+
+
+def end_threshold_db(level: np.ndarray, threshold_db: float) -> float:
+    """The level a frame must pass to count as speech when looking for the
+    end of a recording: the noise floor (``_FLOOR_PERCENTILE`` of the frame
+    levels, digital silence left out) plus ``END_MARGIN_DB``, at most
+    ``threshold_db`` and at least ``END_THRESHOLD_MIN_DB``."""
+    room = level[level > _DIGITAL_SILENCE_DB]
+    if room.size == 0:
+        return threshold_db
+    floor = float(np.percentile(room, _FLOOR_PERCENTILE))
+    return max(END_THRESHOLD_MIN_DB, min(threshold_db, floor + END_MARGIN_DB))
 
 
 #: audio.release_tail_ms when the config doesn't set it (MCC-247).

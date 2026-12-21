@@ -130,3 +130,76 @@ as a release at the end of the word. The tail doesn't help (c): the trim still
 deletes quiet endings (MCC-248). The 12–17% that (a) loses against the full
 recording also remains. The tail adds room noise after the word, but the trim
 cuts the audio back to 150 ms past the last frame above -40 dBFS.
+
+## MCC-248: the end of a recording is judged against the room
+
+The trim cut the end 150 ms after the last 30 ms frame above
+`vad.trim_threshold_db` (-40 dBFS). In this set, ordinary speech sits at -30
+to -40 dBFS, so softly spoken last words fell below the threshold. The start
+and the "no speech" check still use the threshold. The end now goes to
+whichever is later:
+
+- 500 ms after the last frame 10 dB above the recording's noise floor (the
+  10th percentile of its frame levels, digital silence left out). This
+  threshold is never stricter than `trim_threshold_db`, and never below
+  -75 dBFS.
+- 1 s after the last frame above `trim_threshold_db`.
+
+**Why 10 dB.** Room noise in the set's recordings, measured before the
+speech, peaks 9.6 dB above that floor. 99% of noise frames stay within 2.8–9.5
+dB of it, depending on the recording. With a 6 or 8 dB margin, 5–20% of noise
+frames count as speech, so a key held over a long silence would no longer be
+cut short. With 10 dB alone, (c) reached only 66–68%. In recordings with a
+-48 to -50 dBFS floor, floor + 10 dB hits the -40 cap, and words at -45 dBFS
+are then indistinguishable from the room by level. The 1 s hangover keeps
+them. It is the issue's other option, and adds 2.6 s of audio over the 50
+recordings (50 ms each).
+
+| Rule (Parakeet CPU) | (c) last word | (a) last word | Audio kept, whole set |
+|---|---|---|---|
+| floor + 10 dB, 500 ms | 27/41 | 34/41 | 327.8 s |
+| floor + 8 dB, 500 ms | 31/41 | 34/41 | 328.4 s |
+| floor + 6 dB, 500 ms | 32/41 | 34/41 | 328.7 s |
+| **floor + 10 dB, 500 ms, 1 s hangover (shipped)** | **32/41** | **34/41** | **330.4 s** |
+
+Last-word recall with MCC-247's tail and this trim
+(`last-words-mcc248.json`):
+
+| Engine | (a) | (b) | (c) before → after | (c) last 3 |
+|---|---|---|---|---|
+| transcribe_cpp | 36/41 (88%) | 36/41 (88%) | 15% → **78%** | 12% → 76% |
+| parakeet | 34/41 (83%) | 35/41 (85%) | 12% → **78%** | 10% → 73% |
+| whisper | 36/41 (88%) | 36/41 (88%) | 10% → **85%** | 7% → 83% |
+
+(c) now scores what it scored with the trim off (78–83%, baseline). What it
+still loses is the engine's own trouble with words at -45 dBFS.
+
+**The whole personal set** (`last_words.py wer`). Every recording, whole,
+through the capture, a 300 ms tail and the trim. "Word WER" is raw WER with
+spoken commands and marks left out on both sides, and addresses read as
+spoken, so "comma" written as "," and "example.com" against "example dot com"
+aren't errors. Data: `last-words-wer-before248.json`, `last-words-wer-mcc248.json`.
+
+| Engine | Raw WER | Word WER | Typed WER | Typed wrong | Extra words at the end |
+|---|---|---|---|---|---|
+| transcribe_cpp, old trim | 6.4% | 4.0% | 3.5% | 14 | 2 |
+| transcribe_cpp, new trim | 6.8% | 4.0% | 3.5% | 14 | 2 |
+| parakeet, old trim | 5.9% | 4.5% | 4.2% | 15 | 4 |
+| parakeet, new trim | 6.6% | 4.5% | **4.0%** | **14** | **3** |
+| whisper, old trim | 7.6% | 3.7% | 2.9% | 12 | 1 |
+| whisper, new trim | 6.8% | 3.7% | 2.9% | 12 | 1 |
+
+Word WER and typed WER are the same or better on every engine. Raw WER moves
+both ways because a change in a recording's length changes how an engine
+writes spoken commands: "comma" one time, "," the next. Parakeet's made-up
+last word on 23 ("…on Sundays period day") is gone.
+
+**Whisper's own VAD.** faster-whisper runs Silero VAD (`vad_filter=True`,
+threshold 0.5, 400 ms speech padding) after the trim. It doesn't drop the
+quiet ending, so it is unchanged:
+
+| Whisper VAD | (c) | (a) | Typed WER | Word WER |
+|---|---|---|---|---|
+| default (kept) | 35/41 | 36/41 | 2.9% | 3.7% |
+| threshold 0.35, 600 ms padding | 34/41 | 35/41 | 3.0% | 3.9% |
+| off | 35/41 | 36/41 | 2.9% | 3.7% |

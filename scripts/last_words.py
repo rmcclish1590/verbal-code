@@ -33,6 +33,14 @@ the ``vad`` config, and the engine's ``transcribe_batch``.
     python scripts/last_words.py build          # find the word boundaries
     python scripts/last_words.py score --json out.json
     python scripts/last_words.py score --engines parakeet --pad 0,0.25,0.5
+    python scripts/last_words.py wer            # the whole set, WER
+
+``wer`` sends every recording of the personal set, whole, through the same
+capture and trim and reports the benchmark's pooled raw and typed WER, a
+"word WER" (raw, with spoken commands and marks left out on both sides, so
+"comma" written as "," isn't an error), and
+how many outputs have words after the last word they matched (a check
+that padding or a longer tail doesn't make an engine invent an ending).
 
 ``build`` runs Parakeet (CPU) with timestamps over the set to find where
 the last two words start and end, and writes ``manifest.json`` and the
@@ -105,16 +113,24 @@ _TRAILING_COMMAND = re.compile(
 # --- Scoring --------------------------------------------------------------
 
 
+_ADDRESS_MARKS = ((re.compile(r"(?<=\w)\.(?=\w)"), " dot "),
+                  (re.compile(r"(?<=\w)@(?=\w)"), " at "),
+                  (re.compile(r"(?<=\w)/(?=\w)"), " slash "))
+
+
 def content_words(text: str) -> list[str]:
     """Lowercase words without spoken commands or punctuation, numbers
-    spelled out, so "30 seconds." and "thirty seconds period" agree."""
+    spelled out, so "30 seconds." and "thirty seconds period" agree, and
+    "example.com" and "example dot com" too."""
+    for mark, word in _ADDRESS_MARKS:
+        text = mark.sub(word, text)
     text = _COMMANDS.sub(" ", text)
     return _spelled(re.sub(r"[^\w\s']", " ", text.lower()).split())
 
 
-def matched_reference_words(ref: list[str], hyp: list[str]) -> set[int]:
-    """Indices of ``ref`` words that a minimum-edit alignment matches to an
-    identical ``hyp`` word."""
+def aligned_words(ref: list[str], hyp: list[str]) -> dict[int, int]:
+    """``{ref index: hyp index}`` for the words a minimum-edit alignment
+    matches to an identical word."""
     n, m = len(ref), len(hyp)
     d = np.zeros((n + 1, m + 1), dtype=np.int32)
     d[:, 0] = np.arange(n + 1)
@@ -123,11 +139,11 @@ def matched_reference_words(ref: list[str], hyp: list[str]) -> set[int]:
         for j in range(1, m + 1):
             d[i, j] = min(d[i - 1, j] + 1, d[i, j - 1] + 1,
                           d[i - 1, j - 1] + (ref[i - 1] != hyp[j - 1]))
-    matched: set[int] = set()
+    pairs: dict[int, int] = {}
     i, j = n, m
     while i > 0 and j > 0:
         if ref[i - 1] == hyp[j - 1] and d[i, j] == d[i - 1, j - 1]:
-            matched.add(i - 1)
+            pairs[i - 1] = j - 1
             i, j = i - 1, j - 1
         elif d[i, j] == d[i - 1, j - 1] + 1:
             i, j = i - 1, j - 1
@@ -135,7 +151,23 @@ def matched_reference_words(ref: list[str], hyp: list[str]) -> set[int]:
             i -= 1
         else:
             j -= 1
-    return matched
+    return pairs
+
+
+def matched_reference_words(ref: list[str], hyp: list[str]) -> set[int]:
+    """Indices of ``ref`` words matched to an identical ``hyp`` word."""
+    return set(aligned_words(ref, hyp))
+
+
+def trailing_extra_words(reference: str, hypothesis: str) -> int:
+    """Words the output has after the last word it matched in the
+    reference: what an engine made up at the end (MCC-249). An output that
+    matches nothing counts as all extra."""
+    ref, hyp = content_words(reference), content_words(hypothesis)
+    pairs = aligned_words(ref, hyp)
+    if not pairs:
+        return len(hyp)
+    return len(hyp) - 1 - max(pairs.values())
 
 
 def last_word_recall(reference: str, hypothesis: str,
@@ -291,8 +323,11 @@ class Release:
     after: np.ndarray
 
 
-def room_noise(audio: np.ndarray, b: Boundary, seconds: float) -> np.ndarray:
-    start = int(b.noise_start_s * SAMPLE_RATE)
+def room_noise(audio: np.ndarray, b: Boundary | float, seconds: float) -> np.ndarray:
+    """``seconds`` of the recording's quietest stretch, tiled; ``b`` is the
+    boundary, or where that stretch starts."""
+    start_s = b.noise_start_s if isinstance(b, Boundary) else b
+    start = int(start_s * SAMPLE_RATE)
     tile = audio[start:start + int(NOISE_WINDOW_S * SAMPLE_RATE)]
     if len(tile) == 0:
         return np.zeros(int(seconds * SAMPLE_RATE), np.float32)
@@ -474,7 +509,54 @@ def score_engine(engine: str, model: str, device: str, set_dir: str,
     return out
 
 
-def _child(queue, *args) -> None:
+@dataclass
+class SetRun:
+    """One engine's output for every recording of the personal set, sent
+    through the app's capture and trim; in memory only."""
+
+    engine: str
+    model: str
+    device: str
+    texts: dict[float, list[tuple[str, str]]] = field(default_factory=dict)
+    error: str | None = None
+
+
+def transcribe_set(engine: str, model: str, device: str, set_dir: str,
+                   pads: list[float], overrides: list[str]) -> SetRun:
+    from verbal_code.transcriber import create_transcriber
+
+    out = SetRun(engine, model, device)
+    try:
+        config = benchmark_config(engine, model, device, None, overrides)
+        transcriber = create_transcriber(config)
+        transcriber.load_model()
+        if device in ("cuda", "vulkan") and getattr(transcriber, "device",
+                                                    "cpu") != device:
+            raise RuntimeError("fell back to the CPU")
+        clips = [(p.id, load_wav(os.path.join(set_dir, f"{p.id}.wav")))
+                 for p in load_prompts()
+                 if os.path.exists(os.path.join(set_dir, f"{p.id}.wav"))]
+        transcriber.transcribe_batch(clips[0][1])  # warm-up
+        for pad in pads:
+            texts = []
+            for id_, audio in clips:
+                quiet = quietest_window(envelope_db(audio))
+                release = Release(audio, room_noise(audio, quiet, AFTER_S))
+                samples = engine_audio(release, config, pad)
+                texts.append((id_, transcriber.transcribe_batch(samples)
+                              if len(samples) else ""))
+            out.texts[pad] = texts
+        transcriber.unload_model()
+    except Exception as exc:  # noqa: BLE001 — report and move on
+        out.error = f"{type(exc).__name__}: {exc}".splitlines()[0][:120]
+        logging.debug("%s", traceback.format_exc())
+    return out
+
+
+_JOBS = {"score": score_engine, "wer": transcribe_set}
+
+
+def _child(queue, job, *args) -> None:
     logging.getLogger("verbal_code").setLevel(logging.WARNING)
     from verbal_code.app import apply_ct2_environment
     from verbal_code.memstats import pin_mmap_threshold
@@ -482,21 +564,84 @@ def _child(queue, *args) -> None:
     pin_mmap_threshold()
     engine, model, device, *_rest, overrides = args
     apply_ct2_environment(benchmark_config(engine, model, device, None, overrides))
-    queue.put(score_engine(*args))
+    queue.put(_JOBS[job](*args))
 
 
-def score_isolated(*args) -> EngineRecall:
+def run_isolated(job: str, *args):
     """One engine in a fresh process, as the benchmark runs them."""
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    proc = ctx.Process(target=_child, args=(queue, *args))
+    proc = ctx.Process(target=_child, args=(queue, job, *args))
     proc.start()
     try:
         result = queue.get()
     except Exception as exc:  # noqa: BLE001
-        result = EngineRecall(*args[:3], error=f"no result: {exc}")
+        cls = EngineRecall if job == "score" else SetRun
+        result = cls(*args[:3], error=f"no result: {exc}")
     proc.join()
     return result
+
+
+@dataclass
+class SetWer:
+    engine: str
+    device: str
+    pad_s: float
+    utterances: int
+    raw_wer: float | None
+    typed_wer: float | None
+    word_wer: float | None  # raw, spoken commands and marks left out
+    wrong: list[str]  # ids
+    extra: list[str]  # ids with words after the last matched reference word
+    error: str | None = None
+
+
+def score_set_run(run: SetRun, pipeline) -> list[SetWer]:
+    """The benchmark's set score (pooled raw and typed WER) for each pad."""
+    import benchmark_cpu as bench
+
+    if run.error:
+        return [SetWer(run.engine, run.device, 0.0, 0, None, None, None, [], [],
+                       run.error)]
+    prompts = {p.id: p for p in load_prompts()}
+    clips = [bench.Clip(p.id, np.zeros(0, np.float32), p.say, p.expect)
+             for p in prompts.values()]
+    out = []
+    for pad, texts in run.texts.items():
+        result = bench.ModelResult(run.engine, run.model, device=run.device,
+                                   clips=[bench.ClipResult(id_, 0, 0, text, None)
+                                          for id_, text in texts])
+        score = bench.score_set(result, clips, pipeline)
+        extra = [id_ for id_, text in texts
+                 if trailing_extra_words(strip_trailing_command(prompts[id_].say),
+                                         text)]
+        errors = words = 0
+        for id_, text in texts:
+            e, n = bench.word_errors(" ".join(content_words(prompts[id_].say)),
+                                     " ".join(content_words(text)))
+            errors, words = errors + e, words + n
+        out.append(SetWer(run.engine, run.device, pad, score.utterances,
+                          score.raw_wer, score.processed_wer,
+                          errors / words if words else None,
+                          [m.id for m in score.misses], extra))
+    return out
+
+
+def format_wer(rows: list[SetWer]) -> str:
+    lines = ["| Engine | Pad | Utterances | Raw WER | Word WER | Typed WER | "
+             "Typed wrong | Extra words at the end |",
+             "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if r.error:
+            lines.append(f"| {r.engine} ({r.device}) | error: {r.error} "
+                         "| | | | | | |")
+            continue
+        lines.append(
+            f"| {r.engine} ({r.device}) | {r.pad_s:g} s | {r.utterances} | "
+            f"{r.raw_wer:.1%} | {r.word_wer:.1%} | {r.typed_wer:.1%} | "
+            f"{len(r.wrong)} | "
+            f"{len(r.extra)} ({', '.join(r.extra) or '-'}) |")
+    return "\n".join(lines)
 
 
 VARIANT_NAMES = {
@@ -537,7 +682,7 @@ def _engine_spec(value: str) -> tuple[str, str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=("build", "score"))
+    parser.add_argument("command", choices=("build", "score", "wer"))
     parser.add_argument("--set-dir", default=DEFAULT_SET_DIR)
     parser.add_argument("--out", help="default: <set dir>/last-words")
     parser.add_argument("--engines", help="comma-separated ENGINE[:MODEL:DEVICE] "
@@ -556,17 +701,38 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     apply_overrides({}, args.set)  # reject a malformed --set before any work
-    boundaries = load_manifest(out_dir)
     engines = ([_engine_spec(e) for e in args.engines.split(",")] if args.engines
                else list(DEFAULT_ENGINES))
-    variants = args.variants.split(",")
     pads = [float(p) for p in args.pad.split(",")]
+
+    if args.command == "wer":
+        from benchmark_cpu import TextPipeline
+
+        from verbal_code.app import load_config
+
+        pipeline = TextPipeline(load_config())
+        rows = []
+        for engine, model, device in engines:
+            print(f"Transcribing the personal set with {engine} {model} "
+                  f"({device})...", flush=True)
+            rows += score_set_run(run_isolated("wer", engine, model, device,
+                                               args.set_dir, pads, args.set),
+                                  pipeline)
+        print(format_wer(rows))
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as f:
+                json.dump({"overrides": args.set,
+                           "results": [asdict(r) for r in rows]}, f, indent=1)
+        return 0
+
+    boundaries = load_manifest(out_dir)
+    variants = args.variants.split(",")
     results = []
     for engine, model, device in engines:
         print(f"Scoring {engine} {model} ({device}) on {len(boundaries)} "
               "recordings...", flush=True)
-        results.append(score_isolated(engine, model, device, args.set_dir,
-                                      boundaries, variants, pads, args.set))
+        results.append(run_isolated("score", engine, model, device, args.set_dir,
+                                    boundaries, variants, pads, args.set))
     print(format_markdown(results))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:

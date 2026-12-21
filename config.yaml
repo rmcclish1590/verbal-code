@@ -171,8 +171,13 @@ vad:
   # transcription (energy-based, no extra dependencies). Whisper's built-in
   # VAD filter would cope without it; Vosk and Moonshine benefit directly.
   trim_silence: true
-  # Frames with RMS energy below this (dBFS) count as silence. Raise towards
-  # -30 in noisy rooms, lower towards -50 if quiet speech gets clipped.
+  # Frames with RMS energy below this (dBFS) count as silence: a recording
+  # with no louder frame is skipped, and the start is cut 150 ms before the
+  # first one. The end is judged against the room's own noise floor instead,
+  # so a quiet last word is kept: 500 ms after the last frame 10 dB above
+  # the floor, and at least 1 s after the last frame above this threshold.
+  # Raise towards -30 in noisy rooms, lower towards -50 if quiet speech at
+  # the start gets clipped.
   trim_threshold_db: -40.0
 
 injection:
