@@ -25,13 +25,13 @@ Each variant is what the microphone delivered by the release, plus what it
 would pick up afterwards: the rest of the word for ``b``, then room noise.
 ``captured`` turns that into what the app records: whole capture blocks
 only (``AudioCapture`` never delivers the block in progress at the stop),
-plus ``audio.release_tail_ms`` of what follows when the app keeps recording
-after the release. The recording then goes through the app's own
-``prepare_batch_audio`` with the ``vad`` config, and the engine's
-``transcribe_batch``.
+plus ``audio.release_tail_ms`` of what follows (MCC-247: the app keeps
+recording after the release; 300 ms unless the config says otherwise).
+The recording then goes through the app's own ``prepare_batch_audio`` with
+the ``vad`` config, and the engine's ``transcribe_batch``.
 
     python scripts/last_words.py build          # find the word boundaries
-    python scripts/last_words.py score --markdown --json out.json
+    python scripts/last_words.py score --json out.json
     python scripts/last_words.py score --engines parakeet --pad 0,0.25,0.5
 
 ``build`` runs Parakeet (CPU) with timestamps over the set to find where
@@ -355,12 +355,11 @@ def engine_audio(release: Release, config: dict, pad_s: float = 0.0,
                  sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """The audio the app hands the engine for this release, plus ``pad_s``
     of digital silence (the padding measurement, MCC-249)."""
-    from verbal_code.audio import prepare_batch_audio
+    from verbal_code.audio import prepare_batch_audio, release_tail_seconds
 
-    audio_cfg = config.get("audio") or {}
     vad = config.get("vad") or {}
     batch = prepare_batch_audio(
-        captured(release, audio_cfg.get("release_tail_ms", 0) or 0,
+        captured(release, release_tail_seconds(config) * 1000,
                  sample_rate=sample_rate),
         sample_rate,
         trim=vad.get("trim_silence", True),
@@ -549,7 +548,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="config override, e.g. audio.release_tail_ms=0")
     parser.add_argument("--json", metavar="PATH")
-    parser.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     out_dir = args.out or os.path.join(args.set_dir, "last-words")
 

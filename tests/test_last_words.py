@@ -197,8 +197,18 @@ class TestCaptured:
 
     def test_engine_audio_follows_the_trim_setting(self):
         r = lw.Release(np.concatenate([_noise(1.0), _tone(1.0)]), _noise(1.0))
-        out = lw.engine_audio(r, {"vad": {"trim_silence": False}})
+        out = lw.engine_audio(r, {"audio": {"release_tail_ms": 0},
+                                  "vad": {"trim_silence": False}})
         assert len(out) == len(r.heard) // 1024 * 1024
+
+    def test_engine_audio_records_the_apps_release_tail(self):
+        """MCC-247: 300 ms unless the config says otherwise."""
+        r = lw.Release(_tone(1.0), _noise(1.0))
+        untrimmed = {"vad": {"trim_silence": False}}
+        out = lw.engine_audio(r, untrimmed)
+        assert len(out) == (SR + int(0.3 * SR)) // 1024 * 1024
+        out = lw.engine_audio(r, {**untrimmed, "audio": {"release_tail_ms": 500}})
+        assert len(out) == (SR + SR // 2) // 1024 * 1024
 
 
 class TestReport:

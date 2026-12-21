@@ -159,6 +159,12 @@ audio:
   # grow without bound; hitting the cap stops the recording and transcribes
   # what was captured. 0 disables the cap.
   max_seconds: 300
+  # Keep recording this long after the hotkey is released, in ms (0-2000),
+  # so the last word isn't clipped when you let go as you finish it. It
+  # also catches the audio still on its way from the microphone (~100 ms).
+  # It adds this much to every dictation's latency. 0 stops recording at
+  # the release.
+  release_tail_ms: 300
 
 vad:
   # Trim leading/trailing silence from the recording before batch

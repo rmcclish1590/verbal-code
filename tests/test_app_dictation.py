@@ -8,6 +8,7 @@ finish path.
 import os
 import tempfile
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -131,6 +132,13 @@ def _make_app(audio, transcriber, live=False):
     app._log_transcripts = False
     app._max_record_seconds = 300.0
     app._max_record_timer = None
+    app._release_tail_s = 0.0
+    app._tail_cancel = threading.Event()
+    app._capture_free = threading.Event()
+    app._capture_free.set()
+    app._press_waiting = False
+    app._released_while_waiting = False
+    app._hotkey_mode = "hold"
     app._dictionary_enabled = True
     app.dictionary_store = DictionaryStore(
         os.path.join(tempfile.mkdtemp(), "dictionary.json")
@@ -312,6 +320,366 @@ class TestMaxRecordingDuration:
         assert app._max_record_timer is None
         timer.join(timeout=1.0)  # cancelled timer thread exits promptly
         assert not timer.is_alive()
+
+
+class _Mic:
+    """A microphone with a clock (MCC-247): ``heard`` is what it delivered
+    by the release; after ``release()`` it keeps hearing ``after`` until
+    the stream stops. Opening a second stream is an error."""
+
+    def __init__(self, heard, after=None, sample_rate=16000):
+        self.heard = heard
+        self.after = (after if after is not None
+                      else np.full(sample_rate * 3, 0.25, np.float32))
+        self.sample_rate = sample_rate
+        self.open = True  # the helper's app is already recording
+        self.released_at = None
+        self.stopped_at = None
+        self.starts = 0
+
+    def release(self):
+        self.released_at = time.monotonic()
+
+    def start(self):
+        assert not self.open, "two streams open"
+        self.open = True
+        self.starts += 1
+
+    def stop(self):
+        assert self.open
+        self.open = False
+        self.stopped_at = time.monotonic()
+        since = self.stopped_at - (self.released_at or self.stopped_at)
+        audio = np.concatenate(
+            [self.heard, self.after[: int(since * self.sample_rate)]])
+        self.released_at = None
+        return audio
+
+    def get_chunk(self, timeout=0.1):
+        return None
+
+    def get_all_chunks(self):
+        return []
+
+
+class _AudioSpy(_FakeTranscriber):
+    def __init__(self):
+        super().__init__()
+        self.audio = []
+
+    def transcribe_batch(self, audio):
+        self.audio.append(audio)
+        return super().transcribe_batch(audio)
+
+
+def _tail_app(tail_s=0.3, heard=None):
+    app = _make_app(None, _AudioSpy())
+    app.capture = _Mic(_speech() if heard is None else heard)
+    app._trim_silence_enabled = False  # count every sample the engine gets
+    app._release_tail_s = tail_s
+    return app
+
+
+def _release(app):
+    app.capture.release()
+    app._on_dictation_stop()
+
+
+class TestReleaseTail:
+    """MCC-247: the microphone keeps recording after the release."""
+
+    def test_records_the_tail_after_the_release(self):
+        app = _tail_app(0.3)
+        _release(app)
+        (audio,) = app.transcriber.audio
+        tail = len(audio) - 16000
+        assert 0.3 * 16000 <= tail < 0.45 * 16000
+        assert np.all(audio[16000:] == 0.25)  # what followed the release
+        assert app.injector.injected == ["Hello world "]
+
+    def test_zero_turns_the_tail_off(self):
+        app = _tail_app(0.0)
+        _release(app)
+        (audio,) = app.transcriber.audio
+        assert len(audio) == 16000
+
+    def test_processing_shows_at_the_release(self):
+        app = _tail_app(0.5)
+        worker = threading.Thread(target=_release, args=(app,))
+        worker.start()
+        time.sleep(0.15)
+        assert app.tray.states[-1] == "processing"
+        assert app.capture.open  # still recording the tail
+        assert not app._recording and app._processing
+        worker.join()
+        assert app.tray.states[-1] == "idle"
+
+    def test_watchdog_stop_adds_no_tail(self):
+        app = _tail_app(1.0)
+        app.capture.release()
+        t0 = time.monotonic()
+        app._on_max_duration_reached()
+        assert app.capture.stopped_at - t0 < 0.2
+        (audio,) = app.transcriber.audio
+        assert len(audio) < 16000 + 0.2 * 16000
+
+    def test_latency_still_counts_from_the_release(self, caplog):
+        app = _tail_app(0.3)
+        with caplog.at_level("INFO", logger="verbal_code"):
+            _release(app)
+        (ms,) = [int(r.message.split("=")[1]) for r in caplog.records
+                 if r.message.startswith("dictation_latency_ms=")]
+        assert ms >= 300
+
+    def test_a_tap_is_still_too_short(self):
+        app = _tail_app(0.3, heard=_speech(seconds=0.1))
+        _release(app)
+        assert app.transcriber.batch_calls == 0
+        assert app.tray.states[-1] == "idle"
+
+    def test_a_press_during_the_tail_ends_it_and_keeps_its_audio(self):
+        app = _tail_app(1.0)
+        first = threading.Thread(target=_release, args=(app,))
+        first.start()
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        app._on_dictation_start()  # the next dictation, mid-tail
+        assert time.monotonic() - t0 < 0.5  # it didn't sit out the tail
+        assert app._recording
+        assert app.capture.starts == 1  # one stream at a time (_Mic asserts)
+        first.join()
+        (audio,) = app.transcriber.audio
+        # The first dictation kept what followed its release, up to the press.
+        assert 0.15 * 16000 <= len(audio) - 16000 <= 0.45 * 16000
+        # The second one records and transcribes normally.
+        app.capture.heard = _speech()
+        _release(app)
+        assert len(app.transcriber.audio) == 2
+        assert app._capture_free.is_set()
+
+    def test_live_press_during_the_tail_finishes_the_first_stream_first(self):
+        """A live engine: the first dictation's stream thread is drained
+        and its last text flushed before the next press resets the engine
+        or opens the microphone again."""
+        events = []
+
+        class _LiveMic(_Mic):
+            def __init__(self):
+                super().__init__(_speech())
+                self.open = False
+
+            def start(self):
+                events.append("capture start")
+                super().start()
+
+            def stop(self):
+                events.append("capture stop")
+                return super().stop()
+
+        class _Live(_FakeTranscriber):
+            supports_live_streaming = True
+
+            def transcribe_stream(self, chunk):
+                return iter(())
+
+            def stream_finalize(self):
+                events.append("finalize")
+                return "first tail" if events.count("finalize") == 1 else ""
+
+            def reset(self):
+                events.append("reset")
+
+        app = _make_app(None, _Live(), live=True)
+        app.capture = _LiveMic()
+        app._release_tail_s = 1.0
+        app._recording = False
+        app._on_dictation_start()
+        first_thread = app._stream_thread
+        assert first_thread is not None
+        events.clear()
+
+        first = threading.Thread(target=_release, args=(app,), daemon=True)
+        first.start()
+        time.sleep(0.2)
+        app._on_dictation_start()  # mid-tail
+        second_thread = app._stream_thread
+        try:
+            first.join(timeout=10)
+            assert not first.is_alive()
+            assert events[:4] == ["capture stop", "finalize", "reset",
+                                  "capture start"]
+            assert not first_thread.is_alive()
+            assert second_thread is not first_thread and second_thread.is_alive()
+            assert app.injector.injected == ["First tail "]
+            # The second dictation still streams, then ends normally.
+            second = threading.Thread(target=_release, args=(app,), daemon=True)
+            second.start()
+            second.join(timeout=10)
+            assert not second.is_alive()
+            assert not second_thread.is_alive()
+        finally:  # a failure mustn't leave a dictation running
+            app._stream_stop.set()
+            if app._max_record_timer is not None:
+                app._max_record_timer.cancel()
+
+    def test_press_in_the_tail_during_a_reload_does_not_deadlock(self):
+        """A live engine whose model is reloading after an idle release:
+        the first dictation's stream waits for the model, and the reload
+        needs _dictation_lock before it reports ready, so a press that
+        waits for the tail must not hold that lock (review of MCC-247)."""
+
+        class _Live(_FakeTranscriber):
+            supports_live_streaming = True
+
+            def transcribe_stream(self, chunk):
+                return iter(())
+
+            def stream_finalize(self):
+                return ""
+
+            def reset(self):
+                pass
+
+            def load_model(self):
+                time.sleep(0.5)
+
+        app = _make_app(None, _Live(), live=True)
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._release_tail_s = 0.3
+        app._recording = False
+        app._released = True
+        app._model_ready.clear()
+        try:
+            app._on_dictation_start()  # starts the reload
+            first = threading.Thread(target=_release, args=(app,), daemon=True)
+            first.start()
+            time.sleep(0.1)
+            second = threading.Thread(target=app._on_dictation_start, daemon=True)
+            second.start()  # mid-tail, mid-reload
+            second.join(timeout=3)
+            first.join(timeout=3)
+            assert not second.is_alive() and not first.is_alive()
+            assert app._model_ready.is_set()
+            assert app._recording and app.capture.open
+            _release(app)
+            assert not app._recording
+        finally:
+            app._stream_stop.set()
+            app._model_ready.set()
+            if app._max_record_timer is not None:
+                app._max_record_timer.cancel()
+
+    def test_release_while_a_press_waits_for_the_tail_records_nothing(self):
+        """A press and release that both land while the last dictation's
+        capture is still closing must not leave a recording running."""
+        app = _make_app(None, _FakeTranscriber())
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()  # the last dictation's tail is closing
+        press = threading.Thread(target=app._on_dictation_start, daemon=True)
+        press.start()
+        time.sleep(0.1)
+        assert app._tail_cancel.is_set() and app._press_waiting
+        release = threading.Thread(target=app._on_dictation_stop, daemon=True)
+        release.start()
+        release.join(timeout=5)
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert not release.is_alive() and not press.is_alive()
+        assert not app._recording and not app.capture.open
+        assert not app._press_waiting
+        # The next press starts normally.
+        app._on_dictation_start()
+        assert app._recording and app.capture.open
+        _release(app)
+
+    def test_toggle_press_while_a_press_waits_cancels_it(self):
+        app = _make_app(None, _FakeTranscriber())
+        app._hotkey_mode = "toggle"
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()
+        press = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        press.start()
+        time.sleep(0.1)
+        stop = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        stop.start()  # the second toggle press
+        stop.join(timeout=5)
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert not stop.is_alive() and not press.is_alive()
+        assert not app._recording and not app.capture.open
+
+    @pytest.mark.parametrize("mode,events,records", [
+        ("hold", "P", True),
+        ("hold", "PR", False),
+        ("hold", "PRP", True),  # the key is down again: record
+        ("hold", "PRPR", False),
+        ("toggle", "P", True),
+        ("toggle", "PP", False),
+        ("toggle", "PPP", True),  # on, off, on
+    ])
+    def test_presses_and_releases_while_a_press_waits(self, mode, events, records):
+        """Hotkey events that land while a press waits for the last
+        dictation's capture to close: the outcome is what the keys say."""
+        app = _make_app(None, _FakeTranscriber())
+        app._hotkey_mode = mode
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()  # the last dictation's tail is closing
+        first = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        first.start()
+        deadline = time.monotonic() + 5
+        while not app._press_waiting and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert app._press_waiting
+        for event in events[1:]:
+            handler = (app._on_hotkey_pressed if event == "P"
+                       else app._on_hotkey_released)
+            t = threading.Thread(target=handler, daemon=True)
+            t.start()
+            t.join(timeout=5)
+            assert not t.is_alive()
+        app._capture_free.set()
+        first.join(timeout=5)
+        assert not first.is_alive()
+        assert app._recording is records and app.capture.open is records
+        assert not app._press_waiting
+        if records:
+            _release(app)
+
+    def test_the_watchdog_never_cancels_a_waiting_press(self):
+        app = _make_app(None, _FakeTranscriber())
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()
+        press = threading.Thread(target=app._on_dictation_start, daemon=True)
+        press.start()
+        deadline = time.monotonic() + 5
+        while not app._press_waiting and time.monotonic() < deadline:
+            time.sleep(0.01)
+        app._on_dictation_stop(tail=False)  # a late watchdog
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert app._recording and app.capture.open
+        _release(app)
+
+    def test_capture_failure_still_ends_the_dictation(self):
+        app = _tail_app(0.0)
+
+        def boom():
+            raise RuntimeError("stream died")
+
+        app.capture.stop = boom
+        with pytest.raises(RuntimeError):
+            app._on_dictation_stop()
+        assert not app._processing
+        assert app._capture_free.is_set()
 
 
 class TestBatchAudioLogLine:

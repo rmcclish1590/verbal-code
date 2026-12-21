@@ -101,3 +101,32 @@ What the baseline shows:
   recording, with or without the trim. The engines get audio that stops
   right at the word, short of the last capture block. MCC-247's tail and
   MCC-249's padding both act on this.
+
+## MCC-247: recording continues after the release
+
+The app keeps the microphone open for `audio.release_tail_ms` (300 ms) after
+the release. On this machine (Mint 27, PipeWire through ALSA), each 1024-sample
+block reaches the app 105 ms after its first sample was captured. That is the
+same with `latency="low"` and `"high"`, so the stream's latency setting is left
+alone. The tail covers that 105 ms and leaves about 200 ms for a release made
+while the last word is still being spoken. In this set, the tail is what the
+microphone heard after the release: the rest of the word for (b), then room
+noise. `last-words-mcc247.json` holds the raw data.
+
+| Engine | Variant | Baseline last word | With the tail | Last 3: baseline → tail |
+|---|---|---|---|---|
+| transcribe_cpp | (a) | 35/41 (85%) | 36/41 (88%) | 83% → 85% |
+| transcribe_cpp | **(b)** | 27/41 (66%) | **36/41 (88%)** | 61% → 85% |
+| transcribe_cpp | (c) | 6/41 (15%) | 6/41 (15%) | 12% → 12% |
+| parakeet | (a) | 34/41 (83%) | 34/41 (83%) | 78% → 80% |
+| parakeet | **(b)** | 28/41 (68%) | **34/41 (83%)** | 63% → 80% |
+| parakeet | (c) | 5/41 (12%) | 5/41 (12%) | 10% → 10% |
+| whisper | (a) | 36/41 (88%) | 35/41 (85%) | 83% → 80% |
+| whisper | **(b)** | 25/41 (61%) | **35/41 (85%)** | 56% → 80% |
+| whisper | (c) | 4/41 (10%) | 4/41 (10%) | 7% → 7% |
+
+The full recordings score as before. A release 100 ms early now does as well
+as a release at the end of the word. The tail doesn't help (c): the trim still
+deletes quiet endings (MCC-248). The 12–17% that (a) loses against the full
+recording also remains. The tail adds room noise after the word, but the trim
+cuts the audio back to 150 ms past the last frame above -40 dBFS.

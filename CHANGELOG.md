@@ -451,6 +451,18 @@ below as MCC-NN).
 
 ### Fixed
 
+- The last word of a dictation is no longer clipped when the hotkey is
+  released while it's still being spoken
+  ([MCC-247](https://linear.app/mcclish-products/issue/MCC-247)). The
+  microphone keeps recording for `audio.release_tail_ms` (default 300 ms,
+  `0` turns it off) after the release. That also catches the capture block
+  in progress and the ~100 ms of audio still on its way from the
+  microphone. The tray shows "processing" at the release, and a new press
+  during the tail ends it early without losing either dictation's audio.
+  **Every dictation's latency grows by the tail, 300 ms by default.** On the
+  last-words set, a release 100 ms early now keeps the last word in 83–88%
+  of the recordings, up from 61–68%.
+
 - Saying "comma" typed three commas (`code base,,, run a test`), and "period"
   at the end of a sentence typed `,..`, on engines that punctuate on their own,
   most of all Parakeet on the GPU (`transcribe_cpp`): the engine writes marks

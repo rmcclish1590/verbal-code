@@ -62,6 +62,18 @@ def speech_bounds(
     return start, end
 
 
+#: audio.release_tail_ms when the config doesn't set it (MCC-247).
+DEFAULT_RELEASE_TAIL_MS = 300
+
+
+def release_tail_seconds(config: dict) -> float:
+    """How long the microphone keeps recording after the hotkey is
+    released (``audio.release_tail_ms``); 0 for none."""
+    value = (config.get("audio") or {}).get("release_tail_ms",
+                                             DEFAULT_RELEASE_TAIL_MS)
+    return float(value or 0) / 1000.0
+
+
 #: How much of the end of a recording ``tail_level_dbfs`` measures (MCC-246).
 TAIL_LEVEL_MS = 300
 
