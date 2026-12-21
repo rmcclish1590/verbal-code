@@ -12,6 +12,19 @@ below as MCC-NN).
 
 ### Added
 
+- A "last words" test set and score for cut-off dictation endings
+  ([MCC-246](https://linear.app/mcclish-products/issue/MCC-246)).
+  `scripts/last_words.py` cuts the personal set's recordings the way a
+  hotkey release does, runs them through the app's capture and silence-trim
+  model, and reports how often each engine still types the last word, and
+  the last three. The baseline is in `docs/last-words.md`. Releasing 100 ms
+  early loses the last word in 32–39% of recordings. When the last two
+  words are quiet (-45 dBFS), the silence trim deletes them in 85–90%.
+- Each batch dictation logs one `Batch audio:` line: how much silence was
+  trimmed from the start and from the end, and how loud the last 300 ms
+  were (MCC-246). It holds durations and a level, never text, and replaces
+  the `Trimmed silence: A -> B` line.
+
 - Gate 1 measurements for the transcribe_cpp engine
   ([MCC-243](https://linear.app/mcclish-products/issue/MCC-243)):
   `docs/phase-1-results.md`, made with the new `scripts/gate1_app.py`. That

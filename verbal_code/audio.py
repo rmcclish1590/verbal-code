@@ -1,6 +1,7 @@
 import logging
 import threading
 import wave
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -29,22 +30,94 @@ def trim_silence(
     array when no frame crosses the threshold, and the input unchanged when it
     is shorter than one frame.
     """
+    start, end = speech_bounds(audio, sample_rate, threshold_db, frame_ms,
+                               padding_ms)
+    return audio[start:end]
+
+
+def speech_bounds(
+    audio: np.ndarray,
+    sample_rate: int,
+    threshold_db: float = -40.0,
+    frame_ms: int = 30,
+    padding_ms: int = 150,
+) -> tuple[int, int]:
+    """The ``[start, end)`` sample range ``trim_silence`` keeps; ``(0, 0)``
+    when nothing crosses the threshold."""
     frame_len = max(1, int(sample_rate * frame_ms / 1000))
     n_frames = len(audio) // frame_len
     if n_frames == 0:
-        return audio
+        return 0, len(audio)
 
     frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len)
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
     threshold = 10.0 ** (threshold_db / 20.0)
     voiced = np.flatnonzero(rms > threshold)
     if voiced.size == 0:
-        return audio[:0]
+        return 0, 0
 
     padding = int(sample_rate * padding_ms / 1000)
     start = max(0, int(voiced[0]) * frame_len - padding)
     end = min(len(audio), (int(voiced[-1]) + 1) * frame_len + padding)
-    return audio[start:end]
+    return start, end
+
+
+#: How much of the end of a recording ``tail_level_dbfs`` measures (MCC-246).
+TAIL_LEVEL_MS = 300
+
+
+def tail_level_dbfs(audio: np.ndarray, sample_rate: int,
+                    window_ms: int = TAIL_LEVEL_MS) -> float:
+    """RMS level of the last ``window_ms`` of ``audio`` in dBFS; ``-inf``
+    for digital silence or empty audio."""
+    n = max(1, int(sample_rate * window_ms / 1000))
+    tail = np.asarray(audio[-n:], dtype=np.float64)
+    if tail.size == 0:
+        return float("-inf")
+    rms = float(np.sqrt(np.mean(tail**2)))
+    return 20.0 * np.log10(rms) if rms > 0 else float("-inf")
+
+
+@dataclass(frozen=True)
+class BatchAudio:
+    """The audio a batch engine gets, and what the trim took (MCC-246)."""
+
+    audio: np.ndarray
+    trimmed_start_s: float
+    trimmed_end_s: float
+    tail_dbfs: float  # the last TAIL_LEVEL_MS before trimming
+
+    @property
+    def silent(self) -> bool:
+        return len(self.audio) == 0
+
+    def log_line(self) -> str:
+        """One log line of levels and durations, never content."""
+        level = ("-inf" if self.tail_dbfs == float("-inf")
+                 else f"{self.tail_dbfs:.1f}")
+        return (f"Batch audio: trimmed {self.trimmed_start_s:.2f}s from the "
+                f"start, {self.trimmed_end_s:.2f}s from the end; last "
+                f"{TAIL_LEVEL_MS} ms at {level} dBFS")
+
+
+def prepare_batch_audio(
+    audio: np.ndarray,
+    sample_rate: int,
+    trim: bool = True,
+    threshold_db: float = -40.0,
+) -> BatchAudio:
+    """What the app hands a batch engine: ``audio`` with leading and
+    trailing silence trimmed (when ``trim``), plus how much was removed from
+    each end and how loud the end of the recording was. The app and the
+    last-words benchmark (``scripts/last_words.py``) both go through here."""
+    tail_db = tail_level_dbfs(audio, sample_rate)
+    if not trim or len(audio) == 0:
+        return BatchAudio(audio, 0.0, 0.0, tail_db)
+    start, end = speech_bounds(audio, sample_rate, threshold_db=threshold_db)
+    if end <= start:
+        return BatchAudio(audio[:0], 0.0, len(audio) / sample_rate, tail_db)
+    return BatchAudio(audio[start:end], start / sample_rate,
+                      (len(audio) - end) / sample_rate, tail_db)
 
 
 def split_at_quiet_points(

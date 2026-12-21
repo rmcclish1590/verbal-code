@@ -1,6 +1,12 @@
 import numpy as np
+import pytest
 
-from verbal_code.audio import split_at_quiet_points, trim_silence
+from verbal_code.audio import (
+    prepare_batch_audio,
+    speech_bounds,
+    split_at_quiet_points,
+    trim_silence,
+)
 
 SAMPLE_RATE = 16000
 
@@ -155,3 +161,51 @@ class TestSingleBufferCapture:
         thread.join(timeout=3.0)
         assert not thread.is_alive()
         assert result and result[0] is not None and result[0][0] == 7
+
+
+class TestPrepareBatchAudio:
+    """What the app hands a batch engine, and its log line (MCC-246)."""
+
+    def test_reports_what_each_end_lost(self):
+        audio = np.concatenate([_silence(1.0), _tone(0.5), _silence(2.0)])
+        batch = prepare_batch_audio(audio, SAMPLE_RATE)
+        start, end = speech_bounds(audio, SAMPLE_RATE)
+        assert np.array_equal(batch.audio, audio[start:end])
+        assert batch.trimmed_start_s == pytest.approx(start / SAMPLE_RATE)
+        assert batch.trimmed_end_s == pytest.approx((len(audio) - end) / SAMPLE_RATE)
+        # 1 s of silence minus the 150 ms padding, give or take a frame.
+        assert 0.8 < batch.trimmed_start_s < 0.9
+        assert 1.8 < batch.trimmed_end_s < 1.9
+
+    def test_tail_level_is_the_last_300_ms_before_trimming(self):
+        # Speech ends 0.2 s before the recording does: the window holds
+        # 100 ms of the tone (RMS -9 dBFS) and 200 ms of near silence.
+        audio = np.concatenate([_tone(1.0), np.zeros(int(0.2 * SAMPLE_RATE),
+                                                     np.float32)])
+        batch = prepare_batch_audio(audio, SAMPLE_RATE)
+        expected = 20 * np.log10(0.5 / np.sqrt(2) * np.sqrt(1 / 3))
+        assert batch.tail_dbfs == pytest.approx(expected, abs=0.1)
+
+    def test_trim_disabled_keeps_everything(self):
+        audio = np.concatenate([_silence(1.0), _tone(0.5), _silence(1.0)])
+        batch = prepare_batch_audio(audio, SAMPLE_RATE, trim=False)
+        assert batch.audio is audio
+        assert (batch.trimmed_start_s, batch.trimmed_end_s) == (0.0, 0.0)
+
+    def test_silence_is_empty_and_counts_as_trimmed_from_the_end(self):
+        batch = prepare_batch_audio(_silence(2.0), SAMPLE_RATE)
+        assert batch.silent
+        assert batch.trimmed_end_s == pytest.approx(2.0)
+
+    def test_log_line_has_levels_and_durations_only(self):
+        audio = np.concatenate([_silence(1.0), _tone(0.5), _silence(1.0)])
+        line = prepare_batch_audio(audio, SAMPLE_RATE).log_line()
+        assert line.startswith("Batch audio: trimmed 0.")
+        assert "s from the start, " in line
+        assert "s from the end; last 300 ms at -" in line
+        assert line.endswith(" dBFS")
+
+    def test_digital_silence_logs_minus_infinity(self):
+        batch = prepare_batch_audio(np.zeros(SAMPLE_RATE, np.float32), SAMPLE_RATE)
+        assert batch.tail_dbfs == float("-inf")
+        assert batch.log_line().endswith("last 300 ms at -inf dBFS")

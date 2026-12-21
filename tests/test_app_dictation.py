@@ -314,6 +314,53 @@ class TestMaxRecordingDuration:
         assert not timer.is_alive()
 
 
+class TestBatchAudioLogLine:
+    """MCC-246: one line per batch dictation says what the trim took from
+    each end and how loud the end was; never any text."""
+
+    @staticmethod
+    def _lines(caplog):
+        return [r.message for r in caplog.records
+                if r.message.startswith("Batch audio:")]
+
+    def test_one_line_per_batch_dictation(self, caplog):
+        quiet = np.zeros(8000, dtype=np.float32)
+        audio = np.concatenate([quiet, _speech(), quiet, quiet])
+        app = _make_app(audio, _FakeTranscriber(text="my secret password"))
+        with caplog.at_level("INFO", logger="verbal_code"):
+            app._on_dictation_stop()
+        (line,) = self._lines(caplog)
+        # 0.5 s of leading and 1.0 s of trailing silence, less the padding.
+        assert line.startswith("Batch audio: trimmed 0.33s from the start, "
+                               "0.85s from the end; last 300 ms at -inf dBFS")
+        assert not any("secret" in r.message for r in caplog.records)
+
+    def test_logged_when_nothing_is_trimmed(self, caplog):
+        app = _make_app(_speech(), _FakeTranscriber(text="ok"))
+        app._trim_silence_enabled = False
+        with caplog.at_level("INFO", logger="verbal_code"):
+            app._on_dictation_stop()
+        (line,) = self._lines(caplog)
+        assert line.startswith("Batch audio: trimmed 0.00s from the start, "
+                               "0.00s from the end; last 300 ms at -9.0 dBFS")
+
+    def test_logged_before_a_no_speech_skip(self, caplog):
+        app = _make_app(np.zeros(16000, dtype=np.float32), _FakeTranscriber())
+        with caplog.at_level("INFO", logger="verbal_code"):
+            app._on_dictation_stop()
+        (line,) = self._lines(caplog)
+        assert "1.00s from the end" in line
+        assert app.transcriber.batch_calls == 0
+
+    def test_live_dictation_logs_no_batch_line(self, caplog):
+        transcriber = _FakeTranscriber(tail="last words")
+        transcriber.supports_live_streaming = True
+        app = _make_app(_speech(), transcriber, live=True)
+        with caplog.at_level("INFO", logger="verbal_code"):
+            app._on_dictation_stop()
+        assert self._lines(caplog) == []
+
+
 class TestTranscriptLogging:
     """MCC-38: transcript content must stay out of the logs by default."""
 
