@@ -99,8 +99,8 @@ What the baseline shows:
   trim. The capture block in progress (up to 64 ms) is lost on top of that.
 - **Even a release exactly at the end loses 12–17%** against the full
   recording, with or without the trim. The engines get audio that stops
-  right at the word, short of the last capture block. MCC-247's tail and
-  MCC-249's padding both act on this.
+  right at the word, short of the last capture block. MCC-247's tail acts
+  on this. MCC-249 found that padding does not (see its section).
 
 ## MCC-247: recording continues after the release
 
@@ -203,3 +203,36 @@ quiet ending, so it is unchanged:
 | default (kept) | 35/41 | 36/41 | 2.9% | 3.7% |
 | threshold 0.35, 600 ms padding | 34/41 | 35/41 | 3.0% | 3.9% |
 | off | 35/41 | 36/41 | 2.9% | 3.7% |
+
+## MCC-249: trailing silence for the Parakeet engines: no change
+
+The hypothesis: Parakeet's transducer drops its last tokens when the audio
+stops right after the last word, as sherpa did before it got 1.5 s of
+padding. Measured on variant (a) with 0, 0.25, 0.5, 1.0 and 1.5 s of digital
+silence appended to what the engine gets (`score --pad`). The first run has
+MCC-247's tail and MCC-248's trim (`last-words-mcc249-pad.json`). The second
+turns the tail off, so the audio ends right at the cut
+(`--set audio.release_tail_ms=0`, `last-words-mcc249-pad-notail.json`).
+
+| Engine | Audio before the padding | 0 s | 0.25 s | 0.5 s | 1.0 s | 1.5 s |
+|---|---|---|---|---|---|---|
+| transcribe_cpp | (a), with tail and trim | **36/41** | 35/41 | 35/41 | 33/41 | 34/41 |
+| transcribe_cpp | (a), audio ends at the cut | 35/41 | 35/41 | 36/41 | 36/41 | 35/41 |
+| transcribe_cpp | (b), audio ends 100 ms early | 27/41 | 28/41 | 29/41 | 29/41 | 29/41 |
+| parakeet | (a), with tail and trim | 34/41 | 34/41 | 34/41 | 34/41 | 34/41 |
+| parakeet | (a), audio ends at the cut | 34/41 | 34/41 | 34/41 | 35/41 | 34/41 |
+| parakeet | (b), audio ends 100 ms early | 28/41 | 28/41 | 27/41 | 28/41 | 28/41 |
+
+The full recordings score 40–41/41 at every padding. Padding moves recall by
+at most two recordings, in both directions, and with the tail and trim it
+makes transcribe_cpp slightly worse. Neither Parakeet engine drops its last
+tokens when the audio ends abruptly, so **no padding ships**. The latency,
+VRAM and unit-test criteria don't apply.
+
+The 5–7 recordings that (a) still loses are nearly the same on every engine,
+at every padding, with or without the tail: 09, 18, 22, 24 and 27. Four of
+them end in a weak final consonant ("first" twice, "work", "March"); 22 ends
+in "too". The set's "end of the last word" (the first 50 ms within 12 dB of
+the floor) most likely falls before the last weak sound, so (a) cuts it.
+That is a limit of the test set's cut, not a loss in the app: the same words
+are typed from the full recordings.
