@@ -24,6 +24,12 @@ below as MCC-NN).
   trimmed from the start and from the end, and how loud the last 300 ms
   were (MCC-246). It holds durations and a level, never text, and replaces
   the `Trimmed silence: A -> B` line.
+- Measured whether the Parakeet engines lose their last words when the
+  audio ends without trailing silence
+  ([MCC-249](https://linear.app/mcclish-products/issue/MCC-249)). They
+  don't: 0.25–1.5 s of appended silence changes last-word recall by at most
+  two recordings, in both directions. No padding was added; the table is in
+  `docs/last-words.md`.
 
 - Gate 1 measurements for the transcribe_cpp engine
   ([MCC-243](https://linear.app/mcclish-products/issue/MCC-243)):
