@@ -1359,7 +1359,7 @@ class VerbalCode:
             self.tray.set_state(self._TrayState.IDLE)
             return
 
-        audio = self._trim_batch_audio(audio, duration)
+        audio = self._trim_batch_audio(audio)
         if audio is None:
             return
 
@@ -1434,34 +1434,29 @@ class VerbalCode:
 
         return audio, duration
 
-    def _trim_batch_audio(self, audio: object, duration: float) -> object | None:
+    def _trim_batch_audio(self, audio: object) -> object | None:
         """Trim leading/trailing silence before batch transcription.
 
+        Logs one line per dictation with how much each end lost and how loud
+        the end of the recording was (MCC-246): levels and durations only.
         Returns None (and resets the tray) when the recording contains no
         audible speech at all, so callers can skip transcription entirely.
         """
-        if not self._trim_silence_enabled:
-            return audio
-
-        from verbal_code.audio import trim_silence
+        from verbal_code.audio import prepare_batch_audio
 
         sample_rate = self.config.get("audio", {}).get("sample_rate", 16000)
-        trimmed = trim_silence(
+        batch = prepare_batch_audio(
             audio,  # type: ignore[arg-type]
             sample_rate,
+            trim=self._trim_silence_enabled,
             threshold_db=self._trim_threshold_db,
         )
-        if len(trimmed) == 0:
+        logger.info("%s", batch.log_line())
+        if batch.silent:
             logger.info("No speech detected (recording below silence threshold)")
             self.tray.set_state(self._TrayState.IDLE)
             return None
-
-        trimmed_duration = len(trimmed) / sample_rate
-        if trimmed_duration < duration:
-            logger.info(
-                "Trimmed silence: %.2fs -> %.2fs", duration, trimmed_duration
-            )
-        return trimmed
+        return batch.audio
 
     def _run_transcription(self, audio: object) -> str | None:
         """Run batch transcription; return the processed text or None on failure."""

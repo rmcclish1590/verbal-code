@@ -832,7 +832,8 @@ See the **Logging** section below for setup, the latency log, and the
 ### What gets logged
 
 Verbal Code logs startup, model loads and switches, and each dictation cycle:
-start, stop, audio length, silence trimming, the number of characters
+start, stop, audio length, silence trimming (the `Batch audio:` line below),
+the number of characters
 transcribed, and whether injection succeeded. Every completed dictation also
 logs its **end-to-end latency**: the time from releasing the hotkey (the
 second press in toggle mode) to the text being on screen, as one line:
@@ -856,6 +857,21 @@ cycle that is skipped (audio too short, no speech) or fails to transcribe or
 inject logs no latency line. A dictation that had to reload a released model
 (see idle release under [STT Engine](#stt-engine)) ends with ` model_reload=1`,
 for example `dictation_latency_ms=1840 model_reload=1`.
+
+Every batch dictation (any engine without live streaming) also logs one line
+before transcription. It says how much silence the trim removed from each
+end of the recording, and how loud the last 300 ms were before trimming
+(MCC-246):
+
+```
+2026-12-21 16:02:11,870 [INFO] verbal_code: Batch audio: trimmed 0.42s from the start, 1.10s from the end; last 300 ms at -52.3 dBFS
+```
+
+A dictation whose last words go missing shows up here. If a lot was trimmed
+from the end and the last 300 ms are close to `vad.trim_threshold_db`, the
+end of what you said was probably quiet enough to count as silence. The
+line holds durations and a level, never text. A digital silence reads
+`-inf dBFS`, and with `trim_silence: false` both trims read `0.00s`.
 
 Startup, every model load and unload, and every idle release also log one
 memory line. It gives the engine, model and device, then host PSS, RSS and
@@ -1196,6 +1212,23 @@ which raw WER counts as a missing word. The typed text is the same either
 way. Both engines got the code prompts wrong most often (5–6 of 12). The two
 Vulkan engines measured on the same recordings are in
 [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md).
+
+### Last-word recall
+
+`scripts/last_words.py` (MCC-246) measures whether the end of a dictation
+reaches the text. It cuts the personal set's recordings the way a release
+does: exactly at the end of the last word, 100 ms before it, or with the last
+two words spoken quietly. It runs them through the app's own capture and
+silence-trim model, then reports how often each engine still types the last
+word, and the last three.
+
+```bash
+$VENV/python scripts/last_words.py build    # once: find the word boundaries
+$VENV/python scripts/last_words.py score    # transcribe_cpp, parakeet, whisper
+```
+
+The method, the baseline and each fix's numbers are in
+[docs/last-words.md](docs/last-words.md).
 
 ## Requirements
 
