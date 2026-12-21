@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from typing import TextIO
 
 import yaml
@@ -700,6 +701,18 @@ def _is_ydotoold_missing(exc: BaseException) -> bool:
 
     return isinstance(exc, InjectionError) and str(exc) == YDOTOOLD_HINT
 
+@dataclass
+class _Stopped:
+    """A dictation whose capture has stopped (MCC-247)."""
+
+    audio: object
+    duration: float  # seconds of audio, the release tail included
+    tail_s: float  # how much of it was recorded after the release
+    live_tail: str = ""  # live engines: the text the flush returned
+    stream_failure: Exception | None = None  # the stream thread failed
+    finalize_failure: Exception | None = None  # stream_finalize raised
+
+
 class VerbalCode:
     """Top-level application object that wires together all subsystems.
 
@@ -1348,38 +1361,30 @@ class VerbalCode:
         if not self._end_recording():
             return
         try:
-            audio, duration, tail_s = self._stop_capture(
-                self._release_tail_s if tail else 0.0)
-            # A tap is judged without the tail, which must not turn it into
-            # a dictation (MCC-247).
-            self._process_dictation(audio, max(0.0, duration - tail_s),
-                                    released_at)
+            stopped = self._stop_capture(self._release_tail_s if tail else 0.0)
+            self._process_dictation(stopped, released_at)
         finally:
             with self._dictation_lock:
                 self._processing = False
         self._schedule_gpu_retry()
         self._arm_idle_timer()
 
-    def _process_dictation(
-        self, audio: object, duration: float, released_at: float
-    ) -> None:
+    def _process_dictation(self, stopped: _Stopped, released_at: float) -> None:
         """Transcribe and inject a stopped recording (batch or live tail)."""
-        # A reload started at the hotkey press must finish before the live
-        # stream can drain (and before batch transcription).
-        self._wait_for_model()
-        self._join_stream_thread()
-
         if self._live_injection:
-            if self._finish_live_dictation():
+            if self._finish_live_dictation(stopped):
                 self._log_dictation_latency(released_at)
             return
 
-        if duration < self.MIN_AUDIO_SECONDS:
-            logger.info("Audio too short (%.2fs), skipping transcription", duration)
+        # A tap is judged without the release tail, which must not turn it
+        # into a dictation (MCC-247).
+        spoken = max(0.0, stopped.duration - stopped.tail_s)
+        if spoken < self.MIN_AUDIO_SECONDS:
+            logger.info("Audio too short (%.2fs), skipping transcription", spoken)
             self.tray.set_state(self._TrayState.IDLE)
             return
 
-        audio = self._trim_batch_audio(audio)
+        audio = self._trim_batch_audio(stopped.audio)
         if audio is None:
             return
 
@@ -1408,26 +1413,41 @@ class VerbalCode:
             logger.warning("Streaming thread did not stop within timeout")
         self._stream_thread = None
 
-    def _finish_live_dictation(self) -> bool:
-        """Flush and inject the stream tail; everything else already landed live.
+    def _end_live_stream(self, stopped: _Stopped) -> None:
+        """Live engines, before the capture is handed to the next dictation:
+        drain this dictation's stream thread and flush the engine's last
+        text into ``stopped``. A press during the release tail resets the
+        transcriber and starts a new stream thread, so both must be done
+        with this dictation first (MCC-247)."""
+        # A reload started at the hotkey press must finish before the live
+        # stream can drain.
+        self._wait_for_model()
+        self._join_stream_thread()
+        if self._stream_failure is not None:
+            stopped.stream_failure, self._stream_failure = self._stream_failure, None
+            return
+        try:
+            stopped.live_tail = self.transcriber.stream_finalize()
+        except Exception as exc:  # noqa: BLE001 — reported by the caller
+            stopped.finalize_failure = exc
+
+    def _finish_live_dictation(self, stopped: _Stopped) -> bool:
+        """Inject the stream tail; everything else already landed live.
 
         Returns True when the cycle completed (with or without a tail to
         inject), False on failure — the caller uses this for the latency log.
         """
-        if self._stream_failure is not None:
-            logger.error("Live transcription failed: %s", self._stream_failure)
-            self._stream_failure = None
+        if stopped.stream_failure is not None:
+            logger.error("Live transcription failed: %s", stopped.stream_failure)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify(APP_NAME, "Live transcription failed — check logs")
             return False
-        try:
-            tail = self.transcriber.stream_finalize()
-        except Exception as exc:
-            logger.error("Stream finalize failed: %s", exc)
+        if stopped.finalize_failure is not None:
+            logger.error("Stream finalize failed: %s", stopped.finalize_failure)
             self.tray.set_state(self._TrayState.ERROR)
             return False
-        if tail.strip():
-            text = self._postprocess(tail)
+        if stopped.live_tail.strip():
+            text = self._postprocess(stopped.live_tail)
             return self._inject_text(text)
         self.tray.set_state(self._TrayState.IDLE)
         return True
@@ -1452,11 +1472,11 @@ class VerbalCode:
             self.tray.set_state(self._TrayState.PROCESSING)
         return True
 
-    def _stop_capture(self, tail_s: float) -> tuple[object, float, float]:
-        """Record ``tail_s`` more (a new press cuts it short), then stop the
-        stream. Returns (audio, its duration, the tail actually recorded).
-        Runs outside _dictation_lock, so a press during the tail isn't
-        blocked behind it."""
+    def _stop_capture(self, tail_s: float) -> _Stopped:
+        """Record ``tail_s`` more (a new press cuts it short), stop the
+        stream and, for a live engine, finish its stream. Only then is the
+        capture free for the next dictation. Runs outside _dictation_lock,
+        so a press during the tail isn't blocked behind it."""
         waited = 0.0
         try:
             if tail_s > 0:
@@ -1464,16 +1484,18 @@ class VerbalCode:
                 self._tail_cancel.wait(tail_s)
                 waited = time.monotonic() - t0
             audio = self.capture.stop()
+            sample_rate = self.config.get("audio", {}).get("sample_rate", 16000)
+            stopped = _Stopped(audio, len(audio) / sample_rate, waited)
+            if waited:
+                logger.info("Dictation stopped (%.2fs of audio, %.0f ms after "
+                            "the release)", stopped.duration, waited * 1000)
+            else:
+                logger.info("Dictation stopped (%.2fs of audio)", stopped.duration)
+            if self._live_injection:
+                self._end_live_stream(stopped)
         finally:
             self._capture_free.set()
-        sample_rate = self.config.get("audio", {}).get("sample_rate", 16000)
-        duration = len(audio) / sample_rate
-        if waited:
-            logger.info("Dictation stopped (%.2fs of audio, %.0f ms after "
-                        "the release)", duration, waited * 1000)
-        else:
-            logger.info("Dictation stopped (%.2fs of audio)", duration)
-        return audio, duration, waited
+        return stopped
 
     def _end_release_tail(self) -> None:
         """Called under _dictation_lock at a press: if the last dictation's

@@ -454,6 +454,71 @@ class TestReleaseTail:
         assert len(app.transcriber.audio) == 2
         assert app._capture_free.is_set()
 
+    def test_live_press_during_the_tail_finishes_the_first_stream_first(self):
+        """A live engine: the first dictation's stream thread is drained
+        and its last text flushed before the next press resets the engine
+        or opens the microphone again."""
+        events = []
+
+        class _LiveMic(_Mic):
+            def __init__(self):
+                super().__init__(_speech())
+                self.open = False
+
+            def start(self):
+                events.append("capture start")
+                super().start()
+
+            def stop(self):
+                events.append("capture stop")
+                return super().stop()
+
+        class _Live(_FakeTranscriber):
+            supports_live_streaming = True
+
+            def transcribe_stream(self, chunk):
+                return iter(())
+
+            def stream_finalize(self):
+                events.append("finalize")
+                return "first tail" if events.count("finalize") == 1 else ""
+
+            def reset(self):
+                events.append("reset")
+
+        app = _make_app(None, _Live(), live=True)
+        app.capture = _LiveMic()
+        app._release_tail_s = 1.0
+        app._recording = False
+        app._on_dictation_start()
+        first_thread = app._stream_thread
+        assert first_thread is not None
+        events.clear()
+
+        first = threading.Thread(target=_release, args=(app,), daemon=True)
+        first.start()
+        time.sleep(0.2)
+        app._on_dictation_start()  # mid-tail
+        second_thread = app._stream_thread
+        try:
+            first.join(timeout=10)
+            assert not first.is_alive()
+            assert events[:4] == ["capture stop", "finalize", "reset",
+                                  "capture start"]
+            assert not first_thread.is_alive()
+            assert second_thread is not first_thread and second_thread.is_alive()
+            assert app.injector.injected == ["First tail "]
+            # The second dictation still streams, then ends normally.
+            second = threading.Thread(target=_release, args=(app,), daemon=True)
+            second.start()
+            second.join(timeout=10)
+            assert not second.is_alive()
+            assert not second_thread.is_alive()
+        finally:  # a failure mustn't leave a dictation running
+            app._stream_stop.set()
+            if app._max_record_timer is not None:
+                app._max_record_timer.cancel()
+
     def test_capture_failure_still_ends_the_dictation(self):
         app = _tail_app(0.0)
 
