@@ -39,6 +39,14 @@ class TestContentWords:
         assert lw.content_words("are you coming question mark") == [
             "are", "you", "coming"]
 
+    def test_reads_addresses_as_spoken(self):
+        assert lw.content_words("support@example.org, period.") == \
+            lw.content_words("support at example dot org period")
+        assert lw.content_words("www.example.com/pricing") == [
+            "www", "dot", "example", "dot", "com", "slash", "pricing"]
+        # A sentence's own period isn't a "dot".
+        assert lw.content_words("Run it. Then stop.") == ["run", "it", "then", "stop"]
+
     def test_spells_numbers(self):
         assert lw.content_words("after 30 seconds.") == ["after", "thirty", "seconds"]
 
@@ -190,7 +198,8 @@ class TestCaptured:
                        _noise(1.0, seed=4))
         config = {"audio": {}, "vad": {"trim_silence": True}}
         out = lw.engine_audio(r, config)
-        assert 1.0 < len(out) / SR < 1.4
+        # From 150 ms before the tone to the 1 s hangover after it.
+        assert 2.0 < len(out) / SR < 2.3
         padded = lw.engine_audio(r, config, pad_s=0.5)
         assert len(padded) == len(out) + SR // 2
         assert not padded[len(out):].any()

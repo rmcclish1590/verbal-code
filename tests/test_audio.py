@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from verbal_code.audio import (
+    end_threshold_db,
     prepare_batch_audio,
     speech_bounds,
     split_at_quiet_points,
@@ -32,10 +33,11 @@ class TestTrimSilence:
         assert np.max(np.abs(trimmed)) == np.max(np.abs(audio))
 
     def test_keeps_padding_around_speech(self):
-        audio = np.concatenate([_silence(1.0), _tone(0.5), _silence(1.0)])
-        trimmed = trim_silence(audio, SAMPLE_RATE, padding_ms=150)
-        # 0.5s of tone + up to 150ms padding each side (+ frame rounding).
-        assert len(trimmed) <= int(SAMPLE_RATE * (0.5 + 2 * 0.15)) + 2 * 480
+        audio = np.concatenate([_silence(1.0), _tone(0.5), _silence(3.0)])
+        start, end = speech_bounds(audio, SAMPLE_RATE, padding_ms=150)
+        # 150 ms before the speech; the 1 s hangover after it (MCC-248).
+        assert abs(start - SAMPLE_RATE * 0.85) <= 480
+        assert abs(end - SAMPLE_RATE * 2.5) <= 480
 
     def test_all_speech_left_untouched(self):
         audio = _tone(1.0)
@@ -173,9 +175,10 @@ class TestPrepareBatchAudio:
         assert np.array_equal(batch.audio, audio[start:end])
         assert batch.trimmed_start_s == pytest.approx(start / SAMPLE_RATE)
         assert batch.trimmed_end_s == pytest.approx((len(audio) - end) / SAMPLE_RATE)
-        # 1 s of silence minus the 150 ms padding, give or take a frame.
+        # 1 s of silence minus the 150 ms padding, and 2 s minus the 1 s
+        # hangover (MCC-248), give or take a frame.
         assert 0.8 < batch.trimmed_start_s < 0.9
-        assert 1.8 < batch.trimmed_end_s < 1.9
+        assert 0.95 < batch.trimmed_end_s < 1.05
 
     def test_tail_level_is_the_last_300_ms_before_trimming(self):
         # Speech ends 0.2 s before the recording does: the window holds
@@ -209,3 +212,107 @@ class TestPrepareBatchAudio:
         batch = prepare_batch_audio(np.zeros(SAMPLE_RATE, np.float32), SAMPLE_RATE)
         assert batch.tail_dbfs == float("-inf")
         assert batch.log_line().endswith("last 300 ms at -inf dBFS")
+
+
+def _word(seconds: float, dbfs: float) -> np.ndarray:
+    t = np.arange(int(SAMPLE_RATE * seconds)) / SAMPLE_RATE
+    return (10 ** (dbfs / 20) * np.sqrt(2) * np.sin(2 * np.pi * 180 * t)).astype(
+        np.float32)
+
+
+def _room(seconds: float, dbfs: float = -66.0, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n = int(SAMPLE_RATE * seconds)
+    return (10 ** (dbfs / 20) * rng.standard_normal(n)).astype(np.float32)
+
+
+def _kept(audio: np.ndarray, **kw) -> tuple[float, float]:
+    start, end = speech_bounds(audio, SAMPLE_RATE, **kw)
+    return start / SAMPLE_RATE, end / SAMPLE_RATE
+
+
+class TestTrailingTrim:
+    """MCC-248: quiet last words survive the trailing trim."""
+
+    def test_threshold_below_the_end_minimum_never_drops_all_speech(self):
+        """vad.trim_threshold_db below END_THRESHOLD_MIN_DB (-75): frames
+        between the two still count, so the end search always finds one
+        (review of MCC-248: IndexError at -80 dB)."""
+        sr = 16000
+        rng = np.random.default_rng(0)
+        quiet = (rng.standard_normal(2 * sr) * 10 ** (-78 / 20)).astype(np.float32)
+        start, end = speech_bounds(quiet, sr, threshold_db=-80.0)
+        assert 0 <= start < end <= len(quiet)
+        assert end_threshold_db(np.array([-78.0, -77.0]), -80.0) == -80.0
+
+    def test_quiet_last_two_words_are_kept(self):
+        # The issue's case: a 2 s phrase at -20 dBFS, then two words at
+        # -42 and -44 dBFS that the old -40 dBFS trim deleted (4.0 -> 2.31 s).
+        audio = np.concatenate([_room(0.3), _word(2.0, -20), _room(0.25),
+                                _word(0.35, -42), _room(0.25), _word(0.35, -44),
+                                _room(0.5)])
+        _, end = _kept(audio)
+        assert end >= 3.5 - 0.03  # both words, through the last one's end
+
+    def test_fading_tail(self):
+        # The voice fades 6 dB per 0.2 s, from -25 to -55 dBFS.
+        fade = np.concatenate([_word(0.2, -25 - 6 * i) for i in range(6)])
+        audio = np.concatenate([_room(0.5), _word(1.0, -20), fade, _room(3.0)])
+        _, end = _kept(audio)
+        # Everything above the room's floor (-66) + 10 dB, i.e. to -55
+        # dBFS, plus the 500 ms padding.
+        assert end >= 0.5 + 1.0 + 1.2 + 0.5 - 0.03
+
+    def test_quiet_microphone(self):
+        # The whole dictation is quiet: peaks just over the threshold, the
+        # last word at -50 dBFS over a -70 dBFS room.
+        audio = np.concatenate([_room(0.5, -70), _word(1.0, -38),
+                                _room(0.2, -70), _word(0.4, -50),
+                                _room(2.0, -70)])
+        start, end = _kept(audio)
+        assert start == pytest.approx(0.35, abs=0.03)
+        assert end >= 2.1 + 0.5 - 0.03
+
+    def test_padding_after_the_last_voiced_frame_is_500_ms(self):
+        audio = np.concatenate([_room(0.5), _word(1.0, -20), _room(0.2),
+                                _word(1.0, -50), _room(3.0)])
+        _, end = _kept(audio)
+        assert end == pytest.approx(2.7 + 0.5, abs=0.03)
+
+    def test_short_recording_keeps_all_it_has(self):
+        audio = np.concatenate([_word(1.0, -20), _room(0.2)])
+        assert _kept(audio)[1] == pytest.approx(1.2)
+
+    def test_long_trailing_silence_is_still_cut(self):
+        # A held key: 10 s of room noise after the last word.
+        audio = np.concatenate([_room(0.5), _word(1.5, -20), _room(10.0)])
+        _, end = _kept(audio)
+        assert end == pytest.approx(2.0 + 1.0, abs=0.03)  # the 1 s hangover
+
+    def test_noisy_room_keeps_the_threshold(self):
+        # A -45 dBFS room: floor + 10 dB would be -35, louder than the
+        # -40 threshold, so the threshold stays in charge and the noise is
+        # cut after the hangover.
+        audio = np.concatenate([_room(0.5, -45), _word(1.0, -20),
+                                _room(5.0, -45)])
+        _, end = _kept(audio)
+        assert end == pytest.approx(1.5 + 1.0, abs=0.03)
+
+    def test_leading_trim_is_unchanged(self):
+        audio = np.concatenate([_room(1.0), _word(0.2, -45), _room(0.3),
+                                _word(1.0, -20), _room(1.0)])
+        # The quiet word before the speech is below -40 dBFS: still trimmed
+        # from the start, which keeps 150 ms before the first loud frame.
+        start, _ = _kept(audio)
+        assert start == pytest.approx(1.5 - 0.15, abs=0.03)
+
+    def test_no_speech_is_still_empty(self):
+        audio = np.concatenate([_room(1.0), _word(0.5, -45), _room(1.0)])
+        assert _kept(audio) == (0.0, 0.0)
+        assert prepare_batch_audio(audio, SAMPLE_RATE).silent
+
+    def test_threshold_still_decides_the_start(self):
+        audio = np.concatenate([_room(1.0), _word(0.5, -45), _word(1.0, -20),
+                                _room(2.0)])
+        assert _kept(audio, threshold_db=-50.0)[0] == pytest.approx(0.85, abs=0.03)
+        assert _kept(audio, threshold_db=-40.0)[0] == pytest.approx(1.35, abs=0.03)

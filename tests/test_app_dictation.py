@@ -693,14 +693,15 @@ class TestBatchAudioLogLine:
 
     def test_one_line_per_batch_dictation(self, caplog):
         quiet = np.zeros(8000, dtype=np.float32)
-        audio = np.concatenate([quiet, _speech(), quiet, quiet])
+        audio = np.concatenate([quiet, _speech(), quiet, quiet, quiet, quiet])
         app = _make_app(audio, _FakeTranscriber(text="my secret password"))
         with caplog.at_level("INFO", logger="verbal_code"):
             app._on_dictation_stop()
         (line,) = self._lines(caplog)
-        # 0.5 s of leading and 1.0 s of trailing silence, less the padding.
+        # 0.5 s of leading silence less the 150 ms padding; 2.0 s of trailing
+        # silence less the 1 s hangover (MCC-248).
         assert line.startswith("Batch audio: trimmed 0.33s from the start, "
-                               "0.85s from the end; last 300 ms at -inf dBFS")
+                               "1.00s from the end; last 300 ms at -inf dBFS")
         assert not any("secret" in r.message for r in caplog.records)
 
     def test_logged_when_nothing_is_trimmed(self, caplog):

@@ -701,9 +701,20 @@ Before batch transcription, leading and trailing silence is trimmed with a
 lightweight energy-based detector (no extra dependencies). Whisper additionally
 segments speech internally with faster-whisper's built-in Silero VAD; the trim
 mainly helps Vosk and Moonshine, which otherwise receive the raw capture. A
-recording with no audible speech at all skips transcription entirely. Raise the
+recording with no frame louder than `trim_threshold_db` skips transcription
+entirely, and the start is cut 150 ms before the first such frame. Raise the
 threshold towards `-30` in noisy environments, or lower it towards `-50` if
-quiet speech gets clipped.
+quiet speech at the start gets clipped.
+
+The end is trimmed more gently, because voices fade at the end of a sentence
+(MCC-248). The app measures the recording's own noise floor. It keeps 500 ms
+after the last frame that is 10 dB above that floor (never a stricter rule
+than `trim_threshold_db`), and always at least 1 s after the last frame above
+the threshold. In a quiet room, last words spoken at -45 dBFS are kept; the
+fixed -40 dBFS cut used to delete them. A key held over 10 s of silence is
+still cut to about a second past the speech. On the last-words set, quiet
+last words now reach the text in 78–85% of the recordings instead of 10–15%
+([docs/last-words.md](docs/last-words.md)).
 
 ### Dictionary
 

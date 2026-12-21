@@ -451,6 +451,17 @@ below as MCC-NN).
 
 ### Fixed
 
+- Quiet last words are no longer deleted by the silence trim
+  ([MCC-248](https://linear.app/mcclish-products/issue/MCC-248)). The end of
+  a recording was cut 150 ms after the last frame above the fixed
+  `vad.trim_threshold_db` (-40 dBFS), so words spoken more softly at the end
+  of a sentence never reached the engine. The end is now judged against the
+  recording's own noise floor: 500 ms after the last frame 10 dB above it,
+  and at least 1 s after the last frame above the threshold. The start and
+  the "no speech" check still use the threshold. On the last-words set,
+  quiet last words now reach the text in 78–85% of recordings instead of
+  10–15%. WER on the personal set is the same or better on every engine.
+
 - The last word of a dictation is no longer clipped when the hotkey is
   released while it's still being spoken
   ([MCC-247](https://linear.app/mcclish-products/issue/MCC-247)). The
