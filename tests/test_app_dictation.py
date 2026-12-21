@@ -613,6 +613,62 @@ class TestReleaseTail:
         assert not stop.is_alive() and not press.is_alive()
         assert not app._recording and not app.capture.open
 
+    @pytest.mark.parametrize("mode,events,records", [
+        ("hold", "P", True),
+        ("hold", "PR", False),
+        ("hold", "PRP", True),  # the key is down again: record
+        ("hold", "PRPR", False),
+        ("toggle", "P", True),
+        ("toggle", "PP", False),
+        ("toggle", "PPP", True),  # on, off, on
+    ])
+    def test_presses_and_releases_while_a_press_waits(self, mode, events, records):
+        """Hotkey events that land while a press waits for the last
+        dictation's capture to close: the outcome is what the keys say."""
+        app = _make_app(None, _FakeTranscriber())
+        app._hotkey_mode = mode
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()  # the last dictation's tail is closing
+        first = threading.Thread(target=app._on_hotkey_pressed, daemon=True)
+        first.start()
+        deadline = time.monotonic() + 5
+        while not app._press_waiting and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert app._press_waiting
+        for event in events[1:]:
+            handler = (app._on_hotkey_pressed if event == "P"
+                       else app._on_hotkey_released)
+            t = threading.Thread(target=handler, daemon=True)
+            t.start()
+            t.join(timeout=5)
+            assert not t.is_alive()
+        app._capture_free.set()
+        first.join(timeout=5)
+        assert not first.is_alive()
+        assert app._recording is records and app.capture.open is records
+        assert not app._press_waiting
+        if records:
+            _release(app)
+
+    def test_the_watchdog_never_cancels_a_waiting_press(self):
+        app = _make_app(None, _FakeTranscriber())
+        app.capture = _Mic(_speech())
+        app.capture.open = False
+        app._recording = False
+        app._capture_free.clear()
+        press = threading.Thread(target=app._on_dictation_start, daemon=True)
+        press.start()
+        deadline = time.monotonic() + 5
+        while not app._press_waiting and time.monotonic() < deadline:
+            time.sleep(0.01)
+        app._on_dictation_stop(tail=False)  # a late watchdog
+        app._capture_free.set()
+        press.join(timeout=5)
+        assert app._recording and app.capture.open
+        _release(app)
+
     def test_capture_failure_still_ends_the_dictation(self):
         app = _tail_app(0.0)
 
