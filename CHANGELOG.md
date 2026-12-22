@@ -12,6 +12,12 @@ below as MCC-NN).
 
 ### Added
 
+- `./update.sh` offers, once, to move an install that uses Whisper, Parakeet
+  on the CPU or sherpa to Parakeet on the GPU
+  ([MCC-255](https://linear.app/mcclish-products/issue/MCC-255)). It asks only
+  in a terminal and on a machine with a usable Vulkan GPU, checks the model
+  before changing anything, and keeps every other setting and comment. `verbal-code
+  --migrate-engine` asks again.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two
@@ -482,6 +488,8 @@ below as MCC-NN).
 
 ### Fixed
 
+- Switching to an engine your config had no section for no longer moves the
+  comments of the next section below the new one (MCC-255).
 - "hello new line" lost its line break in GTK editors and LibreOffice on Mint
   27, where `xdotool type` sends a line break as the Linefeed key, which they
   ignore. With `method: "auto"` a line break at the end is now the Return key

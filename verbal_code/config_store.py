@@ -14,8 +14,12 @@ import os
 import tempfile
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import CommentMark
+from ruamel.yaml.tokens import CommentToken
 
 logger = logging.getLogger("verbal_code")
 
@@ -27,7 +31,54 @@ _DEFAULT_MODE = 0o644
 def _make_yaml() -> YAML:
     yaml = YAML()  # round-trip mode: preserves comments, ordering, quoting
     yaml.default_flow_style = False
+    yaml.preserve_quotes = True
     return yaml
+
+
+def _split_comment(text: str, column: int) -> tuple[str, str]:
+    """A value's comment text, split into what belongs to it and to the
+    section it is in, and what introduces the next section: everything from
+    the first comment line indented less than ``column``, with the blank
+    lines before it (or the blank lines at the end)."""
+    lines = text.splitlines(keepends=True)
+    cut = next((i for i, line in enumerate(lines[1:], 1)
+                if line.strip() and len(line) - len(line.lstrip()) < column),
+               len(lines))
+    while cut > 1 and not lines[cut - 1].strip():
+        cut -= 1
+    return "".join(lines[:cut]), "".join(lines[cut:])
+
+
+def add_key(mapping: Any, key: str, value: Any) -> None:
+    """Append ``key: value`` (a scalar or a flat section) to ``mapping``, a
+    plain dict or a round-trip one. ruamel hangs the comments that introduce
+    the *next* section on this one's last value, so a plain append would put
+    the new key after them; here they stay in front of the section they
+    describe (MCC-255)."""
+    if not isinstance(mapping, CommentedMap) or not mapping:
+        mapping[key] = value
+        return
+    holder: Any = mapping
+    last: Any = next(reversed(mapping))
+    while isinstance(holder[last], (CommentedMap, CommentedSeq)) and holder[last]:
+        holder = holder[last]
+        last = (len(holder) - 1 if isinstance(holder, CommentedSeq)
+                else next(reversed(holder)))
+    target, leaf = mapping, key  # where the moved comment hangs now
+    if isinstance(value, dict) and value:
+        value = target = CommentedMap(value)
+        leaf = next(reversed(target))
+    mapping[key] = value
+    # ruamel keeps a map value's comment in slot 2, a list item's in slot 0.
+    slot = 0 if isinstance(holder, CommentedSeq) else 2
+    token = (holder.ca.items.get(last) or [None] * 4)[slot]
+    if token is None:
+        return
+    own, moved = _split_comment(token.value, mapping.lc.col or 0)
+    if moved:
+        token.value = own
+        target.ca.items[leaf] = [
+            None, None, CommentToken("\n" + moved, CommentMark(0), None), None]
 
 
 def update_config(path: str, mutate: Callable[[dict], None]) -> None:

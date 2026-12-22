@@ -199,6 +199,8 @@ source_commit() {
 # marker lines are left out, as on installs that predate GPU support.
 # repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220).
 write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
+    local engine_move
+    engine_move=$(read_stamp engine_move)
     mkdir -p "$VC_DATA_DIR"
     {
         printf 'version=%s\ncommit=%s\ninstalled=%s\n' "$1" "$2" "$(date -Is)"
@@ -221,6 +223,10 @@ write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
         # The Mesa version the shaders were last warmed with (MCC-238).
         if [ -n "${MESA_VERSION:-}" ]; then
             printf 'mesa_version=%s\n' "$MESA_VERSION"
+        fi
+        # The answer to the engine move offer (MCC-255), from the old stamp.
+        if [ -n "$engine_move" ]; then
+            printf 'engine_move=%s\n' "$engine_move"
         fi
     } > "$STAMP_FILE.new"
     mv -f "$STAMP_FILE.new" "$STAMP_FILE"
@@ -677,6 +683,17 @@ record_vulkan_device() {
         mv -f "$STAMP_FILE.new" "$STAMP_FILE"
         ok "Vulkan device recorded: $VULKAN_DEVICE"
     fi
+}
+
+# Offers an install on Whisper, Parakeet on the CPU or sherpa the move to
+# Parakeet on the GPU, once (MCC-255). Runs after the update is complete, so
+# neither a no, a failed download nor Ctrl-C can undo it: the trap keeps
+# this shell alive while the child gets the signal. Never fatal.
+offer_engine_move() {
+    trap ':' INT
+    (cd / && "$PYTHON" -m verbal_code.engine_move --update \
+        --config "$CONFIG_DIR/config.yaml") || true
+    trap 'exit 130' INT
 }
 
 # What ensure_transcribe_cpp would do, for update.sh --dry-run.
