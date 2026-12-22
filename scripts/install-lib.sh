@@ -48,14 +48,10 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   $CONFIG_DIR   config.yaml (incl. saved hotkeys, MCC-32, and the selected
 #                 model, MCC-33), dictionary.json, a log kept there
 #   a custom dictionary.path or logging.file set in config.yaml
-#   $CACHE_DIR    sherpa-onnx and vosk models, transcribe.cpp GGUF models
+#   $CACHE_DIR    sherpa-onnx models, transcribe.cpp GGUF models
 #                 (gguf/, MCC-230), tray icons
 #   $HF_HUB_DIR   whisper and parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
-
-# Optional extras (pyproject.toml [project.optional-dependencies]) and the
-# distribution that marks each one as installed.
-declare -A EXTRA_PACKAGES=([vosk]=vosk)
 
 # ── The one supported release (MCC-259) ──
 SUPPORTED_RELEASE="Linux Mint 27"
@@ -332,57 +328,11 @@ create_venv() {
 }
 
 # ── Python package ──
-# Prints the extras spec ("[vosk]" or nothing) matching
-# the optional engines already in the venv, so an update keeps them. A
-# stale venv (check_venv) can't run pip, so for it the answer comes from
-# the distribution directories under its old site-packages.
-detect_extras() {
-    local found=() extra dist
-    for extra in $(printf '%s\n' "${!EXTRA_PACKAGES[@]}" | sort); do
-        if [ "${VENV_STATE:-healthy}" = stale ]; then
-            dist=${EXTRA_PACKAGES[$extra]//-/_}
-            if compgen -G "$VENV_DIR/lib/python*/site-packages/${dist}-*.dist-info" \
-                >/dev/null; then
-                found+=("$extra")
-            fi
-        elif "$PYTHON" -m pip show --quiet "${EXTRA_PACKAGES[$extra]}" &>/dev/null; then
-            found+=("$extra")
-        fi
-    done
-    if [ ${#found[@]} -gt 0 ]; then
-        local IFS=,
-        echo "[${found[*]}]"
-    fi
-}
-
-# An optional engine can lag a new Python release (MCC-216): an extra in
-# spec $2 whose dependencies don't resolve for the venv's Python is named
-# in one warning and left out, so it can't fail the install or update.
-# Prints the extras spec that remains ("" when none do).
-installable_extras() {  # repo extras
-    local repo=$1 spec=$2 extra py kept=() wanted=()
-    [ -n "$spec" ] || return 0
-    py=$("$PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \
-        || py="?"
-    IFS=, read -ra wanted <<< "${spec//[][]/}"
-    for extra in "${wanted[@]}"; do
-        if "$PYTHON" -m pip install --dry-run --quiet -e "${repo}[$extra]" &>/dev/null; then
-            kept+=("$extra")
-        else
-            warn "Skipping the optional $extra engine: its packages don't install on Python $py (yet). The other engines are unaffected." >&2
-        fi
-    done
-    if [ ${#kept[@]} -gt 0 ]; then
-        local IFS=,
-        echo "[${kept[*]}]"
-    fi
-}
-
-# Resolves the dependencies of repo $1 with extras $2 without installing
+# Resolves the dependencies of repo $1 without installing
 # anything, and prints pip's "Would install ..." package list.
 resolve_package() {
     local out
-    if ! out=$("$PYTHON" -m pip install --dry-run -e "$1$2" 2>&1); then
+    if ! out=$("$PYTHON" -m pip install --dry-run -e "$1" 2>&1); then
         echo "$out" | tail -n 20 >&2
         return 1
     fi
@@ -394,8 +344,8 @@ resolve_package() {
 # the venv changes, so a failure here leaves the existing install intact.
 # The deploy installs editable from the same source; the wheel proves that
 # source builds before anything is replaced. Sets PLANNED_PACKAGES.
-build_package() {  # repo extras
-    local repo=$1 extras=$2 wheel_dir
+build_package() {  # repo
+    local repo=$1 wheel_dir
     info "Building verbal-code from $repo..."
     rm -rf "$repo/build" "$repo"/*.egg-info
     wheel_dir=$(mktemp -d)
@@ -404,17 +354,17 @@ build_package() {  # repo extras
         fail "Build failed: see the pip output above. Nothing was installed or replaced."
     fi
     rm -rf "$wheel_dir"
-    if ! PLANNED_PACKAGES=$(resolve_package "$repo" "$extras"); then
+    if ! PLANNED_PACKAGES=$(resolve_package "$repo"); then
         fail "Dependencies did not resolve: see the pip output above. Nothing was installed or replaced."
     fi
     ok "Build succeeded"
 }
 
-# Installs repo $1 with extras $2 into the venv. Installing through the
+# Installs repo $1 into the venv. Installing through the
 # package applies the version pins in pyproject.toml, and pip only replaces
 # distributions whose version changes.
-deploy_package() {  # repo extras
-    pip_install --quiet -e "$1$2"
+deploy_package() {  # repo
+    pip_install --quiet -e "$1"
     pip_install --quiet pytest ruff
     remove_retired_packages \
         || fail "Could not remove the packages of engines Verbal Code no longer has (see above)."

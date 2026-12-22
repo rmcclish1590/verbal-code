@@ -46,7 +46,7 @@ if [ -n "$SYSTEM_PYTHON" ] && [ "${SYSTEM_PYTHON#3.}" -lt 14 ]; then
     fail "This version needs Python 3.14 ($SUPPORTED_RELEASE); this system has $SYSTEM_PYTHON. The installed version was not changed."
 fi
 # A venv left on the Python an OS upgrade removed is rebuilt, not reused
-# (MCC-217): extras carry over from what it records.
+# (MCC-217).
 REBUILD=false
 if [ "$VENV_STATE" = stale ]; then
     REBUILD=true
@@ -66,7 +66,6 @@ if [ -z "$OLD_VERSION" ] && [ "$REBUILD" != true ]; then
 fi
 OLD_VERSION=${OLD_VERSION:-unknown}
 OLD_COMMIT=${OLD_COMMIT:-unknown}
-EXTRAS=$(detect_extras)
 add_wayland_packages
 
 APP_WAS_RUNNING=false
@@ -95,14 +94,11 @@ if [ "$DRY_RUN" = true ]; then
     mapfile -t MISSING < <(missing_apt_packages)
     if [ "$REBUILD" = true ]; then
         # The stale venv can't run pip, so nothing can be resolved yet.
-        info "Extras to reinstall: ${EXTRAS:-none}"
         info "System packages to install: ${MISSING[*]:-none}"
         info "Python packages: a new venv on Python $SYSTEM_PYTHON, with every dependency"
     else
-        EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-        info "Extras kept: ${EXTRAS:-none}"
         info "System packages to install: ${MISSING[*]:-none}"
-        if PLANNED=$(resolve_package "$SCRIPT_DIR" "$EXTRAS"); then
+        if PLANNED=$(resolve_package "$SCRIPT_DIR"); then
             info "Python packages to install or upgrade: ${PLANNED:-none}"
             if [ "$PULL" = true ]; then
                 info "(resolved for the current checkout, before --pull)"
@@ -246,8 +242,7 @@ NEW_COMMIT=$(source_commit "$SCRIPT_DIR")
 install_missing_apt_packages
 # A stale venv can't build anything; it is rebuilt after the backup below.
 if [ "$REBUILD" != true ]; then
-    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-    build_package "$SCRIPT_DIR" "$EXTRAS"
+    build_package "$SCRIPT_DIR"
 fi
 
 # ── Back up ──
@@ -270,13 +265,12 @@ if [ "$REBUILD" = true ]; then
     info "Creating a new venv on Python $SYSTEM_PYTHON..."
     rm -rf "$VENV_DIR"
     create_venv
-    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-    build_package "$SCRIPT_DIR" "$EXTRAS"
+    build_package "$SCRIPT_DIR"
 fi
 
 # ── Deploy ──
-info "Deploying verbal-code${EXTRAS:+ with extras $EXTRAS}..."
-deploy_package "$SCRIPT_DIR" "$EXTRAS"
+info "Deploying verbal-code..."
+deploy_package "$SCRIPT_DIR"
 # Before the health check, so a failure rolls back (MCC-257).
 replace_rocm_ct2 \
     || fail "Could not replace the ROCm build of CTranslate2 with PyPI's (see above)."

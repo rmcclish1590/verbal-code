@@ -12,4 +12,3 @@ filelock>=3.24,<5
 sherpa-onnx>=2.0,<3  # true live-streaming STT (Zipformer / Nemotron)
 pynput>=1.7.6,<2
 evdev>=1.6,<2  # Wayland global hotkeys (reads /dev/input; user must be in the input group)
-# vosk>=0.3.45,<0.4  # optional: lightweight STT backend

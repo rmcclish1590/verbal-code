@@ -159,10 +159,9 @@ class TestCacheOffer:
     @pytest.fixture
     def models(self, tmp_path, monkeypatch):
         monkeypatch.setattr(retired, "HF_HUB", str(tmp_path / "hub"))
-        monkeypatch.setattr(retired, "CACHE", str(tmp_path / "vc"))
         monkeypatch.setattr(retired, "RETIRED", {"old": retired.Retired(
             "Old", "old-onnx", hf_models=("models--old--*",),
-            cache_dirs=("old",))})
+            cache_dirs=(str(tmp_path / "vc/old"),))})
         (tmp_path / "vc/old/m").mkdir(parents=True)
         (tmp_path / "vc/old/m/model").write_bytes(b"x" * 3_000_000)
         (tmp_path / "vc/gguf").mkdir()

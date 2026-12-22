@@ -115,11 +115,11 @@ class TestModelMenu:
         items = tray._model_items
 
         items[("whisper", "distil-small.en")].activate()  # already active
-        items[("vosk", "vosk-model-small-en-us-0.15")].activate()
+        items[("whisper", "small.en")].activate()
         items[("parakeet", "nemo-parakeet-tdt-0.6b-v3")].activate()
 
         assert selected == [
-            ("vosk", "vosk-model-small-en-us-0.15"),
+            ("whisper", "small.en"),
             ("parakeet", "nemo-parakeet-tdt-0.6b-v3"),
         ]
 
