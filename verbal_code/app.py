@@ -200,10 +200,13 @@ def validate_config(config: dict) -> None:
 
 def _assert_injection_options(config: dict) -> None:
     """Exit when an ``injection`` option isn't one of its allowed values."""
-    from verbal_code.injector import BULLET_MARKERS
+    from verbal_code.injector import BULLET_MARKERS, MULTILINE_MODES
 
     section = config.get("injection") or {}
-    for key, allowed in (("bullet_marker", BULLET_MARKERS),):
+    for key, allowed in (
+        ("bullet_marker", BULLET_MARKERS),
+        ("multiline", MULTILINE_MODES),
+    ):
         if key in section and section[key] not in allowed:
             logger.error(
                 "injection.%s must be one of %s, got %r",

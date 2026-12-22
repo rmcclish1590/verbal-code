@@ -69,6 +69,34 @@ class XdotoolInjector(InjectorBase):
         if result.returncode != 0:
             raise InjectionError(f"xdotool failed: {result.stderr.strip()}")
 
+    def type_then_return(self, text: str) -> None:
+        """Type ``text`` and press Return for each line break it ends in.
+
+        ``xdotool type`` sends "\\n" as the Linefeed key where the keymap has
+        one (Mint 27's does): a terminal and Chrome take it as Enter, GTK
+        editors and LibreOffice ignore it (MCC-251).
+        """
+        body = text.rstrip("\n")
+        if body:
+            self.inject(body)
+        cmd = ["xdotool", "key", "--clearmodifiers"]
+        cmd += ["Return"] * (len(text) - len(body))
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=_SUBPROCESS_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise InjectionError("Return keystroke timed out") from exc
+        except FileNotFoundError as exc:
+            raise InjectionError("xdotool is not installed") from exc
+        if result.returncode != 0:
+            raise InjectionError(
+                f"Return keystroke failed: {result.stderr.strip()}"
+            )
+
     def is_available(self) -> bool:
         """Return True when xdotool is on PATH."""
         return shutil.which("xdotool") is not None
@@ -284,32 +312,52 @@ class YdotoolInjector(InjectorBase):
         return shutil.which("ydotool") is not None
 
 
+#: ``injection.multiline`` values (MCC-251).
+MULTILINE_MODES = ("paste", "type")
+DEFAULT_MULTILINE = "paste"
+
+
 class HybridInjector(InjectorBase):
-    """Types short fragments, pastes long ones via the clipboard.
+    """Types short fragments, pastes long ones and multi-line ones.
 
     Keystroke simulation feels natural for short dictations but scales
     linearly with text length (and multiplies with ``delay_ms``); a clipboard
     paste lands a long dictation instantly.  ``threshold`` is the character
     count at which pasting takes over.
+
+    A line break inside the text is pasted whatever the length: typed, it is
+    the Enter key, which sends the message in a chat app and makes a list
+    editor add a bullet of its own (MCC-251).  A break only at the end is
+    typed, with the Return key: a shell runs a typed line, not a pasted one.
+    ``multiline="type"`` turns both rules off.
     """
 
     def __init__(
         self,
-        typing_injector: InjectorBase,
+        typing_injector: XdotoolInjector,
         clipboard_injector: InjectorBase,
         threshold: int,
+        multiline: str = DEFAULT_MULTILINE,
     ):
         self._typing = typing_injector
         self._clipboard = clipboard_injector
         self.threshold = threshold
+        self.multiline = multiline
 
     def inject(self, text: str) -> None:
-        """Route ``text`` to typing or clipboard paste based on its length."""
-        if len(text) >= self.threshold and self._clipboard.is_available():
+        """Route ``text`` to typing or clipboard paste, by its length and
+        its line breaks."""
+        breaks = self.multiline == "paste" and "\n" in text
+        break_inside = breaks and "\n" in text.rstrip("\n")
+        if (
+            len(text) >= self.threshold or break_inside
+        ) and self._clipboard.is_available():
             logger.debug(
-                "Text is %d chars (>= %d): using clipboard paste",
+                "Text is %d chars (threshold %d, line breaks inside: %s): "
+                "using clipboard paste",
                 len(text),
                 self.threshold,
+                break_inside,
             )
             try:
                 self._clipboard.inject(text)
@@ -318,7 +366,10 @@ class HybridInjector(InjectorBase):
                 logger.warning(
                     "Clipboard paste failed (%s); falling back to typing", exc
                 )
-        self._typing.inject(text)
+        if breaks and not break_inside:
+            self._typing.type_then_return(text)
+        else:
+            self._typing.inject(text)
 
     def is_available(self) -> bool:
         """Available when either underlying strategy is."""
@@ -588,17 +639,19 @@ DEFAULT_CLIPBOARD_THRESHOLD = 100
 def create_injector(config: dict) -> InjectorBase:
     """Resolve and return the best available injector for the current system.
 
-    Reads ``injection.method``, ``injection.delay_ms``, and
-    ``injection.clipboard_threshold`` from ``config``.  Falls back through the
-    full candidate list if the preferred tool is absent.  With ``method:
-    auto`` on X11, typing injection is wrapped so dictations of
-    ``clipboard_threshold`` characters or more are pasted via the clipboard
-    instead of typed (0 disables the switch).
+    Reads ``injection.method``, ``injection.delay_ms``,
+    ``injection.clipboard_threshold`` and ``injection.multiline`` from
+    ``config``.  Falls back through the full candidate list if the preferred
+    tool is absent.  With ``method: auto`` on X11, typing injection is wrapped
+    so dictations of ``clipboard_threshold`` characters or more, and those
+    with line breaks inside, are pasted via the clipboard instead of typed.
+    A threshold of 0 means "always type", line breaks included.
     """
     inj_cfg = config.get("injection", {})
     preferred: str = inj_cfg.get("method", "auto")
     delay: int = inj_cfg.get("delay_ms", 0)
     threshold: int = inj_cfg.get("clipboard_threshold", DEFAULT_CLIPBOARD_THRESHOLD)
+    multiline: str = inj_cfg.get("multiline", DEFAULT_MULTILINE)
 
     resolved: InjectorBase | None = None
     for injector in _build_candidate_list(preferred, delay):
@@ -619,10 +672,11 @@ def create_injector(config: dict) -> InjectorBase:
         if clipboard.is_available():
             logger.info(
                 "Using injector: XdotoolInjector with clipboard paste for "
-                "%d+ character texts",
+                "%d+ character texts%s",
                 threshold,
+                " and multi-line texts" if multiline == "paste" else "",
             )
-            return HybridInjector(resolved, clipboard, threshold)
+            return HybridInjector(resolved, clipboard, threshold, multiline)
 
     logger.info("Using injector: %s", type(resolved).__name__)
     return resolved

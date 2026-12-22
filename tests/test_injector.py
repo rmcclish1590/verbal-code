@@ -111,6 +111,10 @@ class _SpyInjector:
         self.available = available
         self.fail = fail
         self.injected: list[str] = []
+        self.returned: list[str] = []
+
+    def type_then_return(self, text):
+        self.returned.append(text)
 
     def inject(self, text):
         if self.fail:
@@ -301,6 +305,139 @@ class TestHybridInjector:
         mock_which.return_value = "/usr/bin/anything"
         injector = create_injector({"injection": {"method": "xdotool"}})
         assert isinstance(injector, XdotoolInjector)
+
+
+class TestMultiline:
+    """A typed line break is the Enter key: it sends chat messages and
+    doubles bullets, so text with one inside is pasted (MCC-251)."""
+
+    BULLETS = "- Buy milk\n- Call Sam\n- Water plants "
+
+    @staticmethod
+    def _inject(text, multiline="paste", clipboard=None):
+        typing = _SpyInjector()
+        clipboard = clipboard or _SpyInjector()
+        HybridInjector(typing, clipboard, 100, multiline).inject(text)
+        return typing, clipboard
+
+    @pytest.mark.parametrize("text", [
+        BULLETS, "First\nSecond ", "One\n\nTwo ",
+        "\n- Buy milk ",  # a bullet that opens a streamed segment
+        "First\nSecond\n",
+    ])
+    def test_a_break_inside_is_pasted_whatever_the_length(self, text):
+        typing, clipboard = self._inject(text)
+        assert clipboard.injected == [text]
+        assert typing.injected == typing.returned == []
+
+    @pytest.mark.parametrize("text", ["Hello\n", "Hello\n\n", "\n"])
+    def test_a_break_only_at_the_end_is_the_return_key(self, text):
+        typing, clipboard = self._inject(text)
+        assert typing.returned == [text]
+        assert typing.injected == clipboard.injected == []
+
+    def test_long_text_ending_in_a_break_is_pasted_as_before(self):
+        text = "x" * 100 + "\n"
+        typing, clipboard = self._inject(text)
+        assert clipboard.injected == [text]
+
+    @pytest.mark.parametrize("text", [BULLETS, "Hello\n", "Hello "])
+    def test_type_mode_types_everything(self, text):
+        typing, clipboard = self._inject(text, multiline="type")
+        assert typing.injected == [text]
+        assert typing.returned == clipboard.injected == []
+
+    def test_single_line_is_typed(self):
+        typing, clipboard = self._inject("Hello ")
+        assert typing.injected == ["Hello "]
+        assert clipboard.injected == []
+
+    def test_failed_paste_falls_back_to_typing_with_a_warning(self, caplog):
+        with caplog.at_level("WARNING"):
+            typing, _ = self._inject(
+                self.BULLETS, clipboard=_SpyInjector(fail=True))
+        assert typing.injected == [self.BULLETS]
+        assert "falling back to typing" in caplog.text
+        assert "milk" not in caplog.text
+
+    def test_no_clipboard_tool_types(self):
+        typing, _ = self._inject(
+            self.BULLETS, clipboard=_SpyInjector(available=False))
+        assert typing.injected == [self.BULLETS]
+
+    @patch("verbal_code.injector.time.sleep")
+    @patch("verbal_code.injector.subprocess.run")
+    def test_the_clipboard_is_saved_and_restored(self, mock_run, _sleep):
+        mock_run.side_effect = [
+            _completed(stdout="UTF8_STRING"),  # TARGETS query
+            _completed(stdout="previous"),  # read of existing clipboard
+            _completed(),  # xclip write
+            _completed(),  # paste keystroke
+            _completed(stdout=self.BULLETS),  # race check: still our text
+            _completed(),  # restore write
+        ]
+        with patch("verbal_code.injector.shutil.which", return_value="/x"):
+            HybridInjector(
+                XdotoolInjector(), ClipboardInjector(), 100
+            ).inject(self.BULLETS)
+        calls = mock_run.call_args_list
+        assert calls[2].kwargs["input"] == self.BULLETS
+        assert calls[3].args[0][-1] == "ctrl+v"
+        assert calls[5].kwargs["input"] == "previous"
+
+    @patch("verbal_code.injector.subprocess.run")
+    def test_return_key_after_the_text(self, mock_run):
+        mock_run.return_value = _completed()
+        XdotoolInjector(typing_delay_ms=5).type_then_return("Hello\n\n")
+        assert [c.args[0] for c in mock_run.call_args_list] == [
+            ["xdotool", "type", "--clearmodifiers", "--delay", "5", "--", "Hello"],
+            ["xdotool", "key", "--clearmodifiers", "Return", "Return"],
+        ]
+
+    @patch("verbal_code.injector.subprocess.run")
+    def test_only_a_break_types_no_text(self, mock_run):
+        mock_run.return_value = _completed()
+        XdotoolInjector().type_then_return("\n")
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0][-1] == "Return"
+
+    @pytest.mark.parametrize("failure, message", [
+        (_completed(returncode=1, stderr="no display"), "no display"),
+        (subprocess.TimeoutExpired(cmd="xdotool", timeout=10), "timed out"),
+        (FileNotFoundError("xdotool"), "not installed"),
+    ])
+    @patch("verbal_code.injector.subprocess.run")
+    def test_a_failed_return_key_raises(self, mock_run, failure, message):
+        mock_run.side_effect = [_completed(), failure]
+        with pytest.raises(InjectionError, match=message):
+            XdotoolInjector().type_then_return("Hello\n")
+
+    @pytest.mark.parametrize("options, expected", [
+        ({}, "paste"), ({"multiline": "paste"}, "paste"),
+        ({"multiline": "type"}, "type"),
+    ])
+    @patch("verbal_code.injector.shutil.which", return_value="/usr/bin/x")
+    def test_create_injector_reads_the_setting(
+        self, _which, options, expected, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        injector = create_injector({"injection": {"method": "auto", **options}})
+        assert isinstance(injector, HybridInjector)
+        assert injector.multiline == expected
+
+    @pytest.mark.parametrize("method, cls", [
+        ("xdotool", XdotoolInjector), ("ydotool", YdotoolInjector),
+        ("clipboard", ClipboardInjector),
+    ])
+    @patch("verbal_code.injector.shutil.which", return_value="/usr/bin/x")
+    def test_explicit_methods_are_never_wrapped(
+        self, _which, method, cls, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        injector = create_injector(
+            {"injection": {"method": method, "multiline": "paste"}})
+        assert type(injector) is cls
 
 
 class TestYdotoolSocket:
