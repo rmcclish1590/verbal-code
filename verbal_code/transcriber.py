@@ -232,10 +232,13 @@ _UNKNOWN_HOST_PEAK_MIB = 1500
 # on the 21 s clip MCC-239 measured), and the whole process peaks at
 # 138-143 MB of PSS (the weights are memory-mapped, MCC-239). The load requires the peak
 # plus a margin to be free; the CPU fallback is the onnx Parakeet model.
-_TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 910}
-_TCPP_HOST_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 150}
+_TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 910,
+                                       "parakeet-unified-en-0.6b": 910}
+_TCPP_HOST_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 150,
+                                       "parakeet-unified-en-0.6b": 150}
 _TCPP_VRAM_MARGIN_MIB = 128
-_TCPP_CPU_MODEL = {"parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2"}
+_TCPP_CPU_MODEL = {"parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2",
+                   "parakeet-unified-en-0.6b": "nemo-parakeet-tdt-0.6b-v2"}
 
 
 def tcpp_vram_need(model: str) -> int:
@@ -1359,12 +1362,19 @@ TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
 #: the same model, so results stay comparable.
 TCPP_CPU_FALLBACK_MODEL = "nemo-parakeet-tdt-0.6b-v2"
 TCPP_DEVICES = ("auto", "cpu")
+#: The model that types while the user speaks (MCC-254): what transcribe_cpp
+#: loads when stt.streaming_enabled is on, whatever its ``model`` says,
+#: because Parakeet TDT can't stream. It also does batch.
+TCPP_LIVE_MODEL = "parakeet-unified-en-0.6b"
+#: Audio sent to the worker at a time while streaming, in seconds.
+TCPP_FEED_SECONDS = 0.1
 
 
 class TranscribeCppTranscriber(TranscriberBase):
     """Parakeet (GGUF) on a Vulkan GPU through transcribe.cpp (MCC-231).
 
-    Batch only, like the onnx Parakeet engine: one pass on hotkey release.
+    One batch pass on hotkey release or, with a model that streams
+    (:data:`TCPP_LIVE_MODEL`), text while the user speaks (MCC-256).
     It loads only allow-listed GGUF files that passed their size and SHA-256
     check (``gguf_models``, MCC-230). The model runs in a worker process
     (``tcpp_worker``, MCC-235): the app itself never imports
@@ -1381,7 +1391,18 @@ class TranscribeCppTranscriber(TranscriberBase):
     call :meth:`retry_gpu` after dictations. ``gpu_required`` raises
     :class:`GpuRequiredError` instead of falling back. ``device: cpu`` runs
     the onnx engine from the start, without a fallback notice.
+
+    Live typing: :meth:`transcribe_stream` yields committed text, which can
+    end inside a word (``stream_yields_fragments``). There is no streaming on
+    the CPU, so when the GPU fails mid-dictation, or was already lost,
+    ``stream_lost`` turns True and nothing more is yielded. The caller then
+    passes the whole recording to :meth:`transcribe_batch`, which does the
+    usual fallback, and types what follows the text it already has.
     """
+
+    #: Streamed text comes in pieces of the transcript, spaces included, not
+    #: whole utterances: the app puts it through live_text.LiveText.
+    stream_yields_fragments = True
 
     #: How the app names this engine in fallback notifications.
     display_name = "Parakeet"
@@ -1408,6 +1429,21 @@ class TranscribeCppTranscriber(TranscriberBase):
         self.device_uuid = device_uuid
         self.requested_device = requested_device
         self.gpu_required = gpu_required
+        from verbal_code import gguf_models
+
+        entry = gguf_models.GGUF_MODELS.get(model_name)
+        #: Live typing needs a model that streams, on the GPU.
+        self.supports_live_streaming = (
+            entry is not None and entry.streams and requested_device != "cpu")
+        #: This dictation's stream can't go on; see the class docstring.
+        self.stream_lost = False
+        self._stream_failure: _Fallback | None = None  # not acted on yet
+        self._unfed: list[np.ndarray] = []  # audio not sent to the worker yet
+        # Set while no stream is open in the worker: other calls on the model
+        # would fail as busy meanwhile.
+        self._stream_closed = threading.Event()
+        self._stream_closed.set()
+        self._abandoned = False  # a stream reset() found open
         #: Threads for the CPU fallback model (stt.cpu_threads).
         self.cpu_threads = cpu_threads
         #: Where the model runs: "vulkan" (the tray shows "on GPU") or "cpu".
@@ -1552,11 +1588,20 @@ class TranscribeCppTranscriber(TranscriberBase):
         with self._lock:
             engine, self._engine = self._engine, None
             cpu, self._cpu = self._cpu, None
+        self._stream_closed.set()
         if engine is not None:
             engine.close()
         if cpu is not None:
             cpu.unload_model()
         gc.collect()
+
+    @property
+    def model_licence(self) -> str:
+        """The model's terms, when the user should see them first."""
+        from verbal_code import gguf_models
+
+        entry = gguf_models.GGUF_MODELS.get(self.model_name)
+        return entry.licence if entry is not None else ""
 
     def is_model_downloaded(self) -> bool:
         from verbal_code import gguf_models
@@ -1575,15 +1620,18 @@ class TranscribeCppTranscriber(TranscriberBase):
         """Transcribe ``audio``. A GPU failure retries this same audio on the
         CPU, so the dictation isn't lost."""
         with self._load_lock:
-            if self._engine is not None and not getattr(self._engine, "alive", True):
-                # It died between dictations (MCC-242): not a failure of
-                # this dictation, so start a new one rather than fall back.
-                logger.warning("The transcribe.cpp worker exited while idle; "
-                               "starting a new one")
-                self._release()
-                self._memory_event("after worker crash")
-            if self._engine is None and self._cpu is None:
-                self.load_model()
+            if self._stream_failure is not None:
+                # The stream of this same recording failed: go on as if this
+                # call had (nothing is loaded now).
+                failure, self._stream_failure = self._stream_failure, None
+                self._fall_back_to_cpu(failure, mid_session=True)
+            self._ensure_loaded()
+            if not self._stream_closed.is_set():
+                # Another dictation's stream, or one nobody finished. The
+                # model does one thing at a time: a dictation that is still
+                # streaming goes on as after a failure, so it loses nothing.
+                self.stream_lost = not self._abandoned
+                self._drop_stream()
             if self._engine is not None:
                 try:
                     return self._transcribe_vulkan(audio)
@@ -1595,6 +1643,87 @@ class TranscribeCppTranscriber(TranscriberBase):
                         self._gpu_failure(exc, "GPU transcription failed"),
                         mid_session=True)
             return self._cpu.transcribe_batch(audio)
+
+    def _ensure_loaded(self) -> None:
+        """Under _load_lock: a model is loaded, and its worker is alive."""
+        if self._engine is not None and not getattr(self._engine, "alive", True):
+            # It died between dictations (MCC-242): not a failure of
+            # this dictation, so start a new one rather than fall back.
+            logger.warning("The transcribe.cpp worker exited while idle; "
+                           "starting a new one")
+            self._release()
+            self._memory_event("after worker crash")
+        if self._engine is None and self._cpu is None:
+            self.load_model()
+
+    # ── Live typing (MCC-256) ──
+
+    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
+        """Feed ``chunk``; yield the text it committed, if any."""
+        self._unfed.append(np.asarray(chunk, dtype=np.float32))
+        if sum(map(len, self._unfed)) < TCPP_FEED_SECONDS * self.sample_rate:
+            return
+        text = self._feed()
+        if text:
+            yield text
+
+    def stream_finalize(self) -> str:
+        """Feed what is left and return the rest of the text."""
+        text = self._feed()
+        with self._load_lock:
+            if self.stream_lost or self._engine is None:
+                return text
+            try:
+                with self._lock:
+                    text += self._engine.stream_finish()
+            except Exception as exc:  # noqa: BLE001 — see stream_lost
+                self._lose_stream(exc)
+            else:
+                self._stream_closed.set()
+        return text
+
+    def _feed(self) -> str:
+        unfed, self._unfed = self._unfed, []
+        if not unfed or self.stream_lost:
+            return ""
+        with self._load_lock:
+            if self._stream_closed.is_set():
+                self._ensure_loaded()
+            if self._engine is None:  # on the CPU, which can't stream
+                self.stream_lost = True
+                return ""
+            if self._abandoned:
+                self._abandoned = False
+                self._drop_stream()
+            self._stream_closed.clear()
+            try:
+                with self._lock:
+                    return self._engine.stream_feed(np.concatenate(unfed))
+            except Exception as exc:  # noqa: BLE001 — see stream_lost
+                self._lose_stream(exc)
+                return ""
+
+    def _lose_stream(self, exc: Exception) -> None:
+        """Under _load_lock: the GPU failed during a stream. The CPU model
+        loads later, in transcribe_batch, not while the user speaks."""
+        self.stream_lost = True
+        self._stream_failure = self._gpu_failure(exc, "GPU transcription failed")
+        logger.warning("Live typing stopped (%s); the rest of this dictation "
+                       "is typed after the release", self._stream_failure.reason)
+        self._release()
+        if getattr(exc, "crashed", False):
+            self._memory_event("after worker crash")
+
+    def _drop_stream(self) -> None:
+        """Under _load_lock: close a stream nobody finished."""
+        if self._stream_closed.is_set() or self._engine is None:
+            return
+        try:
+            with self._lock:
+                self._engine.stream_reset()
+        except Exception as exc:  # noqa: BLE001 — the next call finds out
+            logger.debug("Dropping a stream failed: %s", type(exc).__name__)
+        self._stream_closed.set()
 
     def _transcribe_vulkan(self, audio: np.ndarray) -> str:
         """Cut at quiet points into windows of at most
@@ -1668,7 +1797,10 @@ class TranscribeCppTranscriber(TranscriberBase):
 
         t0 = time.monotonic()
         for signal in warm_signals():
+            self._stream_closed.wait()  # a live dictation goes first
             with self._load_lock:
+                if not self._stream_closed.is_set():
+                    continue  # one started just now
                 if self._engine is None:
                     return False
                 with self._lock:
@@ -1677,8 +1809,13 @@ class TranscribeCppTranscriber(TranscriberBase):
         return True
 
     def reset(self) -> None:
-        """No per-session state."""
-        return
+        """A new dictation: forget the last one's stream. Called with the
+        hotkey just pressed, so a stream left open (its dictation failed) is
+        closed by the first feed's thread, not here."""
+        self._unfed = []
+        self.stream_lost = False
+        self._stream_failure = None
+        self._abandoned = not self._stream_closed.is_set()
 
     def unload_model(self) -> None:
         """Close the model: frees its VRAM and unmaps the file, or the CPU
@@ -1786,8 +1923,26 @@ def current_selection(config: dict) -> tuple[str, str]:
     stt_cfg = config.get("stt", {})
     engine = selected_engine(config)
     section, key, default = _model_key(engine)
-    model: str = stt_cfg.get(section, {}).get(key, default)
+    model: str = (stt_cfg.get(section) or {}).get(key, default)
+    if _types_live(stt_cfg, engine):
+        model = TCPP_LIVE_MODEL
     return engine, model
+
+
+def _types_live(stt_cfg: dict, engine: str) -> bool:
+    """transcribe_cpp with live typing on, where TCPP_LIVE_MODEL replaces
+    the configured model (MCC-256)."""
+    return (engine == "transcribe_cpp"
+            and bool(stt_cfg.get("streaming_enabled"))
+            and (stt_cfg.get(engine) or {}).get("device") != "cpu")
+
+
+def available_models(config: dict) -> dict[str, list[str]]:
+    """:data:`AVAILABLE_MODELS` as ``config`` can use them: with live typing
+    on, transcribe_cpp offers the model that streams."""
+    if _types_live(config.get("stt") or {}, "transcribe_cpp"):
+        return {**AVAILABLE_MODELS, "transcribe_cpp": [TCPP_LIVE_MODEL]}
+    return AVAILABLE_MODELS
 
 
 def apply_selection(config: dict, engine: str, model: str) -> None:
@@ -1800,6 +1955,9 @@ def apply_selection(config: dict, engine: str, model: str) -> None:
     else:
         add_key(stt_cfg, "engine", engine)
     section, key, _ = _model_key(engine)
+    if engine == "transcribe_cpp" and model == TCPP_LIVE_MODEL \
+            and stt_cfg.get("streaming_enabled"):
+        return  # live typing chose it; ``model`` stays the batch choice
     if stt_cfg.get(section) is None:
         stt_cfg.pop(section, None)
         add_key(stt_cfg, section, {key: model})

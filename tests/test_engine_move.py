@@ -137,13 +137,18 @@ def test_no_terminal_changes_nothing_and_prints_one_line(move, machine, capsys):
     assert vulkan.stamp_field("engine_move") is None  # still asked later
 
 
-def test_live_typing_is_not_offered_the_move(move, capsys):
+def test_live_typing_moves_to_the_model_that_streams(move, capsys):
+    """MCC-256: only the engine changes; live typing picks its own model."""
     text = CONFIG.replace("  whisper:\n", "  streaming_enabled: true\n  whisper:\n")
     move.path.write_text(text)
     move.run("y")
     out = capsys.readouterr().out
-    assert out.count("\n") == 1 and "live typing" in out
-    assert (move.path.read_text(), move.prompts) == (text, [])
+    assert "live typing" in out and "NVIDIA Open Model License" in out
+    config = yaml.safe_load(move.path.read_text())
+    assert config["stt"]["engine"] == "transcribe_cpp"
+    assert config["stt"]["streaming_enabled"] is True
+    assert transcriber.current_selection(config) == (
+        "transcribe_cpp", "parakeet-unified-en-0.6b")
 
 
 @pytest.mark.parametrize("problem", ["no gpu", "no package", "cpu", "rate"])

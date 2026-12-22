@@ -165,6 +165,22 @@ class WorkerEngine:
         _, text = self._call({"op": "transcribe"}, data)
         return text.decode()
 
+    def stream_reset(self) -> None:
+        """Drop an open stream (MCC-256)."""
+        self._call({"op": "stream_reset"})
+
+    def stream_feed(self, pcm: np.ndarray) -> str:
+        """Add audio to the live stream; the text committed since the last
+        call (tcpp_engine.Engine.stream_feed)."""
+        data = np.ascontiguousarray(pcm, dtype=np.float32).tobytes()
+        _, text = self._call({"op": "stream_feed"}, data)
+        return text.decode()
+
+    def stream_finish(self) -> str:
+        """End the live stream; the rest of its text."""
+        _, text = self._call({"op": "stream_finish"})
+        return text.decode()
+
     def close(self) -> None:
         """End the worker: frees all of its RAM and VRAM. Never raises."""
         proc, self._proc, self.device = self._proc, None, None
@@ -302,6 +318,14 @@ def worker_main(argv: list[str] | None = None) -> int:
                 elif op == "transcribe":
                     pcm = np.frombuffer(payload, dtype=np.float32)
                     send({}, engine.transcribe(pcm).encode())
+                elif op == "stream_feed":
+                    pcm = np.frombuffer(payload, dtype=np.float32)
+                    send({}, engine.stream_feed(pcm).encode())
+                elif op == "stream_finish":
+                    send({}, engine.stream_finish().encode())
+                elif op == "stream_reset":
+                    engine.stream_reset()
+                    send({})
                 else:
                     send({"error": f"unknown request {op!r}", "kind": "ValueError"})
             except Exception as exc:  # noqa: BLE001 — reported to the daemon

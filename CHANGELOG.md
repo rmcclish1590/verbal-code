@@ -12,6 +12,15 @@ below as MCC-NN).
 
 ### Added
 
+- Live typing on the GPU
+  ([MCC-256](https://linear.app/mcclish-products/issue/MCC-256)). With
+  `stt.streaming_enabled: true`, the transcribe_cpp engine types while you
+  speak, about a second behind you, with 4.0% of words wrong on the personal
+  set (sherpa Kroko: 7.6%). It uses Parakeet Unified EN 0.6B, a separate 731 MB
+  download under the NVIDIA Open Model License. Commands, dictionary terms and
+  addresses give the same text as in batch mode. If the GPU fails, the rest is
+  transcribed on the CPU. The move to the GPU engine is now offered with live
+  typing on too.
 - `./update.sh` offers, once, to move an install that uses Whisper, Parakeet
   on the CPU or sherpa to Parakeet on the GPU
   ([MCC-255](https://linear.app/mcclish-products/issue/MCC-255)). It asks only
@@ -517,6 +526,10 @@ below as MCC-NN).
 
 ### Fixed
 
+- Text typed while the hotkey is held no longer ends the recording
+  ([MCC-256](https://linear.app/mcclish-products/issue/MCC-256)). xdotool's
+  simulated keys looked like letting go of the hotkey. While live text is typed,
+  the app now reads the real keyboards' state (X11, transcribe_cpp engine).
 - The installer works on a new system whose package lists were never
   refreshed: it no longer picks the old indicator package there, and it runs
   `apt-get update` before installing. A package that was removed but not purged

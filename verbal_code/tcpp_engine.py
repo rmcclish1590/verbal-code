@@ -79,6 +79,9 @@ SAMPLE_RATE = 16000
 #: The library copies the weights instead of mapping them when this is set.
 NO_MMAP_ENV = "TRANSCRIBE_NO_MMAP"
 _WARMUP_SECONDS = 1.0
+#: Live typing (MCC-256): left context, chunk and right context in ms, the
+#: setting the MCC-254 spike chose (docs/live-typing-spike.md).
+STREAM_LEFT_MS, STREAM_CHUNK_MS, STREAM_RIGHT_MS = 5600, 560, 560
 
 
 class NoVulkanDevice(RuntimeError):
@@ -166,6 +169,8 @@ class Engine:
         self.device_uuid = device_uuid
         self._model: Any = None
         self._session: Any = None
+        self._stream: Any = None
+        self._committed = ""  # what the open stream has returned so far
         #: The device the model runs on, once loaded.
         self.device: Any = None
 
@@ -204,16 +209,62 @@ class Engine:
         """One throwaway transcription: compiles the Vulkan pipelines and
         sizes the compute buffers, so the first dictation doesn't pay for
         it (about 50 ms in the spike)."""
-        self._session.run(np.zeros(int(SAMPLE_RATE * _WARMUP_SECONDS),
-                                   dtype=np.float32))
+        silence = np.zeros(int(SAMPLE_RATE * _WARMUP_SECONDS), dtype=np.float32)
+        self._session.run(silence)
+        capabilities = getattr(self._model, "capabilities", None)
+        if getattr(capabilities, "supports_streaming", False):
+            self.stream_feed(np.concatenate([silence, silence]))
+            self.stream_finish()
 
     def transcribe(self, pcm: np.ndarray) -> str:
         """Text for mono 16 kHz float32 ``pcm``."""
         result = self._session.run(np.ascontiguousarray(pcm, dtype=np.float32))
         return result.text.strip()
 
+    # ── Live typing (MCC-256) ──
+
+    def stream_reset(self) -> None:
+        """Drop an open stream and its audio."""
+        stream, self._stream = self._stream, None
+        self._committed = ""
+        if stream is not None:
+            stream.reset()
+
+    def stream_feed(self, pcm: np.ndarray) -> str:
+        """Add audio to the stream, opening one if needed. Returns the text
+        committed since the last call: never revised, but it can end inside
+        a word."""
+        if self._stream is None:
+            self._committed = ""
+            self._stream = self._session.stream(
+                family=tc.ParakeetBufferedStreamOptions(
+                    left_ms=STREAM_LEFT_MS, chunk_ms=STREAM_CHUNK_MS,
+                    right_ms=STREAM_RIGHT_MS))
+        self._stream.feed(np.ascontiguousarray(pcm, dtype=np.float32))
+        return self._new_text(self._stream.text().committed)
+
+    def stream_finish(self) -> str:
+        """End the stream. Returns the rest of its text."""
+        if self._stream is None:
+            return ""
+        try:
+            self._stream.finalize()
+            text = self._stream.text()
+            return self._new_text(text.committed or text.full)
+        finally:
+            self.stream_reset()
+
+    def _new_text(self, committed: str) -> str:
+        if not committed.startswith(self._committed):
+            raise RuntimeError("the engine revised committed text")
+        new = committed[len(self._committed):]
+        self._committed = committed
+        return new
+
     def close(self) -> None:
         """Free the session and the model (VRAM and the mapped file)."""
+        with contextlib.suppress(Exception):
+            self.stream_reset()
         session, model = self._session, self._model
         self._session = self._model = self.device = None
         if session is not None:

@@ -19,8 +19,11 @@ stt:
   #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
   #     streaming_enabled: false
   #
-  #   Live streaming: each utterance is typed as soon as you pause. sherpa
-  #   runs on the CPU only.
+  #   Live typing on the GPU: words appear while you speak.
+  #     engine: "transcribe_cpp"
+  #     streaming_enabled: true
+  #
+  #   Live typing on the CPU: each utterance is typed as soon as you pause.
   #     engine: "sherpa"
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true
@@ -47,13 +50,13 @@ stt:
   # A number, null or 0 here always wins. 600 (10 minutes) suits the other
   # engines if you dictate in bursts.
   release_after_idle_seconds: "auto"
-  # Live injection while you speak. With the sherpa or vosk engine, each
-  # utterance is typed into the focused window as it finalises (a pause ends
-  # an utterance); releasing the hotkey flushes the last one. Parakeet,
-  # Whisper, and Moonshine have no final-text streaming, so this setting has
-  # no effect there: those engines always transcribe and inject in one batch
-  # on release.
-  # Costs continuous inference while recording (sherpa/vosk only).
+  # Type while you speak. transcribe_cpp types word by word on the GPU, about
+  # a second behind you; it loads Parakeet Unified for this (another 731 MB
+  # download, NVIDIA Open Model License) instead of transcribe_cpp.model.
+  # sherpa and vosk type each utterance after a pause. The other engines
+  # can't, and type everything on release.
+  # On Wayland this needs hotkey.mode: "toggle".
+  # It transcribes for as long as you record.
   streaming_enabled: false
   whisper:
     # English-only distil model: near-small accuracy at a lower CPU cost.
@@ -124,7 +127,7 @@ stt:
   # ~/.cache/verbal-code/gguf/. Needs a Vulkan GPU driver (Mesa's RADV on
   # AMD).
   transcribe_cpp:
-    model: "parakeet-tdt-0.6b-v2"
+    model: "parakeet-tdt-0.6b-v2"  # not used with streaming_enabled: true
     # CPU threads per transcription; the GPU does the work. 2 is as fast as
     # more threads and uses a third of the CPU time.
     n_threads: 2

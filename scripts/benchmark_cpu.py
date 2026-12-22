@@ -493,6 +493,14 @@ def _stream_once(transcriber, clip: Clip) -> str:
         chunk = clip.audio[start : start + CHUNK_SAMPLES]
         parts.extend(transcriber.transcribe_stream(chunk))
     parts.append(transcriber.stream_finalize())
+    return _join_stream(transcriber, parts)
+
+
+def _join_stream(transcriber, parts: list[str]) -> str:
+    """Whole utterances get a space between them; fragments (transcribe_cpp,
+    MCC-256) bring their own."""
+    if getattr(transcriber, "stream_yields_fragments", False):
+        return "".join(parts).strip()
     return " ".join(p for p in parts if p)
 
 
@@ -522,7 +530,7 @@ def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = No
         finalize_times.append(t2 - t1)
         cpus.append(cpu_s)
         gpus.append(gpu_ms)
-        text = " ".join(p for p in parts if p)
+        text = _join_stream(transcriber, parts)
     finalize = statistics.median(finalize_times[1:])
     rtf = statistics.median(compute_times[1:]) / clip.seconds
     return finalize * 1000, rtf, text, _median(cpus[1:]), _median(gpus[1:])
@@ -627,6 +635,8 @@ def benchmark_model(
             transcriber = create_transcriber(
                 benchmark_config(engine, model, device, cpu_threads, overrides))
             result.live = transcriber.supports_live_streaming
+            # Live typing picks its own model (MCC-256).
+            result.model = getattr(transcriber, "model_name", None) or model
 
             t0 = time.perf_counter()
             transcriber.load_model()
