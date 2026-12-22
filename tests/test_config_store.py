@@ -30,14 +30,14 @@ class TestUpdateConfig:
         path = tmp_path / "config.yaml"
         path.write_text(_COMMENTED_CONFIG)
 
-        update_config(str(path), lambda cfg: apply_selection(cfg, "sherpa", "m"))
+        update_config(str(path), lambda cfg: apply_selection(cfg, "whisper", "m"))
 
         text = path.read_text()
         assert "# Top-of-file documentation the user relies on." in text
         assert "# trailing comment on the key" in text
         assert "# which backend to use" in text
         cfg = yaml.safe_load(text)
-        assert cfg["stt"]["engine"] == "sherpa"
+        assert cfg["stt"]["engine"] == "whisper"
         assert cfg["hotkey"]["key"] == "space"
 
     def test_missing_file_is_created(self, tmp_path):

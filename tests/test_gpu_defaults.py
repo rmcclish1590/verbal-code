@@ -67,6 +67,6 @@ class TestSuggestGpuEngine:
         blocker = tmp_path / "file"
         blocker.write_text("")
         tray = _Tray()
-        assert app.suggest_gpu_engine({"stt": {"engine": "sherpa"}}, tray,
+        assert app.suggest_gpu_engine({"stt": {"engine": "parakeet"}}, tray,
                                       frozenset({"whisper"}), str(blocker / "m"))
         assert len(tray.notes) == 1

@@ -10,7 +10,6 @@ from verbal_code.transcriber import (
     AVAILABLE_MODELS,
     PARAKEET_EXPORTS,
     ParakeetTranscriber,
-    SherpaOnnxTranscriber,
     TranscriberBase,
     WhisperTranscriber,
     apply_selection,
@@ -118,8 +117,8 @@ class TestModelSelectionHelpers:
         assert current_selection({"stt": {}})[0] == "parakeet"
 
     def test_current_selection_per_engine(self):
-        cfg = {"stt": {"engine": "sherpa", "sherpa": {"model": "m"}}}
-        assert current_selection(cfg) == ("sherpa", "m")
+        cfg = {"stt": {"engine": "whisper", "whisper": {"model": "m"}}}
+        assert current_selection(cfg) == ("whisper", "m")
 
     def test_apply_selection_round_trips(self):
         cfg: dict = {}
@@ -133,15 +132,15 @@ class TestModelSelectionHelpers:
         assert cfg["stt"]["whisper"]["model"] == "base.en"
 
     def test_installed_engines_includes_core_engines_in_dev_env(self):
-        # onnx-asr and sherpa-onnx are core dependencies (MCC-118).
-        for engine in ("whisper", "parakeet", "sherpa"):
+        # onnx-asr is a core dependency (MCC-118).
+        for engine in ("whisper", "parakeet"):
             assert engine in installed_engines()
 
     def test_available_models_cover_installed_engines(self):
         for engine in installed_engines():
             assert AVAILABLE_MODELS[engine]
 
-    @pytest.mark.parametrize("engine", ["parakeet", "sherpa"])
+    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
     def test_new_engines_round_trip(self, engine):
         for model in AVAILABLE_MODELS[engine]:
             cfg: dict = {}
@@ -165,25 +164,12 @@ class TestCreateTranscriber:
         assert t.model_name == "nemo-parakeet-tdt-0.6b-v2"
         assert t.quantization is None
 
-    def test_sherpa_streams_live(self):
-        model = AVAILABLE_MODELS["sherpa"][1]
-        t = create_transcriber(
-            {
-                "stt": {"engine": "sherpa", "sherpa": {"model": model}},
-                "audio": {"sample_rate": 48000},
-            }
-        )
-        assert isinstance(t, SherpaOnnxTranscriber)
-        assert t.supports_live_streaming is True
-        assert t.model_name == model
-        assert t.sample_rate == 48000
-
-    @pytest.mark.parametrize("engine", ["parakeet", "sherpa", "whisper"])
+    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
     def test_cpu_threads_reaches_engine(self, engine):
         t = create_transcriber({"stt": {"engine": engine, "cpu_threads": 3}})
         assert t.cpu_threads == 3
 
-    @pytest.mark.parametrize("engine", ["parakeet", "sherpa", "whisper"])
+    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
     def test_cpu_threads_unset_uses_physical_cores(self, engine, monkeypatch):
         monkeypatch.setattr(
             "verbal_code.transcriber.physical_core_count", lambda: 6
@@ -524,7 +510,6 @@ class TestWhisperThreads:
 # may claim live streaming, since the app injects that text as it arrives.
 _LIVE_STREAMING_CONTRACT = {
     "parakeet": False,
-    "sherpa": True,
     "whisper": False,
     "transcribe_cpp": False,
 }
@@ -1099,14 +1084,12 @@ class TestHostRamTuning:
         assert gpu_whisper.constructed[0][1]["cpu_threads"] == 6
 
     @pytest.mark.parametrize(("engine", "forbidden"), [
-        ("whisper", ("onnx_asr", "sherpa_onnx", "transcribe_cpp")),
-        ("parakeet", ("sherpa_onnx", "ctranslate2", "faster_whisper",
+        ("whisper", ("onnx_asr", "transcribe_cpp")),
+        ("parakeet", ("ctranslate2", "faster_whisper",
                       "transcribe_cpp")),
-        ("sherpa", ("onnx_asr", "ctranslate2", "faster_whisper",
-                    "transcribe_cpp")),
         # MCC-231: validation only finds the package; nothing imports it
         # (it starts the native runtime) until a model loads.
-        ("transcribe_cpp", ("onnx_asr", "sherpa_onnx", "ctranslate2",
+        ("transcribe_cpp", ("onnx_asr", "ctranslate2",
                             "faster_whisper", "transcribe_cpp")),
     ])
     def test_only_the_selected_engine_is_imported(self, engine, forbidden, tmp_path):

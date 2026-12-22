@@ -22,8 +22,7 @@ STAMP_KEY = "engine_move"
 ASK_AGAIN = "verbal-code --migrate-engine"
 
 #: What the user has now, against Parakeet on the GPU: the reference machine's
-#: measurements (Gate 1, docs/phase-1-results.md; sherpa's accuracy is the
-#: personal set, batch).
+#: measurements (Gate 1, docs/phase-1-results.md).
 _GAIN = ("Measured on an RX 9060 XT, for 3.8 / 15 s of speech: 54 / 113 ms and "
          "183 MiB of RAM.")
 _AGAINST = {
@@ -31,13 +30,11 @@ _AGAINST = {
                 "1,100 MiB, but typed slightly more accurately: 2.9% of words "
                 "wrong, against 3.4%."),
     "parakeet": "The same model on the CPU took 177 / 440 ms and 958 MiB.",
-    "sherpa": ("sherpa Kroko uses about as much RAM, but typed 6.9% of words "
-               "wrong, against 3.2%."),
 }
 #: With live typing on, for the engines that have it (the MCC-254 spike).
 _LIVE_GAIN = ("Your config has live typing on: it types while you speak, with the "
-              "Parakeet Unified model. 4.0% of words were wrong, against 7.6% "
-              "for sherpa Kroko.")
+              "Parakeet Unified model. 4.0% of words were wrong on "
+              "the reference recordings.")
 
 
 def _unavailable(config: dict) -> str | None:

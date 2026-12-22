@@ -260,6 +260,7 @@ class _LiveEngine(_Engine):
     """A streaming engine whose recognizer must be loaded before any chunk."""
 
     supports_live_streaming = True
+    stream_lost = False
 
     def __init__(self, load_gate=None):
         super().__init__(load_gate)

@@ -20,8 +20,6 @@ dependencies = [
     # shadow it: a TypeError and a BaseFileLock.__del__ traceback on every
     # model download (MCC-214).
     "filelock>=3.24,<5",
-    # True live-streaming transducers (Zipformer / Nemotron).
-    "sherpa-onnx>=2.0,<3",
     "numpy>=1.24,<3",
     "evdev>=1.6,<2",
     "pynput>=1.7.6,<2",

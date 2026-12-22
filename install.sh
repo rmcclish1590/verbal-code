@@ -163,7 +163,7 @@ info "Choose the speech-to-text model to download now:"
 echo "  1) Parakeet TDT 0.6B v2  - English, most accurate on the CPU ($PARAKEET_NOTE)"
 echo "  2) Parakeet TDT 0.6B v3  - English + 24 European languages (~670 MB)"
 echo "  3) Parakeet TDT-CTC 110M - English, featherweight for slower CPUs (~140 MB)"
-echo "  4) Another engine or model (sherpa-onnx live streaming, whisper, ...)"
+echo "  4) Another engine or model (whisper)"
 echo "  5) Keep the current selection ($CURRENT_MODEL)"
 echo "  6) Skip the download (it happens on the app's first start)"
 # Appended, so 1-6 keep their meaning for piped installs (MCC-197).
@@ -196,9 +196,6 @@ case "$MODEL_CHOICE" in
             && [ "$OTHER_CHOICE" -ge 1 ] && [ "$OTHER_CHOICE" -le ${#OTHER_MODELS[@]} ]; then
             read -r OTHER_ENGINE OTHER_MODEL <<< "${OTHER_MODELS[$((OTHER_CHOICE - 1))]}"
             MODEL_ARGS=(--set-model "$OTHER_ENGINE" "$OTHER_MODEL")
-            if [ "$OTHER_ENGINE" = sherpa ]; then
-                info "To type while you speak, set stt.streaming_enabled: true in $CONFIG_DIR/config.yaml"
-            fi
         else
             warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
         fi

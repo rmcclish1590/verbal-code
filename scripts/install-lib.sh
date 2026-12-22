@@ -48,7 +48,7 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   $CONFIG_DIR   config.yaml (incl. saved hotkeys, MCC-32, and the selected
 #                 model, MCC-33), dictionary.json, a log kept there
 #   a custom dictionary.path or logging.file set in config.yaml
-#   $CACHE_DIR    sherpa-onnx models, transcribe.cpp GGUF models
+#   $CACHE_DIR    transcribe.cpp GGUF models
 #                 (gguf/, MCC-230), tray icons
 #   $HF_HUB_DIR   whisper and parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
@@ -563,7 +563,7 @@ record_vulkan_device() {
     fi
 }
 
-# Offers an install on Whisper, Parakeet on the CPU or sherpa the move to
+# Offers an install on Whisper or Parakeet on the CPU the move to
 # Parakeet on the GPU, once (MCC-255). Runs after the update is complete, so
 # neither a no, a failed download nor Ctrl-C can undo it: the trap keeps
 # this shell alive while the child gets the signal. Never fatal.

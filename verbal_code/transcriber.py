@@ -63,12 +63,6 @@ def parakeet_files(quantization: str | None) -> list[str]:
     models = [f"encoder-model{suffix}.onnx", f"decoder_joint-model{suffix}.onnx"]
     return ["config.json", "vocab.txt", *models, *(f"{m}?data" for m in models)]
 
-# Silence appended before input_finished() so the transducer emits the
-# trailing tokens still inside its lookahead window when the stream ends.
-# Measured on the Kroko Zipformer: 0.6s (sherpa's usual example value)
-# dropped the last words of an utterance that followed a mid-stream endpoint
-# reset; 1.5s was the shortest padding that never did.
-_SHERPA_TAIL_PADDING_SECONDS = 1.5
 _PCM_MAX_AMPLITUDE = 32767
 _PCM_MIN_AMPLITUDE = -32768
 _SYSFS_CPU_ROOT = "/sys/devices/system/cpu"
@@ -213,9 +207,6 @@ _HOST_PEAK_MIB: dict[tuple[str, str], int] = {
     ("parakeet", "nemo-parakeet-tdt-0.6b-v2"): 1250,  # measured: 1364 peak
     ("parakeet", "nemo-parakeet-tdt-0.6b-v3"): 1250,
     ("parakeet", "nemo-parakeet-tdt_ctc-110m"): 350,
-    ("sherpa", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"): 100,
-    ("sherpa",
-     "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"): 900,
 }
 _UNKNOWN_HOST_PEAK_MIB = 1500
 # transcribe_cpp on Vulkan (MCC-241), measured on the reference machine
@@ -980,170 +971,6 @@ class ParakeetTranscriber(TranscriberBase):
         gc.collect()
 
 
-class SherpaOnnxTranscriber(TranscriberBase):
-    """True live-streaming transducer STT via sherpa-onnx.
-
-    Runs streaming Zipformer / Nemotron transducers.  Endpoint detection ends
-    an utterance after a pause; the text is then final and the stream is
-    reset, so every yielded utterance is new text the engine will never
-    revise (no duplicated prefixes) and is safe to inject live.  Models are
-    downloaded on first use and checksum-verified (see
-    :mod:`verbal_code.sherpa_models`).
-    """
-
-    supports_live_streaming = True
-
-    def __init__(
-        self,
-        model_name: str = "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
-        cpu_threads: int | None = None,
-        sample_rate: int = _DEFAULT_SAMPLE_RATE,
-        cache_dir: str | None = None,
-    ):
-        self.model_name = model_name
-        self.cpu_threads = cpu_threads or physical_core_count()
-        # Capture rate of the audio we're fed; sherpa-onnx resamples it to
-        # the model's 16 kHz feature rate internally.
-        self.sample_rate = sample_rate
-        self.cache_dir = cache_dir
-        self._recognizer: Any = None
-        self._stream: Any = None
-        self._lock = threading.Lock()
-
-    def load_model(self) -> None:
-        """Download (if needed) and load the transducer, then open a stream."""
-        import sherpa_onnx
-
-        from verbal_code.sherpa_models import (
-            DEFAULT_SHERPA_CACHE_DIR,
-            ensure_sherpa_model_downloaded,
-            resolve_transducer_files,
-        )
-
-        logger.info(
-            "Loading sherpa-onnx model '%s' (threads=%d)...",
-            self.model_name,
-            self.cpu_threads,
-        )
-        t0 = time.monotonic()
-        model_dir = ensure_sherpa_model_downloaded(
-            self.model_name, self.cache_dir or DEFAULT_SHERPA_CACHE_DIR
-        )
-        encoder, decoder, joiner, tokens = resolve_transducer_files(model_dir)
-        recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-            tokens=tokens,
-            encoder=encoder,
-            decoder=decoder,
-            joiner=joiner,
-            num_threads=self.cpu_threads,
-            sample_rate=_DEFAULT_SAMPLE_RATE,
-            feature_dim=80,
-            enable_endpoint_detection=True,
-            # An utterance ends after 2.4s of silence with nothing decoded,
-            # 1.2s of silence after speech, or at 20s regardless.
-            rule1_min_trailing_silence=2.4,
-            rule2_min_trailing_silence=1.2,
-            rule3_min_utterance_length=20.0,
-            decoding_method="greedy_search",
-            provider="cpu",
-        )
-        with self._lock:
-            self._recognizer = recognizer
-            self._stream = recognizer.create_stream()
-        logger.info("sherpa-onnx model loaded in %.2fs", time.monotonic() - t0)
-
-    def _decode_ready(self, stream: Any) -> None:
-        """Decode every frame the stream has buffered (caller holds the lock)."""
-        while self._recognizer.is_ready(stream):
-            self._recognizer.decode_stream(stream)
-
-    def _finish(self, stream: Any) -> str:
-        """Pad, close, and fully decode ``stream``; return its text (caller
-        holds the lock)."""
-        tail = np.zeros(
-            int(_SHERPA_TAIL_PADDING_SECONDS * self.sample_rate), dtype=np.float32
-        )
-        stream.accept_waveform(self.sample_rate, tail)
-        stream.input_finished()
-        self._decode_ready(stream)
-        text: str = self._recognizer.get_result(stream).strip()
-        return text
-
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
-        """Feed ``chunk``; yield an utterance each time an endpoint is detected."""
-        if self._recognizer is None:
-            self.load_model()
-
-        samples = np.asarray(chunk, dtype=np.float32)
-        text = ""
-        with self._lock:
-            self._stream.accept_waveform(self.sample_rate, samples)
-            self._decode_ready(self._stream)
-            if self._recognizer.is_endpoint(self._stream):
-                text = self._recognizer.get_result(self._stream).strip()
-                # Start the next utterance from scratch so its text never
-                # repeats what was just yielded.
-                self._recognizer.reset(self._stream)
-        if text:
-            yield text
-
-    def stream_finalize(self) -> str:
-        """Flush the utterance still open when the stream ended."""
-        if self._recognizer is None:
-            return ""
-        with self._lock:
-            text = self._finish(self._stream)
-            # input_finished() is one-way, so the next recording needs a
-            # fresh stream rather than a reset of this one.
-            self._stream = self._recognizer.create_stream()
-        return text
-
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Decode a complete recording on a fresh one-shot stream."""
-        if self._recognizer is None:
-            self.load_model()
-
-        audio = np.asarray(audio, dtype=np.float32)
-        duration = len(audio) / self.sample_rate
-        logger.info("Transcribing %.2fs of audio (sherpa-onnx)...", duration)
-        t0 = time.monotonic()
-        with self._lock:
-            stream = self._recognizer.create_stream()
-            stream.accept_waveform(self.sample_rate, audio)
-            text = self._finish(stream)
-        logger.info("sherpa-onnx transcription done in %.2fs", time.monotonic() - t0)
-        return text
-
-    def reset(self) -> None:
-        """Open a fresh stream so a new dictation never inherits buffered audio."""
-        with self._lock:
-            if self._recognizer is not None:
-                self._stream = self._recognizer.create_stream()
-
-    def unload_model(self) -> None:
-        """Drop the recognizer and stream so their memory can be reclaimed."""
-        with self._lock:
-            self._stream = None
-            self._recognizer = None
-        gc.collect()
-
-    def _cache_root(self) -> str:
-        from verbal_code.sherpa_models import DEFAULT_SHERPA_CACHE_DIR
-
-        return self.cache_dir or DEFAULT_SHERPA_CACHE_DIR
-
-    def is_model_downloaded(self) -> bool:
-        """The model directory only appears once a verified download is
-        fully extracted (see :func:`ensure_sherpa_model_downloaded`)."""
-        return os.path.isdir(os.path.join(self._cache_root(), self.model_name))
-
-    def download_model(self) -> None:
-        """Download, verify and unpack the model without loading it."""
-        from verbal_code.sherpa_models import ensure_sherpa_model_downloaded
-
-        ensure_sherpa_model_downloaded(self.model_name, self._cache_root())
-
-
 TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
 TCPP_DEVICES = ("auto", "cpu")
 #: The model that types while the user speaks (MCC-254): what transcribe_cpp
@@ -1178,16 +1005,12 @@ class TranscribeCppTranscriber(TranscriberBase):
     on the CPU from the start, without a fallback notice.
 
     Live typing: :meth:`transcribe_stream` yields committed text, which can
-    end inside a word (``stream_yields_fragments``). There is no streaming on
+    end inside a word. There is no streaming on
     the CPU, so when the GPU fails mid-dictation, or was already lost,
     ``stream_lost`` turns True and nothing more is yielded. The caller then
     passes the whole recording to :meth:`transcribe_batch`, which does the
     usual fallback, and types what follows the text it already has.
     """
-
-    #: Streamed text comes in pieces of the transcript, spaces included, not
-    #: whole utterances: the app puts it through live_text.LiveText.
-    stream_yields_fragments = True
 
     #: How the app names this engine in fallback notifications.
     display_name = "Parakeet"
@@ -1633,12 +1456,6 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
         # Featherweight English model (~140 MB INT8) for low-end CPUs.
         "nemo-parakeet-tdt_ctc-110m",
     ],
-    "sherpa": [
-        # Lightweight live streaming (~57 MB download).
-        "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
-        # More accurate live streaming (~464 MB download, INT8).
-        "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
-    ],
     "whisper": [
         "distil-small.en",
         # Between distil-small.en and distil-large-v3.5 in size and accuracy.
@@ -1656,7 +1473,6 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
 
 _ENGINE_PACKAGES: dict[str, str] = {
     "parakeet": "onnx_asr",
-    "sherpa": "sherpa_onnx",
     "whisper": "faster_whisper",
     "transcribe_cpp": "transcribe_cpp",
 }
@@ -1664,7 +1480,6 @@ _ENGINE_PACKAGES: dict[str, str] = {
 # Where each engine's model name lives in the config: stt.<section>.<key>.
 _MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "parakeet": ("parakeet", "model"),
-    "sherpa": ("sherpa", "model"),
     "whisper": ("whisper", "model"),
     "transcribe_cpp": ("transcribe_cpp", "model"),
 }
@@ -1760,8 +1575,8 @@ def apply_selection(config: dict, engine: str, model: str) -> None:
 def create_transcriber(config: dict) -> TranscriberBase:
     """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
 
-    Supported engines: ``"whisper"``, ``"parakeet"``, ``"sherpa"``,
-    ``"vosk"`` and ``"transcribe_cpp"``.
+    Supported engines: ``"whisper"``, ``"parakeet"`` and
+    ``"transcribe_cpp"``.
     """
     stt_cfg = config.get("stt", {})
     engine = selected_engine(config)
@@ -1781,13 +1596,6 @@ def create_transcriber(config: dict) -> TranscriberBase:
             cpu_mem_arena=onnx_cfg.get("cpu_mem_arena", ONNX_CPU_MEM_ARENA_DEFAULT),
             mem_pattern=onnx_cfg.get("mem_pattern", ONNX_MEM_PATTERN_DEFAULT),
         )
-
-    if engine == "sherpa":
-        return SherpaOnnxTranscriber(
-            model_name=model, cpu_threads=cpu_threads, sample_rate=sample_rate
-        )
-
-
 
     if engine == "transcribe_cpp":
         from verbal_code import vulkan

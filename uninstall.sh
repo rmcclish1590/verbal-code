@@ -216,7 +216,7 @@ if [ "$DICT_CHOICE" = purge ]; then
     fi
 fi
 
-# ── Remove cache (sherpa-onnx and GGUF models, icons) ──
+# ── Remove cache (GGUF models, icons, sherpa-onnx models of older versions) ──
 # Mesa's shader caches (~/.cache/mesa_shader_cache*), which the install
 # warms (MCC-238), stays: every Vulkan program on the machine shares it.
 if [ -d "$CACHE_DIR" ]; then

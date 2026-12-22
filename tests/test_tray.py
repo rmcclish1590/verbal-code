@@ -100,13 +100,13 @@ class TestModelMenu:
     def test_set_model_moves_the_check_mark(self):
         tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
         root = tray._build_model_submenu()
-        sherpa = AVAILABLE_MODELS["sherpa"][1]
+        model = AVAILABLE_MODELS["whisper"][1]
 
-        tray.set_model("sherpa", sherpa)
+        tray.set_model("whisper", model)
 
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        size = footprint_label("sherpa", sherpa, False)
-        assert checked == [f"✓ sherpa: {sherpa} · {size} (CPU)"]
+        size = footprint_label("whisper", model, False)
+        assert checked == [f"✓ whisper: {model} · {size} (CPU)"]
 
     def test_clicks_dispatch_except_on_the_current_model(self):
         selected: list[tuple[str, str]] = []

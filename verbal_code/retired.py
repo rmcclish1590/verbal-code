@@ -41,6 +41,8 @@ RETIRED: dict[str, Retired] = {
     "vosk": Retired("Vosk", "vosk",
                     cache_dirs=("~/.cache/vosk/vosk-model-small-en-us-0.15",
                                 "~/.cache/verbal-code/models")),
+    "sherpa": Retired("sherpa-onnx", "sherpa-onnx",
+                      cache_dirs=("~/.cache/verbal-code/sherpa-onnx",)),
 }
 
 

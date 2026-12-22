@@ -94,7 +94,7 @@ class _FakeLive:
 
     def stream_finalize(self):
         self.finalizes += 1
-        return "brown fox"
+        return " brown fox"
 
 
 def _clip(seconds=1.0, reference="the quick brown fox"):
@@ -140,7 +140,8 @@ class TestBenchmarkModel:
 
     def test_live_engine_streams_chunks_and_times_finalize(self, fake_engine):
         made = fake_engine(_FakeLive)
-        result = bench.benchmark_model("sherpa", "m", [_clip(seconds=0.5)], 2, None)
+        result = bench.benchmark_model(
+            "transcribe_cpp", "m", [_clip(seconds=0.5)], 2, None)
 
         assert result.live and result.error is None
         chunks_per_pass = -(-8000 // bench.CHUNK_SAMPLES)  # ceil
@@ -166,20 +167,20 @@ class TestPlanAndReport:
         monkeypatch.setattr(
             transcriber_module, "installed_engines", lambda: ["parakeet"]
         )
-        plan, skipped = bench._model_plan("parakeet,sherpa,bogus", None)
+        plan, skipped = bench._model_plan("parakeet,whisper,bogus", None)
 
         assert plan == [
             ("parakeet", m, "cpu")
             for m in transcriber_module.AVAILABLE_MODELS["parakeet"]
         ]
         reasons = {(r.engine, r.error) for r in skipped}
-        assert ("sherpa", "not installed") in reasons
+        assert ("whisper", "not installed") in reasons
         assert ("bogus", "unknown engine") in reasons
 
     def test_table_shows_results_and_skips(self):
         ok = bench.ModelResult("parakeet", "v2", load_s=1.5, peak_rss_mb=900)
         ok.clips.append(bench.ClipResult("five.wav", 120.4, 0.024, "Hi.", 0.0))
-        skipped = bench.ModelResult("sherpa", "small", error="not installed")
+        skipped = bench.ModelResult("transcribe_cpp", "small", error="not installed")
 
         table = bench.format_table([ok, skipped])
 
@@ -385,13 +386,13 @@ class TestSoak:
 
     def test_live_soak_streams_every_dictation(self, fake_engine):
         made = fake_engine(_FakeLive)
-        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 1, None,
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 1, None,
                                        snapshot=lambda: _Snap(1, None), soak=5)
         assert result.error is None and result.soak_runs == 5
         assert made[0].finalizes == 2 + 5  # warm-up + 1 timed + 5 soak
 
     def test_soak_table_flags_growth_over_5_percent(self):
-        ok = bench.ModelResult("sherpa", "kroko", soak_runs=50,
+        ok = bench.ModelResult("transcribe_cpp", "kroko", soak_runs=50,
                                soak_before_pss_mb=180, soak_after_pss_mb=182)
         leaky = bench.ModelResult("parakeet", "v2", soak_runs=50,
                                   soak_before_pss_mb=1000, soak_after_pss_mb=1100)
@@ -477,7 +478,7 @@ class TestUsage:
                 return fn(), 0.5, 0.0
 
         meter = Meter(cpu=lambda: 0.0, engine_ns=lambda: 0)
-        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 2, None,
                                        snapshot=lambda: _Snap(1, None), meter=meter)
         assert result.error is None and len(windows) == 3  # warm-up + 2 runs
         assert (result.clips[0].cpu_s, result.clips[0].gpu_ms) == (0.5, 0.0)
@@ -587,7 +588,7 @@ class TestIdleGap:
     def test_live_gap_skips_the_warm_up(self, monkeypatch, fake_engine):
         log, clock = self._events(monkeypatch)
         fake_engine(_FakeLive)
-        bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+        bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 2, None,
                               snapshot=lambda: _Snap(1, None),
                               meter=self._meter(log, clock), idle_gap=3)
         runs = [e for e in log if e != ("sleep", 0)]
@@ -902,7 +903,7 @@ class TestMarkdown:
                               peak_vram_mb=905)
         r.clips = [bench.ClipResult("a", 51.2, 0.01, "x", 0.0, 0.07, 18),
                    bench.ClipResult("b", 103.4, 0.01, "y", 0.0, 0.17, 32)]
-        skipped = bench.ModelResult("sherpa", "m", error="not installed")
+        skipped = bench.ModelResult("transcribe_cpp", "m", error="not installed")
         lines = bench.format_markdown([r, skipped]).splitlines()
         assert lines[0].startswith("| Engine / model | Device | Load s")
         assert lines[2] == ("| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 "

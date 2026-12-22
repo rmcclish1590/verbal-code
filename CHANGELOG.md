@@ -544,6 +544,11 @@ below as MCC-NN).
   on sherpa. **If you pipe answers into `./install.sh`, drop the first one:** it
   now asks only for the model. To keep Vosk: `git checkout 3a04346 &&
   ./install.sh`.
+- The sherpa-onnx engine ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)).
+  Live typing with `transcribe_cpp` replaces it: it types word by word instead
+  of after each pause, and got 4.0% of words wrong on the reference recordings
+  against sherpa Kroko's 7.6%. **Live typing now needs a Vulkan GPU.** To keep
+  sherpa: `git checkout 3a04346 && ./install.sh`.
 
 ### Fixed
 

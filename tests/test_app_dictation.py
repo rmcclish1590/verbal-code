@@ -71,6 +71,7 @@ class _FakeCapture:
 
 class _FakeTranscriber:
     supports_live_streaming = False
+    stream_lost = False
 
     def __init__(self, text="hello world", fail=False, tail=""):
         self.text = text
@@ -147,6 +148,9 @@ def _make_app(audio, transcriber, live=False):
     )
     app.dictionary_corrector = DictionaryCorrector(app.dictionary_store)
     app.address_normalizer = AddressNormalizer(on_spelled=app._on_spelled_term)
+    app.hotkey = object()  # can't tell typed keys apart: types on release
+    if live:
+        app._live_text = app._new_live_text()  # as the press does
     return app
 
 
