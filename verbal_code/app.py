@@ -175,7 +175,9 @@ def validate_config(config: dict) -> None:
         if section not in config:
             logger.warning("Missing config section '%s', using defaults", section)
 
-    engine = config.get("stt", {}).get("engine", "whisper")
+    from verbal_code.transcriber import selected_engine
+
+    engine = selected_engine(config)
     if engine not in _KNOWN_STT_ENGINES:
         logger.error(
             "stt.engine must be one of %s, got %r",
@@ -309,7 +311,9 @@ def idle_release_seconds(config: dict) -> float:
     stt = config.get("stt") or {}
     value = stt.get("release_after_idle_seconds", "auto")
     if value == "auto":
-        return IDLE_RELEASE_DEFAULTS.get(stt.get("engine", "parakeet"), 0)
+        from verbal_code.transcriber import selected_engine
+
+        return IDLE_RELEASE_DEFAULTS.get(selected_engine(config), 0)
     return value or 0
 
 
@@ -1091,7 +1095,11 @@ class VerbalCode:
         """
         import copy
 
-        from verbal_code.transcriber import apply_selection, create_transcriber
+        from verbal_code.transcriber import (
+            apply_selection,
+            create_transcriber,
+            selected_engine,
+        )
 
         if self._recording:
             self.tray.notify(
@@ -1113,7 +1121,7 @@ class VerbalCode:
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
             watch_memory(transcriber, (engine, model))
-            current = (self.config.get("stt") or {}).get("engine")
+            current = selected_engine(self.config)
             if _UNLOAD_FIRST_ENGINES & {engine, current}:
                 # transcribe_cpp holds a Vulkan context (and, with MCC-235,
                 # a worker process): never beside another model (MCC-241).

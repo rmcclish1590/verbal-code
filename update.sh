@@ -111,7 +111,9 @@ if [ "$DRY_RUN" = true ]; then
             warn "Dependencies do not resolve for this checkout; a real run would stop here."
         fi
         info "GPU backend: $(ct2_backend_plan)"
-        info "AMD's ROCm libraries: $(rocm_sdk_plan)"
+        if [ "$(read_stamp gpu_backend)" = rocm ]; then
+            info "AMD's ROCm libraries: $(rocm_sdk_plan)"
+        fi
         info "transcribe.cpp: $(transcribe_cpp_plan)"
     fi
     # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
@@ -301,8 +303,11 @@ DEPLOYED=true
 rm -rf "$UPDATE_BACKUP_DIR"
 ok "Deployed"
 # After the deploy, not before: a slow or failed 1.4 GB download must never
-# roll back a working update (MCC-223).
-ensure_rocm_sdk
+# roll back a working update (MCC-223). Only for an install on the ROCm
+# backend: Parakeet on Vulkan needs none of it (MCC-252).
+if [ "$CT2_BACKEND" = rocm ]; then
+    ensure_rocm_sdk
+fi
 # The same for the transcribe.cpp wheels (MCC-231): a refused download
 # leaves the updated app working without that engine.
 ensure_transcribe_cpp
@@ -354,7 +359,9 @@ fi
 
 # A GPU added since the install is offered, never switched to (MCC-196).
 detect_gpu_backend
-if [ "$GPU_BACKEND" != cpu ] && [ "${CT2_BACKEND:-cpu}" = cpu ]; then
+# Not to an install on Parakeet's Vulkan engine, which already uses the GPU.
+if [ "$GPU_BACKEND" != cpu ] && [ "${CT2_BACKEND:-cpu}" = cpu ] \
+    && [ "$(selected_engine)" != transcribe_cpp ]; then
     info "A $GPU_BACKEND-capable GPU is now detected; to use it: ./install.sh or verbal-code --doctor --fix"
 fi
 VERDICT=$(doctor_verdict)

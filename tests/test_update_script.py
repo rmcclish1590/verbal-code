@@ -157,10 +157,16 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
 fi
 # install.sh reads the configured model through the app's own code.
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
-    echo "parakeet nemo-parakeet-tdt-0.6b-v2"
+    selection=${FAKE_SELECTION:-parakeet nemo-parakeet-tdt-0.6b-v2}
+    # install-lib's selected_engine prints the engine alone.
+    if [[ "$2" == *"[0]"* ]]; then selection=${selection%% *}; fi
+    echo "$selection"
     exit 0
 fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
+    case "$*" in *--set-model*|*--download-model*)
+        echo "app ${*:3}" >> "$FAKE_LOG"; exit 0 ;;
+    esac
     case "${3:-}" in
         --gpu-detect)
             echo "${FAKE_GPU_LINE:-backend=cpu python=cp312 ld_path=0}"; exit 0 ;;
@@ -1086,11 +1092,22 @@ def test_failed_amd_rocm_download_never_rolls_the_update_back(sandbox):
 
 
 def test_quiet_when_amd_rocm_libraries_are_not_needed(sandbox):
-    sandbox.install()
+    sandbox.install_gpu()
     result = sandbox.run()
     assert result.returncode == 0, _output(result)
     assert "not needed" not in _output(result)
     assert _sdk_calls(sandbox) == ["rocm_sdk ensure"]
+
+
+def test_update_off_the_rocm_backend_never_fetches_amd_libraries(sandbox):
+    """MCC-252: an install on Parakeet's Vulkan engine updates without them."""
+    sandbox.install()
+    result = sandbox.run(FAKE_ROCM_SDK="install", FAKE_GPU_LINE=ROCM_LINE,
+                         FAKE_SELECTION="transcribe_cpp parakeet-tdt-0.6b-v2")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert _sdk_calls(sandbox) == []
+    assert "GPU is now detected" not in out
 
 
 def test_dry_run_reports_the_amd_rocm_plan(sandbox):
@@ -1102,8 +1119,10 @@ def test_dry_run_reports_the_amd_rocm_plan(sandbox):
 
 
 def test_install_sets_up_amd_rocm_libraries(sandbox):
+    """Option 7, Whisper on the GPU, still brings its ROCm runtime."""
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_ROCM_SDK="install")
+    result = _install(sandbox, "\n7\n", FAKE_ROCM_SDK="install",
+                      FAKE_GPU_LINE=ROCM_LINE)
     out = _output(result)
     assert result.returncode == 0, out
     assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
@@ -1199,6 +1218,85 @@ def test_install_without_a_vulkan_gpu_records_none(sandbox):
     assert result.returncode == 0, _output(result)
     assert "vulkan_device=" not in _stamp(sandbox)
     assert "8) Parakeet" not in _output(result)
+
+
+# ── The model menu's default (MCC-252) ──
+
+ROCM_LINE = ("backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0 "
+             "whisper_model=large-v3-turbo")
+VULKAN_OK = f"vulkan_device={RX_UUID} missing=none"
+SET_VULKAN = "app --set-model transcribe_cpp parakeet-tdt-0.6b-v2"
+
+
+def _app_calls(sandbox) -> list[str]:
+    return [c for c in sandbox.calls() if c.startswith("app ")]
+
+
+def _fresh(sandbox, answers: str = "\n\n", **env: str) -> str:
+    result = _install(sandbox, answers, FAKE_TCPP="install", **env)
+    assert result.returncode == 0, _output(result)
+    return _output(result)
+
+
+def _recommended(out: str) -> list[str]:
+    return [ln.strip()[:2] for ln in out.splitlines()
+            if "recommended" in ln and "~" in ln]
+
+
+@pytest.mark.parametrize("answers", ["\n\n", ""], ids=["enter", "no terminal"])
+def test_fresh_install_with_a_vulkan_gpu_defaults_to_parakeet_on_it(sandbox, answers):
+    out = _fresh(sandbox, answers, FAKE_VULKAN_LINE=VULKAN_OK,
+                 FAKE_GPU_LINE=ROCM_LINE, FAKE_ROCM_SDK="install")
+    assert _app_calls(sandbox) == [f"{SET_VULKAN} --download-model"]
+    assert _recommended(out) == ["8)"]
+    assert "~730 MB" in out and "~180 MB RAM, ~0.7 GB VRAM" in out
+    # Nothing of the ROCm path is downloaded, and nothing about it is said.
+    assert sandbox.ct2_calls() == []
+    assert not [c for c in sandbox.calls() if c.startswith("rocm_sdk")]
+    assert "gpu_backend=cpu" in _stamp(sandbox)
+    assert "[WARN]" not in out.replace("is not in your PATH", "").split("Choose the")[0]
+
+
+def test_fresh_install_without_a_vulkan_gpu_defaults_to_the_cpu(sandbox):
+    out = _fresh(sandbox, FAKE_GPU_LINE=ROCM_LINE)
+    assert _app_calls(sandbox) == [
+        "app --set-model parakeet nemo-parakeet-tdt-0.6b-v2 --download-model"]
+    assert _recommended(out) == ["1)"]
+    assert sandbox.ct2_calls() == []
+
+
+def test_fresh_install_missing_vulkan_packages_defaults_to_the_cpu(sandbox):
+    out = _fresh(sandbox, FAKE_VULKAN_LINE="vulkan_device=none "
+                                           "missing=mesa-vulkan-drivers")
+    assert "--set-model parakeet " in _app_calls(sandbox)[0]
+    assert _recommended(out) == ["1)"]
+
+
+def test_existing_install_keeps_its_selection(sandbox):
+    sandbox.install()
+    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
+    assert _app_calls(sandbox) == ["app --download-model"]
+    assert sandbox.ct2_calls() == []
+
+
+def test_skipping_the_download_still_selects_the_default(sandbox):
+    _fresh(sandbox, "\n6\n", FAKE_VULKAN_LINE=VULKAN_OK)
+    assert _app_calls(sandbox) == [SET_VULKAN]
+
+
+def test_rerun_keeps_an_existing_rocm_backend(sandbox):
+    """Moving an existing install off ROCm is not the installer's job."""
+    sandbox.install_gpu()
+    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
+    assert sandbox.flavor() == "rocm 4.9.1"
+    assert "gpu_backend=rocm" in _stamp(sandbox)
+
+
+def test_choosing_whisper_on_the_gpu_installs_its_backend(sandbox):
+    _fresh(sandbox, "\n7\n", FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
+    assert sandbox.flavor() == "rocm 4.9.1"
+    assert _app_calls(sandbox) == [
+        "app --set-model whisper large-v3-turbo --whisper-gpu --download-model"]
 
 
 def test_update_keeps_the_recorded_device_when_none_is_found(sandbox):

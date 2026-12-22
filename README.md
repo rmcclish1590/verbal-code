@@ -39,10 +39,11 @@ next breaks the install until you run one command: see
 
 The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus any optional extras (moonshine, vosk), config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
-The installer's model menu defaults to **Whisper `large-v3-turbo` on the GPU**
-when it finds a working GPU backend (`distil-small.en` with less than 4 GB of
-VRAM free; see [GPU acceleration](#gpu-acceleration)), and to **Parakeet TDT
-0.6B v2** (English, most accurate on the CPU, ~660 MB) otherwise. The
+The installer's model menu defaults to **Parakeet TDT 0.6B v2 on the GPU**
+when it finds a usable Vulkan GPU (English; ~730 MB download, ~180 MB of RAM
+and ~0.7 GB of VRAM; see [GPU acceleration](#gpu-acceleration)), and to the
+same model on the CPU (~660 MB) otherwise. An install without a terminal
+takes the same defaults. The
 alternatives are Parakeet v3 (English + 24 European
 languages, ~670 MB), Parakeet TDT-CTC 110M (English, ~140 MB, for slower
 CPUs), any other installed engine's model, keeping the current selection, or
@@ -538,9 +539,11 @@ installer prints the exact fix: the packages to install, or `sudo ldconfig`
 when a library is installed but the loader cache predates it. After you
 run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
 
-**Choosing a model.** On a GPU machine the installer's model menu adds
-"Whisper … on your GPU" as option 7 and makes it the default for a fresh
-install (MCC-210). It offers `large-v3-turbo` when the card has 4 GB of VRAM
+**Choosing a model.** With a Vulkan GPU, a fresh install defaults to Parakeet
+on it (option 8, MCC-252) and downloads nothing of ROCm. With a working ROCm
+or CUDA runtime the menu also offers "Whisper … on your GPU" as option 7;
+only choosing it (or another Whisper model) installs the ROCm build and AMD's
+libraries. It offers `large-v3-turbo` when the card has 4 GB of VRAM
 or more free, and `distil-small.en` otherwise. On the RX 9060 XT
 `large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
 without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against

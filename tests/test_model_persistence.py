@@ -143,4 +143,4 @@ class TestPersistenceRoundtrip:
 
 class TestCurrentSelectionNoSavedChoice:
     def test_no_saved_selection_uses_default(self):
-        assert current_selection({}) == ("whisper", "distil-small.en")
+        assert current_selection({}) == ("parakeet", "nemo-parakeet-tdt-0.6b-v2")

@@ -107,7 +107,8 @@ case "$PREVIOUS_EXTRAS" in
     "[moonshine,vosk]") EXTRAS_DEFAULT=4 ;;
     *) EXTRAS_DEFAULT=1 ;;
 esac
-read -rp "Enter choice [$EXTRAS_DEFAULT]: " STT_CHOICE
+# `|| true`: with no terminal, EOF takes the default, as Enter does.
+read -rp "Enter choice [$EXTRAS_DEFAULT]: " STT_CHOICE || true
 STT_CHOICE="${STT_CHOICE:-$EXTRAS_DEFAULT}"
 
 case "$STT_CHOICE" in
@@ -139,23 +140,12 @@ info "Installing verbal-code and its dependencies in editable mode..."
 deploy_package "$SCRIPT_DIR" "$EXTRAS"
 ok "verbal-code package installed${EXTRAS:+ with extras $EXTRAS}"
 
-# ── GPU backend (MCC-195) ──
-# No prompt: detection picks the backend; VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu
-# overrides it. A machine without a GPU sees nothing new here.
+# ── GPU detection ──
+# Whisper's GPU backend (MCC-195) is only detected here, for the menu;
+# VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu overrides it. It is installed after
+# the model choice, and only when Whisper is the engine (MCC-252): Parakeet
+# on Vulkan needs none of it.
 detect_gpu_backend
-describe_gpu() {
-    cd / || return 0
-    "$PYTHON" -m verbal_code.ct2_backend describe 2>/dev/null || true
-}
-mapfile -t GPU_DESCRIPTION < <(describe_gpu)
-if [ "$GPU_BACKEND" != cpu ]; then
-    ok "${GPU_DESCRIPTION[0]:-GPU found}"
-elif [ -n "${GPU_DESCRIPTION[1]:-}" ]; then
-    # A GPU without a working runtime: one actionable line.
-    warn "${GPU_DESCRIPTION[1]}"
-fi
-install_ct2_backend "$GPU_BACKEND"
-ensure_rocm_sdk
 # Parakeet on Vulkan (MCC-231): two wheels, hash-checked; never fatal.
 ensure_transcribe_cpp
 # The Vulkan device it opens, recorded in the stamp (MCC-232).
@@ -178,16 +168,16 @@ fi
 
 # ── Speech model ──
 # Download the model now so the first dictation doesn't wait on it (MCC-130).
-# A fresh install defaults to Whisper on the GPU when a GPU backend is in
-# place (option 7, MCC-210), else to Parakeet v2 on the CPU; on a re-run,
-# Enter keeps whatever the config already selects. A skipped or failed
-# download happens on the app's first start instead.
+# A fresh install defaults to Parakeet on the GPU when a usable Vulkan GPU
+# was found (option 8, MCC-252), else to Parakeet v2 on the CPU; on a
+# re-run, Enter keeps whatever the config already selects. A skipped or
+# failed download happens on the app's first start instead.
 CURRENT_MODEL=$("$PYTHON" -c 'import sys
 from verbal_code.app import load_config
 from verbal_code.transcriber import current_selection
 print(*current_selection(load_config(sys.argv[1])))' "$CONFIG_DIR/config.yaml")
 HAVE_GPU=false
-if [ "$CT2_BACKEND" = rocm ] || [ "$CT2_BACKEND" = cuda ]; then
+if [ "$GPU_BACKEND" = rocm ] || [ "$GPU_BACKEND" = cuda ]; then
     HAVE_GPU=true
 fi
 GPU_WHISPER_MODEL=${GPU_WHISPER_MODEL:-distil-small.en}
@@ -196,26 +186,27 @@ if [ "$GPU_WHISPER_MODEL" = large-v3-turbo ]; then
 else
     GPU_MODEL_NOTE="fast English (~330 MB)"
 fi
-if [ "$CONFIG_CREATED" != true ]; then
-    MODEL_DEFAULT=5
-elif [ "$HAVE_GPU" = true ]; then
-    MODEL_DEFAULT=7
-else
-    MODEL_DEFAULT=1
-fi
 # Parakeet on the GPU through Vulkan (MCC-231): offered when a Vulkan GPU
 # was found with the loader and Mesa's drivers in place (MCC-232). With
 # either package missing it is offered on the CPU fallback only (MCC-233):
-# the engine runs Parakeet on the CPU until the package is installed. Not
-# the default yet (Phase 2 of the efficiency plan).
+# the engine runs Parakeet on the CPU until the package is installed.
 HAVE_TCPP=false
 if [ -n "$VULKAN_MISSING" ]; then
     HAVE_TCPP=cpu
 elif [ -n "$VULKAN_DEVICE" ]; then
     HAVE_TCPP=true
 fi
-PARAKEET_NOTE="~660 MB"
-[ "$HAVE_GPU" = true ] || PARAKEET_NOTE="~660 MB, recommended"
+if [ "$HAVE_TCPP" = true ]; then
+    RECOMMENDED=8
+    PARAKEET_NOTE="~660 MB"
+else
+    RECOMMENDED=1
+    PARAKEET_NOTE="~660 MB, recommended"
+fi
+MODEL_DEFAULT=$RECOMMENDED
+if [ "$CONFIG_CREATED" != true ]; then
+    MODEL_DEFAULT=5
+fi
 
 echo ""
 info "Choose the speech-to-text model to download now:"
@@ -225,14 +216,12 @@ echo "  3) Parakeet TDT-CTC 110M - English, featherweight for slower CPUs (~140 
 echo "  4) Another engine or model (sherpa-onnx live streaming, whisper, ...)"
 echo "  5) Keep the current selection ($CURRENT_MODEL)"
 echo "  6) Skip the download (it happens on the app's first start)"
-# Appended, so 1-6 keep their meaning for piped installs (MCC-197). With a
-# GPU it is the fresh-install default: the model's weights and inference
-# then live in VRAM instead of system RAM (MCC-210).
+# Appended, so 1-6 keep their meaning for piped installs (MCC-197).
 if [ "$HAVE_GPU" = true ]; then
-    echo "  7) Whisper $GPU_WHISPER_MODEL on your GPU ($CT2_BACKEND) - $GPU_MODEL_NOTE, recommended"
+    echo "  7) Whisper $GPU_WHISPER_MODEL on your GPU ($GPU_BACKEND) - $GPU_MODEL_NOTE"
 fi
 if [ "$HAVE_TCPP" = true ]; then
-    echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB; uses ~160 MB RAM, ~1.1 GB VRAM)"
+    echo "  8) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB, recommended; uses ~180 MB RAM, ~0.7 GB VRAM)"
 elif [ "$HAVE_TCPP" = cpu ]; then
     echo "  8) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU until you install $VULKAN_MISSING (~730 MB)"
 fi
@@ -268,7 +257,13 @@ case "$MODEL_CHOICE" in
         fi
         ;;
     5) ;;
-    6) DOWNLOAD=false ;;
+    6)
+        DOWNLOAD=false
+        # Nothing was chosen before: the recommended model downloads later.
+        if [ "$CONFIG_CREATED" = true ] && [ "$RECOMMENDED" = 8 ]; then
+            MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
+        fi
+        ;;
     7)
         if [ "$HAVE_GPU" = true ]; then
             MODEL_ARGS=(--set-model whisper "$GPU_WHISPER_MODEL" --whisper-gpu)
@@ -286,6 +281,42 @@ case "$MODEL_CHOICE" in
     *) warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)" ;;
 esac
 
+# ── Whisper's GPU backend (MCC-195, MCC-252) ──
+# The ROCm downloads (a 277 MB wheel archive, and 1.4 GB of AMD libraries on
+# some cards) only when Whisper is the engine, or when an earlier install
+# already has them. Everyone else keeps PyPI's CTranslate2.
+if [ ${#MODEL_ARGS[@]} -gt 0 ]; then
+    SELECTED_ENGINE=${MODEL_ARGS[1]}
+else
+    SELECTED_ENGINE=${CURRENT_MODEL%% *}
+fi
+WHISPER_BACKEND=$GPU_BACKEND
+if [ "$GPU_BACKEND" = rocm ] && [ "$SELECTED_ENGINE" != whisper ] \
+    && [ "$(read_stamp gpu_backend)" != rocm ]; then
+    WHISPER_BACKEND=cpu
+fi
+describe_gpu() {
+    cd / || return 0
+    "$PYTHON" -m verbal_code.ct2_backend describe 2>/dev/null || true
+}
+if [ "$SELECTED_ENGINE" = whisper ]; then
+    mapfile -t GPU_DESCRIPTION < <(describe_gpu)
+    if [ "$GPU_BACKEND" != cpu ]; then
+        ok "${GPU_DESCRIPTION[0]:-GPU found}"
+    elif [ -n "${GPU_DESCRIPTION[1]:-}" ]; then
+        # A GPU without a working runtime: one actionable line.
+        warn "${GPU_DESCRIPTION[1]}"
+    fi
+fi
+install_ct2_backend "$WHISPER_BACKEND"
+if [ "$CT2_BACKEND" = rocm ]; then
+    ensure_rocm_sdk
+fi
+
+if [ "$DOWNLOAD" != true ] && [ ${#MODEL_ARGS[@]} -gt 0 ]; then
+    "$PYTHON" -m verbal_code "${MODEL_ARGS[@]}" \
+        || warn "Could not save the model choice; pick one in the tray's Model menu."
+fi
 if [ "$DOWNLOAD" = true ]; then
     if "$PYTHON" -m verbal_code "${MODEL_ARGS[@]}" --download-model; then
         ok "Speech model ready"

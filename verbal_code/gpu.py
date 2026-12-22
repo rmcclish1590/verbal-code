@@ -1111,8 +1111,10 @@ def runtime_report(config: dict, **probes) -> GpuReport | None:
     ``stt.whisper.device`` may use a GPU (``auto`` or ``cuda``). None
     otherwise, so CPU-only engines pay nothing at startup. Sysfs plus one
     ``rocminfo`` run (tens of milliseconds; each probe is capped at 5 s)."""
+    from verbal_code.transcriber import selected_engine
+
     stt = config.get("stt") or {}
-    if stt.get("engine", "whisper") != "whisper":
+    if selected_engine(config) != "whisper":
         return None
     if (stt.get("whisper") or {}).get("device", "auto") not in ("auto", "cuda"):
         return None

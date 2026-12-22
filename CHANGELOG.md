@@ -437,6 +437,16 @@ below as MCC-NN).
 
 ### Changed
 
+- A fresh install on a machine with a Vulkan GPU now defaults to Parakeet TDT
+  0.6B v2 on the GPU
+  ([MCC-252](https://linear.app/mcclish-products/issue/MCC-252)): faster than
+  Whisper on ROCm (54 / 113 ms against 293 / 361 ms for a 3.8 / 15 s clip)
+  with a sixth of the RAM. Without a usable Vulkan GPU the default stays
+  Parakeet on the CPU, and an existing install keeps its selection. The ROCm
+  build of CTranslate2 and AMD's libraries are downloaded only when Whisper
+  is chosen. An install without a terminal takes the same defaults, a config
+  with no `stt.engine` follows the installer's default instead of Whisper,
+  and `--doctor` judges the GPU the selected engine uses.
 - Lower RAM use on every engine (MCC-211): at startup the app pins glibc's
   mmap threshold at 128 KiB, so freed model memory goes back to the system
   instead of staying in the heap. In use after a dictation, Parakeet drops
