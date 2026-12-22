@@ -204,9 +204,8 @@ default: streaming costs continuous inference during recording.
 
 **Whisper models** (accuracy vs speed):
 
-- **whisper** — batched single-pass on release; widest model choice. Used when
-  `stt.engine` is unset.
-- **parakeet** (template default) — NVIDIA Parakeet TDT (INT8, onnxruntime): faster and more
+- **whisper** — batched single-pass on release; widest model choice.
+- **parakeet** (default without a Vulkan GPU) — NVIDIA Parakeet TDT (INT8, onnxruntime): faster and more
   accurate than Whisper's distil models on CPU, with punctuation and
   capitalisation. Batch on release; recordings over 25s are split at pauses.
   The installer downloads it from Hugging Face (~660 MB; the 110M model is
@@ -232,7 +231,7 @@ default: streaming costs continuous inference during recording.
   parakeet engine), retries the dictation there so no text is lost, shows
   one notification with the reason, and tries the GPU again after later
   dictations. The tray then says "on CPU". `gpu_required: true` turns the
-  fallback into an error instead, as for Whisper. The installer offers it as option 8
+  fallback into an error instead, as for Whisper. With a Vulkan GPU it is the default
   and installs its two wheels by pinned SHA-256; the 730 MB model file is
   downloaded into `~/.cache/verbal-code/gguf/` and checked (size and
   SHA-256) before its first load.
