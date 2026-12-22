@@ -915,3 +915,21 @@ class TestMarkdown:
                            processed_wer=0.047, misses=[None] * 15)
         assert bench.format_set_markdown([s]).splitlines()[2] == \
             "| parakeet `m` | cpu | 6.6% | 4.7% | 15 of 50 |"
+
+
+@pytest.mark.parametrize("script", ["gate1_app", "last_words", "benchmark_cpu"])
+def test_the_scripts_import_only_names_that_exist(script):
+    """They import inside functions, so nothing else notices a removed name."""
+    import ast
+    import importlib
+
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", f"{script}.py")
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "verbal_code"):
+            module = importlib.import_module(node.module)
+            for name in node.names:
+                if not hasattr(module, name.name):
+                    importlib.import_module(f"{node.module}.{name.name}")
