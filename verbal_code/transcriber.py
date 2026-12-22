@@ -1806,10 +1806,19 @@ def current_selection(config: dict) -> tuple[str, str]:
 
 def apply_selection(config: dict, engine: str, model: str) -> None:
     """Write an (engine, model) choice into ``config`` in place."""
+    from verbal_code.config_store import add_key
+
     stt_cfg = config.setdefault("stt", {})
-    stt_cfg["engine"] = engine
+    if "engine" in stt_cfg:
+        stt_cfg["engine"] = engine
+    else:
+        add_key(stt_cfg, "engine", engine)
     section, key, _ = _model_key(engine)
-    stt_cfg.setdefault(section, {})[key] = model
+    if stt_cfg.get(section) is None:
+        stt_cfg.pop(section, None)
+        add_key(stt_cfg, section, {key: model})
+    else:
+        stt_cfg[section][key] = model
 
 
 def create_transcriber(config: dict) -> TranscriberBase:

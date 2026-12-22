@@ -155,6 +155,16 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
     echo "${FAKE_VULKAN_LINE:-vulkan_device=none missing=none}"
     exit 0
 fi
+# The engine move offer (MCC-255): FAKE_MOVE=yes|fail|wait, else silent.
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.engine_move ]; then
+    echo "move ${*:3}" >> "$FAKE_LOG"
+    case "${FAKE_MOVE:-}" in
+        yes) sed -i 's/engine: parakeet/engine: transcribe_cpp/' "$5" ;;
+        fail) echo "The move failed (checksum)" >&2; exit 1 ;;
+        wait) echo $$ > "$FAKE_LOG.move-pid"; sleep 30 ;;
+    esac
+    exit 0
+fi
 # install.sh reads the configured model through the app's own code.
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
     selection=${FAKE_SELECTION:-parakeet nemo-parakeet-tdt-0.6b-v2}
@@ -1357,3 +1367,62 @@ def test_update_warms_after_the_deploy_and_keeps_the_recorded_mesa(sandbox):
     result = sandbox.run(FAKE_WARMUP="warm")
     assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
     assert "mesa_version=26.1.0" not in _stamp(sandbox)
+
+
+class TestEngineMove:
+    """The offer to move to Parakeet on the GPU (MCC-255); the offer itself
+    is tested in tests/test_engine_move.py."""
+
+    def test_runs_after_the_deploy_and_before_the_restart(self, sandbox):
+        sandbox.install()
+        _write_exe(sandbox.launcher, LIVE_LAUNCHER)
+        old = sandbox.start_app()
+        result = sandbox.run(FAKE_MOVE="yes")
+        assert result.returncode == 0, _output(result)
+        assert sandbox.wait_for_new_app(old) is not None
+        assert "User data unchanged" in _output(result)
+        assert "engine: transcribe_cpp" in (
+            sandbox.config_dir / "config.yaml").read_text()
+        calls = sandbox.calls()
+        move = calls.index(
+            f"move --update --config {sandbox.config_dir}/config.yaml")
+        assert move > calls.index(sandbox.real_installs()[0])
+
+    def test_a_failed_move_does_not_fail_the_update(self, sandbox):
+        sandbox.install()
+        result = sandbox.run(FAKE_MOVE="fail")
+        assert result.returncode == 0, _output(result)
+        assert "The move failed" in _output(result)
+        assert "version=0.1.0" in sandbox.stamp.read_text()
+
+    def test_ctrl_c_at_the_offer_still_restarts_the_app(self, sandbox):
+        sandbox.install()
+        _write_exe(sandbox.launcher, LIVE_LAUNCHER)
+        old = sandbox.start_app()
+        sandbox.extra_env["FAKE_MOVE"] = "wait"
+        proc = subprocess.Popen(
+            ["bash", str(sandbox.repo / "update.sh")], env=sandbox.env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            start_new_session=True)
+        waiting = Path(f"{sandbox.log}.move-pid")
+        for _ in range(400):
+            if waiting.exists():
+                break
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGINT)
+        out, _ = proc.communicate(timeout=30)
+        assert proc.returncode == 0, out
+        assert "version=0.1.0" in sandbox.stamp.read_text()
+        assert sandbox.wait_for_new_app(old) is not None
+
+    def test_the_answer_survives_later_updates(self, sandbox):
+        sandbox.install()
+        with sandbox.stamp.open("a") as f:
+            f.write("engine_move=declined\n")
+        assert sandbox.run().returncode == 0
+        assert sandbox.stamp.read_text().count("engine_move=declined") == 1
+
+    def test_a_dry_run_does_not_ask(self, sandbox):
+        sandbox.install()
+        assert sandbox.run("--dry-run").returncode == 0
+        assert not [c for c in sandbox.calls() if c.startswith("move")]

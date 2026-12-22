@@ -335,9 +335,13 @@ else
     diff "$WORK_DIR/user-data.before" "$WORK_DIR/user-data.after" >&2 || true
 fi
 
+# The one change to the user's config an update can make, and only on a yes
+# (MCC-255). After the check above, which proves the update itself made none.
+offer_engine_move
+
 # New options in the repo's config template that the user's config doesn't
 # set. The code supplies their defaults, so this is information, not a fix:
-# the user's config is never rewritten.
+# the user's config is never rewritten for them.
 NEW_OPTIONS=$(python3 - "$SCRIPT_DIR/config.yaml" "$CONFIG_DIR/config.yaml" 2>/dev/null <<'PY' || true
 import sys, yaml
 with open(sys.argv[1]) as f:

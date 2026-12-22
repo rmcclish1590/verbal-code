@@ -79,13 +79,29 @@ the app. The update builds the code and stops a running Verbal Code, then
 replaces only the application files: the venv's packages, the launcher,
 the desktop entry and the icon. Then it restarts the app. Your config,
 saved hotkeys and model, dictionary, logs and downloaded models are never
-touched; the script checksums them before and after and confirms they're
+touched, except for the engine move below if you accept it; the script checksums them before and after and confirms they're
 unchanged. Optional engines you already installed (moonshine, vosk) are
 kept. If the build fails, nothing changes. If the deploy fails or is
 interrupted, the script restores the previous version from a temporary
 backup. The summary shows the old and new version and commit. It also
 lists any options in the repo's `config.yaml` that your config doesn't set
-yet (their defaults apply; your config is never rewritten).
+yet (their defaults apply; your config is never rewritten for them).
+
+#### Moving to Parakeet on the GPU
+
+If your config selects Whisper, Parakeet on the CPU or sherpa and the machine
+has a usable Vulkan GPU, an update run in a terminal offers once to move you
+to Parakeet on the GPU (`stt.engine: transcribe_cpp`), with the measured
+difference. On a yes it downloads and checks the model (730 MB) first, then
+changes the engine in your config. Every other setting and comment stays, and
+a comment above the changed line records the old engine, model and date. If
+the download fails, the config isn't changed.
+
+Your answer is remembered. To be asked again, run `verbal-code
+--migrate-engine`. To go back, choose the old model in the tray's Model menu.
+Without a terminal, the update only prints that the move is available. With
+live typing on (`stt.streaming_enabled: true`) it isn't offered, because the
+GPU engine can't type live yet.
 
 ### After upgrading Linux Mint
 

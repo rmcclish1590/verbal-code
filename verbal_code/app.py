@@ -2074,6 +2074,12 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "with --set-model, the newly selected one",
     )
     parser.add_argument(
+        "--migrate-engine",
+        action="store_true",
+        help="Offer again to move from Whisper, Parakeet on the CPU or sherpa "
+        "to Parakeet on the GPU, and exit",
+    )
+    parser.add_argument(
         "--whisper-gpu",
         action="store_true",
         help="With --set-model whisper MODEL: also set stt.whisper.device and "
@@ -2130,6 +2136,12 @@ def main() -> None:
         from verbal_code.doctor import run_doctor, run_fix
 
         sys.exit(run_fix(config) if args.fix else run_doctor(config))
+    if args.migrate_engine:
+        # Before validate_config: the current engine may be what is broken.
+        from verbal_code.engine_move import offer
+
+        sys.exit(offer(config, resolve_config_path(args.config), update=False,
+                       interactive=sys.stdin.isatty()))
     if args.list_devices:
         _run_list_devices()
         sys.exit(0)
