@@ -187,8 +187,15 @@ injection:
   delay_ms: 0
   # With method "auto": dictations this many characters or longer are pasted
   # via the clipboard instead of typed (instant, regardless of length).
-  # 0 disables the switch and always types.
+  # 0 disables the switch and always types (line breaks too, see multiline).
   clipboard_threshold: 100
+  # With method "auto" on X11: "paste" pastes a dictation that has line breaks
+  # inside it ("new line", "bullet point"), however short, because a typed
+  # line break is the Enter key: chat apps send the message at the first one,
+  # and list editors add a second bullet. A line break at the very end is
+  # still typed. "type" types them all; use it if you dictate several lines
+  # into a terminal that doesn't paste with Ctrl+V.
+  multiline: "paste"
   # Spoken commands: "period", "comma", "question mark", "exclamation mark",
   # "colon", "semicolon", "ellipsis", "new line", "new paragraph", "full stop",
   # "bullet point" (starts a new line with bullet_marker).

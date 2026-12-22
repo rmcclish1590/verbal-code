@@ -21,6 +21,12 @@ below as MCC-NN).
   `injection.bullet_marker` takes `"-"` (default), `"•"` or `"*"`, and
   `injection.punctuation_commands: false` turns the command off with the
   others.
+- `injection.multiline`: a dictation with line breaks inside it is pasted as
+  one block, however short
+  ([MCC-251](https://linear.app/mcclish-products/issue/MCC-251)). Typed line
+  breaks are the Enter key, so chat apps sent the message at the first one
+  and list editors doubled the bullets. Applies to `method: "auto"` on X11;
+  `"type"` restores the old behavior.
 - A "last words" test set and score for cut-off dictation endings
   ([MCC-246](https://linear.app/mcclish-products/issue/MCC-246)).
   `scripts/last_words.py` cuts the personal set's recordings the way a
@@ -465,6 +471,11 @@ below as MCC-NN).
   restricted to owner-only permissions (0600) (MCC-38).
 
 ### Fixed
+
+- "hello new line" lost its line break in GTK editors and LibreOffice on Mint
+  27, where `xdotool type` sends a line break as the Linefeed key, which they
+  ignore. With `method: "auto"` a line break at the end is now the Return key
+  ([MCC-251](https://linear.app/mcclish-products/issue/MCC-251)).
 
 - Quiet last words are no longer deleted by the silence trim
   ([MCC-248](https://linear.app/mcclish-products/issue/MCC-248)). The end of

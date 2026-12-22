@@ -192,6 +192,16 @@ class TestNumericConfigValidation:
             validate_config(self._config(injection__bullet_marker=marker))
         assert "injection.bullet_marker must be one of" in caplog.text
 
+    @pytest.mark.parametrize("mode", ["paste", "type"])
+    def test_multiline_modes_pass(self, mode):
+        validate_config(self._config(injection__multiline=mode))
+
+    @pytest.mark.parametrize("mode", ["", "Paste", "clipboard", None, True, 0])
+    def test_other_multiline_modes_exit(self, mode, caplog):
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config(self._config(injection__multiline=mode))
+        assert "injection.multiline must be one of" in caplog.text
+
     def test_cpu_threads_in_range_passes(self):
         validate_config(self._config(stt__cpu_threads=6))
 

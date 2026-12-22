@@ -669,6 +669,7 @@ injection:
   method: "auto"           # auto|xdotool|clipboard|ydotool
   delay_ms: 0              # delay between keystrokes, in ms PER CHARACTER
   clipboard_threshold: 100 # auto only: paste texts this long instead of typing
+  multiline: "paste"       # auto only: paste texts with line breaks inside ("type" to type them)
   punctuation_commands: true # "period", "new line", "bullet point", ...
   bullet_marker: "-"       # what "bullet point" types: "-", "•" or "*"
 ```
@@ -681,6 +682,20 @@ With `method: auto`, short dictations are typed (feels natural, no clipboard
 touch) while dictations of `clipboard_threshold` characters or more are pasted
 via the clipboard, landing instantly regardless of length. Set it to `0` to
 always type; an explicit `method` disables the automatic switch entirely.
+
+A dictation with line breaks inside it ("new line", "bullet point") is pasted
+too, however short (MCC-251). A typed line break is the Enter key: Slack,
+Claude and other chat apps would send the message at the first one, and
+editors that continue lists would add a second bullet to every line. Pasted,
+it arrives as one block, and the clipboard is restored as for long dictations.
+
+- A line break only at the very end ("hello new line") is typed as the Return
+  key, so a dictated terminal command still runs. In a chat app it sends the
+  message.
+- The paste is Ctrl+V, which many terminals don't take as paste. If you
+  dictate several lines into one, set `multiline: "type"`.
+- `clipboard_threshold: 0` types line breaks as well, and so do Wayland
+  sessions, where ydotool types everything.
 
 `punctuation_commands` (default on) turns spoken commands into punctuation and
 formatting: "period" / "full stop", "comma", "question mark", "exclamation
