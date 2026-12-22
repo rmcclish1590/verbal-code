@@ -121,7 +121,7 @@ class _Session:
         _Session.busy = True
         return _Stream(family)
 
-    def run(self, pcm):
+    def run(self, pcm, vocabulary=None):
         if _Session.busy:
             raise RuntimeError("Busy")
         if pcm.any():  # the engine's per-load warm-up is silence
@@ -162,6 +162,9 @@ class Model:
         self.device = device
         self.capabilities = types.SimpleNamespace(
             supports_streaming=bool(_knob("streams")))
+
+    def supports(self, feature):
+        return feature == "vocabulary"
 
     def session(self, n_threads):
         return _Session(self.cpu)

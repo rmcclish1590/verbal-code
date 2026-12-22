@@ -536,6 +536,17 @@ def apply_overrides(config: dict, overrides: list[str]) -> dict:
     return config
 
 
+def _user_terms() -> list[str]:
+    from verbal_code.app import dictionary_terms, load_config
+    from verbal_code.dictionary import DictionaryStore, default_dictionary_path
+
+    dictionary = load_config(None).get("dictionary") or {}
+    if not dictionary.get("enabled", True):
+        return []
+    return dictionary_terms(DictionaryStore(
+        dictionary.get("path") or default_dictionary_path()))
+
+
 def benchmark_config(
     engine: str, model: str, device: str, cpu_threads: int | None,
     overrides: list[str] | None = None,
@@ -616,6 +627,11 @@ def benchmark_model(
         with sampler:
             transcriber = create_transcriber(
                 benchmark_config(engine, model, device, cpu_threads, overrides))
+            if hasattr(transcriber, "vocabulary"):
+                # The user's dictionary terms as hints, as in the app
+                # (MCC-253). --set stt.transcribe_cpp.vocabulary_hints=false
+                # measures without them.
+                transcriber.vocabulary = _user_terms
             result.live = transcriber.supports_live_streaming
             # Live typing picks its own model (MCC-256).
             result.model = getattr(transcriber, "model_name", None) or model

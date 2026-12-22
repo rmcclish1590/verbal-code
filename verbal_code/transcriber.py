@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Any
 
 import numpy as np
@@ -238,9 +238,15 @@ class TranscribeCppTranscriber(TranscriberBase):
         requested_device: str = "auto",
         gpu_required: bool = False,
         cpu_threads: int | None = None,
+        vocabulary_hints: bool = True,
     ):
         self.model_name = model_name
         self.n_threads = n_threads
+        #: Pass the dictionary's terms to the engine (MCC-253).
+        self.vocabulary_hints = vocabulary_hints
+        #: Returns the terms, asked before every dictation so an edit counts
+        #: at once; the app sets it. None: no dictionary, no hints.
+        self.vocabulary: Callable[[], list[str]] | None = None
         self.sample_rate = sample_rate
         #: The Vulkan device to open: the installer's choice (MCC-232); None
         #: lets the engine choose (an install that predates it).
@@ -349,6 +355,7 @@ class TranscribeCppTranscriber(TranscriberBase):
             self._on_gpu()
             logger.info("transcribe.cpp model loaded and warmed up in %.2fs",
                         time.monotonic() - t0)
+            self._note_vocabulary(engine)
             self._memory_event("after worker start")
 
     def _memory_event(self, event: str) -> None:
@@ -373,6 +380,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         self.device = "cpu"
         logger.info("transcribe.cpp model loaded on the CPU in %.2fs "
                     "(threads=%d)", time.monotonic() - t0, self.cpu_threads)
+        self._note_vocabulary(cpu)
         self._memory_event("after worker start")
 
     def _require_gpu(self, fallback: _Fallback) -> None:
@@ -554,6 +562,26 @@ class TranscribeCppTranscriber(TranscriberBase):
             logger.debug("Dropping a stream failed: %s", type(exc).__name__)
         self._stream_closed.set()
 
+    def _note_vocabulary(self, engine: Any) -> None:
+        if self.vocabulary_hints and not engine.supports_vocabulary:
+            logger.info("The model '%s' takes no vocabulary hints: the "
+                        "dictionary only corrects its text afterwards",
+                        self.model_name)
+
+    def _vocabulary_terms(self) -> list[str]:
+        """The dictionary's terms for this dictation. Never raises: a hint
+        problem must not look like a GPU failure. Never logs a term (the
+        privacy rule)."""
+        if not self.vocabulary_hints or self.vocabulary is None:
+            return []
+        try:
+            # The library takes C strings: a NUL would make it refuse the run.
+            return [t for t in self.vocabulary() if t.strip() and "\0" not in t]
+        except Exception as exc:  # noqa: BLE001 — dictate without hints
+            logger.warning("Could not read the dictionary for vocabulary "
+                           "hints (%s)", type(exc).__name__)
+            return []
+
     def _transcribe_with(self, engine: Any, audio: np.ndarray) -> str:
         """Cut at quiet points into windows of at most
         ``TCPP_CHUNK_SECONDS``."""
@@ -566,13 +594,14 @@ class TranscribeCppTranscriber(TranscriberBase):
             return ""
         t0 = time.monotonic()
         parts: list[str] = []
+        terms = self._vocabulary_terms()
         with self._lock:
             for segment in split_at_quiet_points(
                 audio, self.sample_rate, TCPP_CHUNK_SECONDS
             ):
                 if len(segment) / self.sample_rate < _MIN_SECONDS:
                     continue
-                text = engine.transcribe(segment)
+                text = engine.transcribe(segment, terms)
                 if text:
                     parts.append(text)
         logger.info("transcribe.cpp transcription done in %.2fs",
@@ -758,4 +787,5 @@ def create_transcriber(config: dict) -> TranscriberBase:
         gpu_required=tcpp_cfg.get("gpu_required", False),
         # On the CPU; None means one per physical core (physical_core_count).
         cpu_threads=stt_cfg.get("cpu_threads"),
+        vocabulary_hints=tcpp_cfg.get("vocabulary_hints", True),
     )

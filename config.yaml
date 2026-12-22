@@ -51,6 +51,10 @@ stt:
     # and the tray in the error state with the reason; the next dictation
     # tries the GPU again.
     gpu_required: false
+    # Give the engine your dictionary's terms while it listens, so it can
+    # recognise them; the dictionary still corrects the text afterwards.
+    # Live typing (streaming_enabled) uses only the correction.
+    vocabulary_hints: true
 
 audio:
   sample_rate: 16000

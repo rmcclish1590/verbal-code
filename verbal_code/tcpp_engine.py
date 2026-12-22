@@ -10,7 +10,8 @@ the same file on the CPU, for the fallback (MCC-260).
 
 The library's own log lines go to the ``verbal_code.transcribe_cpp`` logger
 at DEBUG. They describe devices and buffers, never transcripts (the
-privacy rule), and transcript text is never logged here.
+privacy rule), and transcript text is never logged here. The one line that
+quotes the user, about a vocabulary term, has the term removed.
 
 The library allows one compute call at a time per model; callers serialize
 :meth:`Engine.transcribe` (the transcriber's lock does).
@@ -21,9 +22,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -126,6 +128,10 @@ def check_vram(device: Any, need: int | None) -> None:
 
 def _route_library_log(level: int, message: str) -> None:
     message = message.rstrip()
+    if "vocabulary" in message:
+        # "vocabulary term 'x' has characters the model cannot write": x is
+        # the user's, often a name or an email address (MCC-253).
+        message = re.sub(r"'.*'", "'...'", message, flags=re.DOTALL)
     if message:
         _log.debug("%s", message)
 
@@ -177,6 +183,8 @@ class Engine:
         self._committed = ""  # what the open stream has returned so far
         #: The device the model runs on, once loaded.
         self.device: Any = None
+        #: The loaded model takes vocabulary hints (MCC-253).
+        self.supports_vocabulary = False
 
     @property
     def loaded(self) -> bool:
@@ -206,6 +214,7 @@ class Engine:
             model.close()
             raise
         self._model, self._session, self.device = model, session, model.device
+        self.supports_vocabulary = bool(model.supports("vocabulary"))
         _log.info("transcribe.cpp model on %s (%d threads)",
                   vulkan.describe(self.device),
                   self.n_threads)
@@ -223,9 +232,13 @@ class Engine:
             self.stream_feed(np.concatenate([silence, silence]))
             self.stream_finish()
 
-    def transcribe(self, pcm: np.ndarray) -> str:
-        """Text for mono 16 kHz float32 ``pcm``."""
-        result = self._session.run(np.ascontiguousarray(pcm, dtype=np.float32))
+    def transcribe(self, pcm: np.ndarray, vocabulary: Sequence[str] = ()) -> str:
+        """Text for mono 16 kHz float32 ``pcm``. ``vocabulary``: terms the
+        model should expect, ignored when it doesn't support them."""
+        hints = ({"vocabulary": list(vocabulary)}
+                 if vocabulary and self.supports_vocabulary else {})
+        result = self._session.run(np.ascontiguousarray(pcm, dtype=np.float32),
+                                   **hints)
         return result.text.strip()
 
     # ── Live typing (MCC-256) ──

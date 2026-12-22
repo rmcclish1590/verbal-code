@@ -42,6 +42,7 @@ import struct
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from typing import Any, BinaryIO
 
 import numpy as np
@@ -130,6 +131,8 @@ class WorkerEngine:
         self._io_lock = threading.Lock()
         #: The device the model runs on (its description), once loaded.
         self.device: str | None = None
+        #: The loaded model takes vocabulary hints (MCC-253).
+        self.supports_vocabulary = False
 
     @property
     def loaded(self) -> bool:
@@ -168,11 +171,14 @@ class WorkerEngine:
             self.close()
             raise
         self.device = reply["device"]
+        self.supports_vocabulary = reply.get("vocabulary", False)
 
-    def transcribe(self, pcm: np.ndarray) -> str:
-        """Text for mono 16 kHz float32 ``pcm``, from the worker."""
+    def transcribe(self, pcm: np.ndarray, vocabulary: Sequence[str] = ()) -> str:
+        """Text for mono 16 kHz float32 ``pcm``, from the worker, with
+        ``vocabulary`` (the user's dictionary terms) as hints."""
         data = np.ascontiguousarray(pcm, dtype=np.float32).tobytes()
-        _, text = self._call({"op": "transcribe"}, data)
+        _, text = self._call({"op": "transcribe",
+                              "vocabulary": list(vocabulary)}, data)
         return text.decode()
 
     def stream_reset(self) -> None:
@@ -325,10 +331,12 @@ def worker_main(argv: list[str] | None = None) -> int:
                         vram_need=request.get("vram_need"),
                         backend=request.get("backend", "vulkan"))
                     engine.load()
-                    send({"device": vulkan.describe(engine.device)})
+                    send({"device": vulkan.describe(engine.device),
+                          "vocabulary": engine.supports_vocabulary})
                 elif op == "transcribe":
                     pcm = np.frombuffer(payload, dtype=np.float32)
-                    send({}, engine.transcribe(pcm).encode())
+                    send({}, engine.transcribe(
+                        pcm, request.get("vocabulary") or ()).encode())
                 elif op == "stream_feed":
                     pcm = np.frombuffer(payload, dtype=np.float32)
                     send({}, engine.stream_feed(pcm).encode())

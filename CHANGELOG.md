@@ -24,6 +24,14 @@ below as MCC-NN).
   `docs/phase-2-results.md` has every Phase 2 target, the CPU-only numbers and
   the comparison with the Mint 27 baseline. `scripts/gate1_app.py` takes
   `--device cpu` and `--tail-ms`.
+- Your dictionary's terms are given to the transcribe_cpp engine as
+  vocabulary hints while it listens
+  ([MCC-253](https://linear.app/mcclish-products/issue/MCC-253)), not only
+  applied to the text afterwards. Over 900 test dictations, terms typed
+  correctly went from 158 to 180 of 180, with no term inserted where none was
+  spoken and no added latency up to 500 terms. An edit in the dictionary
+  window counts from the next dictation. Live typing doesn't use the hints.
+  `stt.transcribe_cpp.vocabulary_hints: false` turns it off.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two

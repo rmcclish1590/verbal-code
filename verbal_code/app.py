@@ -316,6 +316,11 @@ def _assert_tcpp_device(config: dict) -> None:
         logger.error("stt.transcribe_cpp.gpu_required must be true or false, "
                      "got %r", required)
         sys.exit(1)
+    hints = tcpp_cfg.get("vocabulary_hints", True)
+    if not isinstance(hints, bool):
+        logger.error("stt.transcribe_cpp.vocabulary_hints must be true or "
+                     "false, got %r", hints)
+        sys.exit(1)
     if required and device == "cpu":
         logger.error("stt.transcribe_cpp.gpu_required is true but "
                      "stt.transcribe_cpp.device is 'cpu'; use 'auto'")
@@ -477,6 +482,12 @@ def watch_memory(transcriber: object, selection: tuple[str, str]) -> None:
 
 
 
+def dictionary_terms(store) -> list[str]:
+    """The enabled terms of a DictionaryStore: the correct spellings only,
+    never their known wrong ones."""
+    return [entry.term for entry in store.entries if entry.enabled]
+
+
 def _is_ydotoold_missing(exc: BaseException) -> bool:
     """The injector's fixed message for a stopped ydotool daemon: safe to
     show, it never contains dictated text."""
@@ -570,6 +581,7 @@ class VerbalCode:
         )
         self.transcriber = create_transcriber(config)
         watch_memory(self.transcriber, current_selection(config))
+        self._give_vocabulary(self.transcriber)
         self.injector = create_injector(config)
         self.text_processor = TextProcessor(
             punctuation_commands=config.get("injection", {}).get(
@@ -878,6 +890,7 @@ class VerbalCode:
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
             watch_memory(transcriber, (engine, model))
+            self._give_vocabulary(transcriber)
             if self._replace_model(engine, model, transcriber):
                 self._finish_switch(engine, model)
         except Exception as exc:
@@ -1653,6 +1666,14 @@ class VerbalCode:
             )
             return
         logger.info("Added a spelled dictionary candidate (%d chars)", len(term))
+
+    def _give_vocabulary(self, transcriber: object) -> None:
+        """Let an engine that takes vocabulary hints (transcribe_cpp,
+        MCC-253) read the dictionary's terms before each dictation."""
+        if hasattr(transcriber, "vocabulary"):
+            transcriber.vocabulary = lambda: (  # type: ignore[attr-defined]
+                dictionary_terms(self.dictionary_store)
+                if self._dictionary_enabled else [])
 
     def _apply_dictionary(self, text: str) -> str:
         """Correct known-mangled terms before punctuation/capitalization
