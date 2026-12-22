@@ -8,11 +8,11 @@ import logging
 import os
 import sys
 import threading
+import tomllib
 import types
 
 import numpy as np
 import pytest
-import tomllib
 
 from verbal_code import gguf_models, tcpp_wheels
 from verbal_code.gguf_models import GgufModel

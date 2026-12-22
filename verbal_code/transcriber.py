@@ -126,7 +126,7 @@ class TranscriberBase(ABC):
         """Reset any internal state between dictation sessions."""
         ...
 
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str, None, None]:
+    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
         """Accumulate ``chunk`` and yield incremental text when available.
 
         The default implementation yields nothing; engines without streaming
@@ -746,7 +746,7 @@ class WhisperTranscriber(TranscriberBase):
         )
         return text
 
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str, None, None]:
+    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
         """Accumulate ``chunk`` and yield a text delta when the buffer is large
         enough."""
         if self._model is None:
@@ -884,7 +884,7 @@ class VoskTranscriber(TranscriberBase):
         logger.info("Vosk transcription done in %.2fs", time.monotonic() - t0)
         return text
 
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str, None, None]:
+    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
         """Feed ``chunk`` to the recognizer; yield each utterance as it finalises."""
         if self._model is None:
             self.load_model()
@@ -1279,7 +1279,7 @@ class SherpaOnnxTranscriber(TranscriberBase):
         text: str = self._recognizer.get_result(stream).strip()
         return text
 
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str, None, None]:
+    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
         """Feed ``chunk``; yield an utterance each time an endpoint is detected."""
         if self._recognizer is None:
             self.load_model()
