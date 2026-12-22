@@ -99,7 +99,7 @@ DEFAULT_ENGINES = (
 # scoring: engines write them as marks, as words, or both.
 _COMMANDS = re.compile(
     r"\b(?:new paragraph|new ?line|full stop|period|comma|question mark|"
-    r"exclamation (?:mark|point)|semicolon|colon|ellipsis|"
+    r"exclamation (?:mark|point)|semicolon|colon|ellipsis|bullet[ -]?point|"
     r"(?:begin|finish) address)\b",
     re.IGNORECASE,
 )

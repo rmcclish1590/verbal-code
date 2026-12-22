@@ -182,6 +182,16 @@ class TestNumericConfigValidation:
     def test_release_tail_in_range_passes(self, tail):
         validate_config(self._config(audio__release_tail_ms=tail))
 
+    @pytest.mark.parametrize("marker", ["-", "\u2022", "*"])
+    def test_bullet_markers_pass(self, marker):
+        validate_config(self._config(injection__bullet_marker=marker))
+
+    @pytest.mark.parametrize("marker", ["", "->", "- ", None, 1, ["-"]])
+    def test_other_bullet_markers_exit(self, marker, caplog):
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            validate_config(self._config(injection__bullet_marker=marker))
+        assert "injection.bullet_marker must be one of" in caplog.text
+
     def test_cpu_threads_in_range_passes(self):
         validate_config(self._config(stt__cpu_threads=6))
 

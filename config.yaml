@@ -190,10 +190,15 @@ injection:
   # 0 disables the switch and always types.
   clipboard_threshold: 100
   # Spoken commands: "period", "comma", "question mark", "exclamation mark",
-  # "colon", "semicolon", "ellipsis", "new line", "new paragraph", "full stop".
+  # "colon", "semicolon", "ellipsis", "new line", "new paragraph", "full stop",
+  # "bullet point" (starts a new line with bullet_marker).
   # Sentence starts are capitalised automatically. Disable to type command
   # words literally.
   punctuation_commands: true
+  # What "bullet point" types at the start of the line: "-", "•" or "*"
+  # (keep the quotes). Markdown editors and many chat apps turn "- " into a
+  # real list.
+  bullet_marker: "-"
 
 dictionary:
   # Corrects known-mangled proper nouns, jargon, and acronyms before

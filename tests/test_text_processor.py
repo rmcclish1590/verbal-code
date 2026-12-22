@@ -248,3 +248,123 @@ class TestLiveChunks:
         tp.process("hello comma")
         tp.reset()
         assert tp.process("period") == ". "
+
+
+class TestBulletPoints:
+    """"bullet point" starts a new bulleted line (MCC-250)."""
+
+    @staticmethod
+    def _typed(text: str, **options) -> str:
+        return TextProcessor(**options).process(text).rstrip(" ")
+
+    def test_the_issues_example(self):
+        assert self._typed(
+            "here is the plan bullet point buy milk bullet point call Sam"
+        ) == "Here is the plan\n- Buy milk\n- Call Sam"
+
+    def test_engine_punctuation_around_the_command(self):
+        assert self._typed(
+            "Bullet point, buy milk. Bullet point, call Sam."
+        ) == "- Buy milk\n- Call Sam"
+
+    @pytest.mark.parametrize("command", [
+        "bullet point", "Bullet Point", "BULLET POINT", "bullet-point",
+        "Bullet-point", "bulletpoint", "Bulletpoint",
+    ])
+    def test_spellings(self, command):
+        assert self._typed(f"plan {command} milk") == "Plan\n- Milk"
+
+    @pytest.mark.parametrize("text", [
+        "Two bullet points here", "Two bullet-points here",
+        "Dodge the bullet", "The point is a bullet",
+    ])
+    def test_not_commands(self, text):
+        assert self._typed(text) == text
+
+    @pytest.mark.parametrize("raw, typed", [
+        ("bullet point milk new line thanks.", "- Milk\nThanks."),
+        ("bullet point milk. New paragraph. Thanks.", "- Milk\n\nThanks."),
+        ("bullet point is it done? New line, thanks", "- Is it done?\nThanks"),
+    ])
+    def test_a_break_ends_the_list(self, raw, typed):
+        assert self._typed(raw) == typed
+
+    def test_a_bullet_after_a_break_adds_no_second_break(self):
+        assert self._typed("plan colon new line bullet point milk") == (
+            "Plan:\n- Milk")
+        assert self._typed("plan. New paragraph. Bullet point, milk") == (
+            "Plan\n\n- Milk")
+
+    @pytest.mark.parametrize("raw, typed", [
+        ("Bullet point, is it done? Bullet point, wow!", "- Is it done?\n- Wow!"),
+        ("What do we need? Bullet point, milk.", "What do we need?\n- Milk"),
+        # Only the period that ends the item goes.
+        ("Bullet point, buy milk. It's cheap. Bullet point, go.",
+         "- Buy milk. It's cheap\n- Go"),
+        # Not part of a run or an abbreviation.
+        ("bullet point and so on...", "- And so on..."),
+        ("bullet point in the U.S. bullet point 9 a.m.",
+         "- In the U.S.\n- 9 a.m."),
+    ])
+    def test_marks_at_the_end_of_an_item(self, raw, typed):
+        assert self._typed(raw) == typed
+
+    def test_a_spoken_period_is_kept(self):
+        assert self._typed(
+            "bullet point buy milk, period. Bullet point call Sam period"
+        ) == "- Buy milk.\n- Call Sam."
+
+    def test_other_commands_inside_an_item(self):
+        assert self._typed(
+            "list colon bullet point milk comma eggs question mark bullet point tea"
+        ) == "List:\n- Milk, eggs?\n- Tea"
+
+    def test_a_period_outside_a_list_is_kept(self):
+        assert self._typed("Buy milk.") == "Buy milk."
+
+    def test_an_address_item_keeps_its_case(self):
+        assert self._typed("bullet point ryan@example.com. Bullet point, x") == (
+            "- ryan@example.com\n- X")
+
+    def test_spoken_addresses_in_items(self):
+        from verbal_code.address_itn import AddressNormalizer
+
+        text = AddressNormalizer().normalize(
+            "bullet point jane at example dot com bullet point call Sam")
+        assert self._typed(text) == "- jane@example.com\n- Call Sam"
+
+    @pytest.mark.parametrize("marker", ["-", "\u2022", "*"])
+    def test_marker(self, marker):
+        assert self._typed("a bullet point b", bullet_marker=marker) == (
+            f"A\n{marker} B")
+
+    def test_disabled_with_the_other_commands(self):
+        assert self._typed("plan bullet point milk.", punctuation_commands=False) \
+            == "Plan bullet point milk."
+
+    def test_a_dictation_that_is_only_the_command(self):
+        assert TextProcessor().process("Bullet point.") == "- "
+
+    def test_streamed_segments(self):
+        tp = TextProcessor()
+        assert tp.process("here is the plan") == "Here is the plan "
+        assert tp.process("bullet point buy milk.") == "\n- Buy milk "
+        assert tp.process("and eggs.") == "and eggs "
+        assert tp.process("Bullet point, call Sam") == "\n- Call Sam "
+        assert tp.process("new line") == "\n"
+        assert tp.process("bullet point tea") == "- Tea "
+        assert tp.process("new paragraph all done.") == "\n\nAll done. "
+
+    def test_command_alone_in_a_streamed_segment(self):
+        tp = TextProcessor()
+        tp.process("plan")
+        assert tp.process("bullet point") == "\n- "
+        assert tp.process(", buy milk") == "Buy milk "
+
+    def test_reset_starts_a_new_dictation(self):
+        tp = TextProcessor()
+        tp.process("bullet point buy milk")
+        tp.reset()
+        assert tp.process("bullet point call Sam") == "- Call Sam "
+        tp.reset()
+        assert tp.process("All done.") == "All done. "

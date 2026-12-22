@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from verbal_code.address_itn import looks_like_address
 
@@ -324,6 +325,16 @@ class HybridInjector(InjectorBase):
         return self._typing.is_available() or self._clipboard.is_available()
 
 
+#: ``injection.bullet_marker`` values: what "bullet point" types (MCC-250).
+#: "-" is the default because Markdown editors and chat apps turn "- " at the
+#: start of a line into a real list.
+BULLET_MARKERS = ("-", "\u2022", "*")
+DEFAULT_BULLET_MARKER = "-"
+
+# Stands for "bullet point" in the table below; ``_replace_commands`` types
+# the line break and the marker, which depend on where the bullet lands.
+_BULLET = "bullet"
+
 # Spoken command phrases → replacement text, in the order the alternation
 # tries them (longer phrases first, so "new paragraph" wins over a "new
 # line" prefix). "semicolon" never matches "colon": \b needs a word start.
@@ -338,6 +349,7 @@ _COMMAND_PHRASES: list[tuple[str, str]] = [
     (r"semicolon", ";"),
     (r"colon", ":"),
     (r"ellipsis", "..."),
+    (r"bullet[ -]?point", _BULLET),
 ]
 
 _MARKS = ".,!?;:"
@@ -351,12 +363,15 @@ _MARKS = ".,!?;:"
 # before the word, so the mark attaches to the preceding word. One pass over
 # the text, so no command can take a mark another command produced.
 _COMMAND = re.compile(
-    rf"(?:(?<![{_MARKS}])(?<!\.\w)[{_MARKS}])?\s*"
+    rf"(?P<before>(?<![{_MARKS}])(?<!\.\w)[{_MARKS}])?\s*"
     r"\b(?:" + "|".join(f"(?P<c{i}>{phrase})"
                         for i, (phrase, _) in enumerate(_COMMAND_PHRASES))
     + rf")\b(?P<after>[{_MARKS}](?![{_MARKS}]))?",
     re.IGNORECASE,
 )
+# The period an engine writes at the end of a bullet item (MCC-250). Like
+# the marks above, never part of a run or of a dotted abbreviation.
+_ITEM_PERIOD = re.compile(rf"(?<![{_MARKS}])(?<!\.\w)\.\s*$")
 # The engine ended a sentence after the command word ("first, comma.
 # Finish") and capitalised the next word; when the command's comma, colon
 # or semicolon wins, that capital goes too. Not "I", not a word with
@@ -403,24 +418,71 @@ def _lower_engine_capital(text: str) -> str:
     return match.group(1) + match.group(2).lower() + text[match.end(2):]
 
 
-def _replace_commands(text: str) -> str:
-    parts: list[str] = []
+@dataclass
+class _LineState:
+    """Where the text cursor is, carried from one streamed segment to the
+    next (MCC-250)."""
+
+    at_line_start: bool = True  # nothing typed on this line yet
+    in_item: bool = False  # inside a bullet item
+
+
+def _capitalize_first_letter(text: str) -> str:
+    first_word = text.split(maxsplit=1)[0] if text.split() else ""
+    if looks_like_address(first_word):
+        return text  # ryan@liatrio.com, not Ryan@liatrio.com (MCC-189)
+    for i, char in enumerate(text):
+        if char.isalpha():
+            return text[:i] + char.upper() + text[i + 1 :]
+        if not char.isspace():
+            break
+    return text
+
+
+def _replace_commands(text: str, marker: str, line: _LineState) -> str:
+    """``text`` with every spoken command replaced; updates ``line.in_item``."""
+    out = ""
     end = 0
     lower_next = False
+    item_starts = False
+
+    def plain(words: str) -> str:
+        """The words between two commands, in the case their place needs."""
+        if item_starts:
+            return _capitalize_first_letter(words.lstrip())
+        return _lower_engine_capital(words) if lower_next else words
+
     for match in _COMMAND.finditer(text):
-        between = text[end:match.start()]
-        parts.append(_lower_engine_capital(between) if lower_next else between)
+        out += plain(text[end:match.start()])
         mark = _command_mark(match)
-        parts.append(mark)
-        lower_next = mark in ",;:" and match.group("after") in (".", "!", "?")
+        ends_line = mark == _BULLET or "\n" in mark
+        # A line break takes the engine's mark before it, but a question or
+        # exclamation that ends a bullet item, or leads into one, is kept.
+        if (match.group("before") in ("?", "!")
+                and (mark == _BULLET or (ends_line and line.in_item))):
+            out += match.group("before")
+        if mark == _BULLET:
+            on_new_line = out.endswith("\n") if out else line.at_line_start
+            out += ("" if on_new_line else "\n") + marker + " "
+        else:
+            out += mark
+        if ends_line:
+            line.in_item = mark == _BULLET
+        item_starts = mark == _BULLET
+        lower_next = mark in (",", ";", ":") and match.group("after") in (".", "!", "?")
         end = match.end()
     rest = text[end:]
-    parts.append(_lower_engine_capital(rest) if lower_next else rest)
-    return "".join(parts)
+    if line.in_item:
+        rest = _ITEM_PERIOD.sub("", rest)
+    return out + plain(rest)
 
 
-def _apply_punctuation_commands(text: str) -> str:
-    text = _replace_commands(text)
+def _apply_punctuation_commands(
+    text: str,
+    marker: str = DEFAULT_BULLET_MARKER,
+    line: _LineState | None = None,
+) -> str:
+    text = _replace_commands(text, marker, line or _LineState())
     text = _DUPLICATE_PUNCTUATION.sub(r"\1", text)
     text = _PUNCT_BEFORE_NEWLINE.sub(r"\1", text)
     text = _SPACE_AFTER_NEWLINE.sub(r"\1", text)
@@ -431,13 +493,20 @@ class TextProcessor:
     """Applies lightweight post-processing to raw transcription output.
 
     Translates spoken punctuation/formatting commands ("period", "comma",
-    "new line", ...), capitalises sentence starts, and ensures each segment
-    ends with a separator so consecutive injections do not run together.
+    "new line", "bullet point", ...), capitalises sentence starts, and
+    ensures each segment ends with a separator so consecutive injections do
+    not run together.
     """
 
-    def __init__(self, punctuation_commands: bool = True) -> None:
+    def __init__(
+        self,
+        punctuation_commands: bool = True,
+        bullet_marker: str = DEFAULT_BULLET_MARKER,
+    ) -> None:
         self._capitalize_next: bool = True
         self._commands_enabled = punctuation_commands
+        self._bullet_marker = bullet_marker
+        self._line = _LineState()
         # The last segment ended in a mark: a mark that opens the next one
         # is the same command split across two streamed chunks (MCC-245).
         self._ended_with_mark = False
@@ -448,41 +517,40 @@ class TextProcessor:
         if not text:
             return text
         if self._commands_enabled:
-            text = _apply_punctuation_commands(text)
+            text = _apply_punctuation_commands(
+                text, self._bullet_marker, self._line)
             if self._ended_with_mark:
                 text = _LEADING_MARK.sub("", text)
         if not text.strip():
+            if "\n" in text:  # a segment that is only "new line"
+                self._line.at_line_start = self._capitalize_next = True
             return text
 
         if self._capitalize_next:
-            text = self._capitalize_first_letter(text)
+            text = _capitalize_first_letter(text)
         text = _SENTENCE_START.sub(_capitalize_sentence_start, text)
 
         # Carry sentence state across segments: after "…stop." the next
         # dictation should start capitalised.
-        self._capitalize_next = text.rstrip(" ")[-1] in ".!?\n"
-        self._ended_with_mark = text.rstrip(" ")[-1] in _MARKS
+        last = text.rstrip(" ")[-1]
+        self._capitalize_next = last in ".!?\n"
+        self._ended_with_mark = last in _MARKS
+        self._line.at_line_start = last == "\n"
+        if (self._line.in_item
+                and text.rsplit("\n", 1)[-1].strip() == self._bullet_marker):
+            # The segment ended on the marker itself: the next one opens the
+            # item, and a mark at its start belongs to the command.
+            self._capitalize_next = self._ended_with_mark = True
 
         if not text[-1].isspace():
             text += " "
-        return text
-
-    @staticmethod
-    def _capitalize_first_letter(text: str) -> str:
-        first_word = text.split(maxsplit=1)[0] if text.split() else ""
-        if looks_like_address(first_word):
-            return text  # ryan@liatrio.com, not Ryan@liatrio.com (MCC-189)
-        for i, char in enumerate(text):
-            if char.isalpha():
-                return text[:i] + char.upper() + text[i + 1 :]
-            if not char.isspace():
-                break
         return text
 
     def reset(self) -> None:
         """Reset state so the next segment is treated as a new session start."""
         self._capitalize_next = True
         self._ended_with_mark = False
+        self._line = _LineState()
 
 
 def _build_candidate_list(

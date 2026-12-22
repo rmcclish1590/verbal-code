@@ -1168,7 +1168,7 @@ class TextPipeline:
             DEFAULT_FUZZY_THRESHOLD,
             DictionaryCorrector,
         )
-        from verbal_code.injector import TextProcessor
+        from verbal_code.injector import DEFAULT_BULLET_MARKER, TextProcessor
 
         dictionary = config.get("dictionary") or {}
         self._corrector = None
@@ -1180,6 +1180,8 @@ class TextPipeline:
         self._address = _create_address_normalizer(config, on_spelled=None)
         self._punctuation = (config.get("injection") or {}).get(
             "punctuation_commands", True)
+        self._bullet_marker = (config.get("injection") or {}).get(
+            "bullet_marker", DEFAULT_BULLET_MARKER)
         self._text_processor_cls = TextProcessor
 
     def __call__(self, text: str) -> str:
@@ -1188,7 +1190,9 @@ class TextPipeline:
         if self._address is not None:
             text = self._address.normalize(text)
         # A fresh processor per utterance: each recording is one dictation.
-        processor = self._text_processor_cls(punctuation_commands=self._punctuation)
+        processor = self._text_processor_cls(
+            punctuation_commands=self._punctuation,
+            bullet_marker=self._bullet_marker)
         return processor.process(text).strip()
 
 
