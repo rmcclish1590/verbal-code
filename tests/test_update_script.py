@@ -193,15 +193,21 @@ exec "$FAKE_REAL_PYTHON3" "$@"
 
 # System tools the scripts call that must not touch the real machine.
 FAKE_TOOLS = {
-    # Every system package "installed", except those in FAKE_MISSING_APT.
-    "dpkg": ('for a; do case " ${FAKE_MISSING_APT:-} " in'
-             ' *" $a "*) exit 1 ;; esac; done'),
+    # Every system package "installed", except those in FAKE_MISSING_APT
+    # (never installed) and FAKE_REMOVED_APT (removed, config left behind).
+    "dpkg-query": ('for a; do case " ${FAKE_MISSING_APT:-} " in'
+                   ' *" $a "*) exit 1 ;; esac;'
+                   ' case " ${FAKE_REMOVED_APT:-} " in'
+                   ' *" $a "*) printf config-files; exit 0 ;; esac; done;'
+                   ' printf installed'),
     # Wayland setup checks (MCC-219): group membership and the ydotool daemon.
     "id": 'echo "${FAKE_GROUPS:-users input}"',
     "ydotool": "exit 0",
     "systemctl": 'exit "${FAKE_SYSTEMCTL_RC:-0}"',
-    "apt-cache": "exit 0",
-    "sudo": 'echo "sudo must not run in tests: $*" >&2; exit 1',
+    # Never runs its arguments; a test that expects a call names a log.
+    "sudo": ('[ -n "${FAKE_SUDO_LOG:-}" ] || {'
+             ' echo "sudo must not run in tests: $*" >&2; exit 1; }\n'
+             'echo "$*" >> "$FAKE_SUDO_LOG"; exit "${FAKE_SUDO_RC:-0}"'),
     "gtk-update-icon-cache": "exit 0",
     "update-desktop-database": "exit 0",
     "python3": FAKE_SYSTEM_PYTHON3,
@@ -950,6 +956,64 @@ def test_working_venv_is_healthy_whatever_python3_is_on_path(tmp_path):
              "VC_SYSTEM_PYTHON3": str(other / "python3")},
     ).stdout
     assert "state=healthy" in out
+
+
+# ── System packages (MCC-258) ──
+
+def _sudo_calls(log: Path) -> list[str]:
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_update_asks_for_sudo_once_and_only_for_what_is_missing(sandbox, tmp_path):
+    sandbox.install()
+    log = tmp_path / "sudo.log"
+    result = sandbox.run(FAKE_MISSING_APT="xclip python3-venv", FAKE_SUDO_LOG=log)
+    assert result.returncode == 0, _output(result)
+    calls = _sudo_calls(log)
+    assert len(calls) == 1
+    assert calls[0].endswith('exec apt-get install -y "$@" sh xclip python3-venv')
+    out = _output(result)
+    assert "pastes long dictations through the clipboard" in out
+    assert "creates the app's own Python environment" in out
+    assert "xdotool" not in out
+
+
+def test_nothing_missing_never_runs_sudo(sandbox, tmp_path):
+    sandbox.install()
+    log = tmp_path / "sudo.log"
+    result = sandbox.run(FAKE_SUDO_LOG=log)
+    assert result.returncode == 0, _output(result)
+    assert _sudo_calls(log) == []
+
+
+def test_a_removed_package_counts_as_missing(sandbox):
+    sandbox.install()
+    out = _output(sandbox.run("--dry-run", FAKE_REMOVED_APT="xclip"))
+    assert "System packages to install: xclip" in out
+
+
+def test_a_refused_sudo_stops_with_the_command(sandbox, tmp_path):
+    sandbox.install()
+    before = sandbox.user_data()
+    result = sandbox.run(FAKE_MISSING_APT="xclip", FAKE_SUDO_RC="1",
+                         FAKE_SUDO_LOG=tmp_path / "sudo.log")
+    assert result.returncode != 0
+    assert "sudo apt install xclip" in _output(result)
+    assert sandbox.user_data() == before
+
+
+def test_every_system_package_has_a_reason_and_none_is_for_the_gpu():
+    script = (f'source "{REPO}/scripts/install-lib.sh"; '
+              'for p in "${APT_PACKAGES[@]}" ydotool; do '
+              'echo "$p=${PACKAGE_REASONS[$p]:-}"; done')
+    lines = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                           check=True).stdout.splitlines()
+    assert all(line.partition("=")[2] for line in lines)
+    readme = (REPO / "README.md").read_text()
+    assert all(f"`{line.partition('=')[0]}`" in readme for line in lines)
+    gpu = ("vulkan", "mesa", "rocm", "nvidia", "amdgpu", "cuda", "hip")
+    assert not [line for line in lines
+                if any(word in line.partition("=")[0] for word in gpu)]
 
 
 # ── Wayland (MCC-219) ──
