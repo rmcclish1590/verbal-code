@@ -328,7 +328,9 @@ class TestTemplatePresets:
         assert config["stt"]["streaming_enabled"] is False
         assert "cpu_threads" not in config["stt"]  # unset = physical cores
 
-    def test_live_streaming_preset_validates(self):
+    def test_live_streaming_preset_validates(self, monkeypatch):
+        # The transcribe-cpp wheels aren't installed on CI.
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
         config = self._template()
         config["stt"]["engine"] = "transcribe_cpp"
         config["stt"]["streaming_enabled"] = True
