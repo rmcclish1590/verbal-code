@@ -27,10 +27,10 @@ chmod +x install.sh
 
 ### Supported platforms
 
-| Linux Mint | Ubuntu base | Python | ROCm for Whisper on an AMD GPU | Sessions tested |
-|---|---|---|---|---|
-| 22 | 24.04 (noble) | 3.12 | AMD's repository: ROCm 7.2 in `/opt/rocm` | X11 |
-| 27 | 26.04 (resolute) | 3.14 | Ubuntu's archive: ROCm 7.1 | X11; Wayland set up as in [Wayland](#wayland), not yet checked end to end |
+| Linux Mint | Ubuntu base | Python | Sessions tested |
+|---|---|---|---|
+| 22 | 24.04 (noble) | 3.12 | X11 |
+| 27 | 26.04 (resolute) | 3.14 | X11; Wayland set up as in [Wayland](#wayland), not yet checked end to end |
 
 Other Ubuntu-based desktops with Python 3.10–3.14 should work too; CI runs
 the test suite on 3.10, 3.12 and 3.14. Moving from one Mint release to the
@@ -123,15 +123,9 @@ cd ~/path/to/verbal-code && ./update.sh
 ```
 
 It rebuilds the venv on the new Python with the optional engines you had
-(moonshine, vosk), sets the GPU backend up again, and checks that the app
-starts. Your config, saved hotkey and model, dictionary, logs and
+(moonshine, vosk) and checks that the app starts. Your config, saved hotkey and model, dictionary, logs and
 downloaded models are kept as they are; the script checksums them before
-and after. If the rebuild fails, the old venv is put back. A GPU build
-that can't be set up again (for example because ROCm is gone after the
-upgrade) leaves Whisper on the CPU with a warning instead of failing the
-update; `verbal-code --doctor` then names the packages to install (see
-[GPU acceleration](#gpu-acceleration)), and `verbal-code --doctor --fix`
-switches back to the GPU afterwards.
+and after. If the rebuild fails, the old venv is put back.
 
 To uninstall:
 
@@ -184,10 +178,9 @@ stt:
   cpu_threads: 6       # optional; default = one per physical CPU core
   whisper:
     model: "distil-small.en" # see table below
-    device: "auto"           # auto|cpu|cuda — "cuda" means the GPU on AMD/ROCm too
+    device: "auto"           # auto|cpu|cuda — "cuda" is an NVIDIA GPU
     compute_type: "auto"     # auto = float16 on GPU, int8 on CPU
     device_index: 0          # which GPU, when there are several
-    ct2_allocator: null      # GPU allocator workaround, see GPU acceleration
     language: "en"
     beam_size: 2          # 2 = fast; 5 = slightly more accurate, ~2x slower on CPU
     batch_size: 8            # parallel-decode batch for the batched pipeline
@@ -229,8 +222,7 @@ default: streaming costs continuous inference during recording.
 - **sherpa** — sherpa-onnx streaming transducers for live dictation with
   `streaming_enabled: true`: punctuated, capitalised text appears after each
   pause. Models are downloaded from the sherpa-onnx GitHub releases and
-  verified against a pinned SHA-256 before use. sherpa runs on the CPU only,
-  even with an AMD GPU (sherpa-onnx has no ROCm build). When memory matters,
+  verified against a pinned SHA-256 before use. sherpa runs on the CPU only. When memory matters,
   use the Kroko model: at ~180 MB of RAM in use it is the lightest engine.
 - **moonshine** — fast English-only ASR on onnxruntime (no torch). Lowest
   latency on weak CPUs; great for short dictation. `base` ≈ Whisper-base
@@ -259,20 +251,14 @@ audio. `condition_on_previous_text` is disabled to avoid repetition/hallucinatio
 loops on short dictations.
 
 **Recommended presets.** The installer picks the first one when it finds a
-working GPU backend (AMD with ROCm 7.2+, or NVIDIA), and the second one
-otherwise. The template config ships the second.
+usable Vulkan GPU, and the second one otherwise.
 
 ```yaml
-# GPU: the model and inference live in VRAM, so the app uses ~1 GB of RAM
-# instead of ~1.4 GB with Parakeet, and transcription doesn't load the CPU
-# (benchmark below). Use distil-small.en instead on a card with less than
-# 4 GB of VRAM free.
+# GPU: ~180 MB of RAM and ~0.7 GB of VRAM, released when idle.
 stt:
-  engine: "whisper"
-  whisper:
-    model: "large-v3-turbo"
-    device: "auto"
-    compute_type: "auto"   # float16 on the GPU
+  engine: "transcribe_cpp"
+  transcribe_cpp:
+    model: "parakeet-tdt-0.6b-v2"
 ```
 
 ```yaml
@@ -293,14 +279,11 @@ stt:
     model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 ```
 
-Only Whisper can use the GPU. Parakeet, sherpa, Moonshine and Vosk always run
-on the CPU and in system RAM. For Parakeet on AMD GPUs this was tested and
-rejected: ONNX Runtime's MIGraphX provider loads on an RX 9060 XT, but it fails
-on varying dictation lengths and is slower and uses more RAM than INT8 on the
-CPU (see [docs/parakeet-migraphx-spike.md](docs/parakeet-migraphx-spike.md)).
-The tray's Model menu marks every model
-"(GPU)" or "(CPU)" to match. If you have a working GPU but a CPU-only engine
-selected, `verbal-code --doctor` ends with the command to switch, and the tray
+transcribe_cpp uses the GPU through Vulkan, and Whisper can use an NVIDIA GPU.
+The parakeet, sherpa, Moonshine and Vosk engines always run on the CPU and in
+system RAM. The tray's Model menu marks every model
+"(GPU)" or "(CPU)" to match. If you have a Vulkan GPU but an engine running on
+the CPU, `verbal-code --doctor` ends with the command to switch, and the tray
 says so once (it never changes your config by itself). An existing install
 keeps its engine across `./update.sh`.
 
@@ -310,22 +293,19 @@ whisper; leave it unset to use one thread per physical CPU core.
 **Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
 host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
 
-| Setting | Parakeet (CPU) | sherpa Kroko (CPU) | Whisper `large-v3-turbo` (GPU) | Default |
-|---|---|---|---|---|
-| Before MCC-211 | 1371 MB, 186/489 ms | 181 MB, 67/74 ms | 1018 MB, 363/486 ms | — |
-| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | 179 MB | **947 MB**, 342/497 ms | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
-| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | — | — | off: +15% latency |
-| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | — | — | off: only −9% |
-| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | 181 MB | 985 MB, 356/489 ms | not set: no benefit |
-| `stt.whisper.rocm_hipblaslt: false` | — | — | **403 MB**, 822/1076 ms | off: 2x latency |
-| Whisper CPU threads on the GPU: 2 vs 6 | — | — | 1017 vs 1018 MB, same latency | **2** unless `stt.cpu_threads` is set |
+| Setting | Parakeet (CPU) | sherpa Kroko (CPU) | Default |
+|---|---|---|---|
+| Before MCC-211 | 1371 MB, 186/489 ms | 181 MB, 67/74 ms | — |
+| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | 179 MB | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
+| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | — | off: +15% latency |
+| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | — | off: only −9% |
+| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | 181 MB | not set: no benefit |
 
 The pinned mmap threshold stops glibc from moving large buffers into the
-heap, where freed model memory gets stuck. With the model on the GPU, most of
-the remaining ~650 MB is hipBLASLt's kernel library, which loads on the first
-transcription. `rocm_hipblaslt: false` avoids it at twice the latency.
-`verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX`,
-`MALLOC_MMAP_THRESHOLD_` and `ROCBLAS_USE_HIPBLASLT`. Each engine's library is
+heap, where freed model memory gets stuck. Whisper on an NVIDIA GPU uses 2 CPU
+threads unless `stt.cpu_threads` is set.
+`verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX` and
+`MALLOC_MMAP_THRESHOLD_`. Each engine's library is
 imported only when that engine is selected.
 
 **Idle release.** `stt.release_after_idle_seconds` unloads the model after
@@ -341,8 +321,6 @@ recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
 
 | Engine / model | In use | Released | Reload to first text |
 |---|---|---|---|
-| Whisper `large-v3-turbo` (GPU) | 1017 MB RAM, 2751 MiB VRAM | 942 MB RAM, 537 MiB VRAM | 1.6 s |
-| Whisper `distil-small.en` (GPU) | 1028 MB RAM, 1272 MiB VRAM | 966 MB RAM, 534 MiB VRAM | 0.5 s |
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
 | sherpa Kroko (CPU) | 181 MB RAM | 52 MB RAM | 2.1 s |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (Vulkan, MCC-236) | 51 + 126 MB RAM, 705 MiB VRAM (app + worker) | **50 MB RAM, 0 MiB VRAM** | 0.35 s (0.58 s cold) |
@@ -385,9 +363,6 @@ shorter than the reload waits for it and keeps all of its audio. A reload
 that fails falls back to Parakeet on the CPU, which transcribes that
 dictation.
 
-On the GPU a release mostly frees VRAM. The GPU runtime keeps its host
-memory and about 340–540 MiB of VRAM until the app exits. Most of the reload
-is hidden behind your speech, because it starts when you press the hotkey.
 `600` (10 minutes) suits dictating in bursts. Every unload (idle release or
 model switch) also hands freed heap back to the system with glibc's
 `malloc_trim`.
@@ -403,19 +378,20 @@ are more accurate than the multilingual models at the same size:
 | small.en          | ~460MB | Medium  | Better+  | Emails, messages             |
 | distil-medium.en  | ~790MB | Slower  | Better+  | More accuracy on CPU         |
 | distil-large-v3.5 | ~1.5GB | Slow    | Great    | Best Whisper accuracy on CPU |
-| large-v3-turbo    | ~1.6GB | Slow    | Great    | GPU recommended              |
+| large-v3-turbo    | ~1.6GB | Slow    | Great    | An NVIDIA GPU, or patience   |
 
 Whisper runs one CTranslate2 thread per physical CPU core (6 on a Ryzen 5
-5600G) instead of CTranslate2's default of 4. With a supported GPU it runs
+5600G) instead of CTranslate2's default of 4. With an NVIDIA GPU it runs
 there instead; see [GPU acceleration](#gpu-acceleration).
 
 ## GPU acceleration
 
-Two engines use the GPU. Whisper transcribes on an AMD or NVIDIA GPU
-through CTranslate2 (ROCm or CUDA). The transcribe_cpp engine runs Parakeet
-on any GPU with a Vulkan driver. Parakeet (onnx), sherpa-onnx, Moonshine and
-Vosk run on the CPU. `./install.sh` detects the GPU and sets it up; there is
-nothing to choose. Without a usable GPU everything works exactly as on CPU.
+The transcribe_cpp engine runs Parakeet on any GPU with a Vulkan driver: AMD,
+NVIDIA or Intel. It is what `./install.sh` sets up and selects when it finds
+such a GPU. Whisper can use an NVIDIA GPU, and nothing else: on an AMD GPU it
+runs on the CPU (see [below](#whisper-on-the-gpu)). The parakeet (onnx),
+sherpa-onnx, Moonshine and Vosk engines run on the CPU. Without a usable GPU
+everything works on the CPU.
 
 **Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
 with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
@@ -426,7 +402,6 @@ with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
 | parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
-| whisper `large-v3-turbo` | cuda float16 | 2.4 | 371 / 503 | 1.38 / 1.60 | 284* / 373* | 1841 | 393 | 1103 | 2752 | 2838 | 0% / 0% |
 
 On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
 
@@ -434,15 +409,13 @@ On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
 |---|---|---|---|---|
 | transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 7.0% | 3.2% | 14 of 50 |
 | parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 6.6% | 4.7% | 15 of 50 |
-| whisper `large-v3-turbo` | cuda float16 | 8.0% | 2.9% | 13 of 50 |
 
 Measured inside the running app, with the speech worker, idle release and
 reload while speaking, it types in 54 / 113 ms and holds 183 MiB of RAM
 (daemon and worker) and 707 MiB of VRAM; after idle release, 41 MiB and no
 VRAM. See [docs/phase-1-results.md](docs/phase-1-results.md) for Gate 1
 (MCC-243) and [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
-for Gate 0 (MCC-227…229). It is an option for now; making it the default
-comes later (Phase 2).
+for Gate 0 (MCC-227…229).
 
 The installer chooses the Vulkan device and records its UUID in
 `~/.local/share/verbal-code/installed-version` as `vulkan_device=`. It
@@ -467,154 +440,41 @@ lists every `GGML_*` setting in effect and where it came from. Mesa prints
 "radv is not a conformant Vulkan implementation" for GFX12 cards; that is
 informational and harmless.
 
-**Supported hardware**
+**Requirements:** x86_64, a Vulkan driver, and the two packages above. The
+installer never installs a GPU driver.
 
-- **AMD Radeon** through ROCm, using the ROCm build of CTranslate2 that the
-  installer downloads, pinned to one version and checked against SHA-256
-  hashes in the repo. RX 9060 / 9060 XT (gfx1200) and the RX 9070 family
-  (gfx1201) are officially supported by ROCm 7.2, as are RX 7900 / 7800 /
-  7700 (gfx1100 / gfx1101). The build also includes gfx1030–1035, gfx1102,
-  gfx1103, gfx1150 and gfx1151, which may work but aren't AMD-certified.
-  Integrated GPUs such as a Ryzen 5600G's (gfx90c) are skipped.
-- **NVIDIA** GPUs that CTranslate2's CUDA 12 build supports, using the
-  regular PyPI build.
+**Checking it.** `verbal-code --doctor` lists the Vulkan devices, the driver,
+the model files, your running app's memory (RSS, PSS and VRAM, the app and its
+speech worker apart) and the device Whisper would use. It ends with a verdict:
+`GPU OK`, `CPU (…)` with the reason, or `CPU (GPU problem: …, fix: …)`. It exits
+1 when the selected engine should use the GPU and can't. It prints "not
+running" when the app isn't started and "unknown" for any figure it can't
+read. Watch `amdgpu_top` or `nvidia-smi` during a dictation to see the GPU
+work.
 
-**Requirements**
+### Whisper on the GPU
 
-- x86_64, Python 3.10–3.15.
-- AMD: **ROCm 7, with more than the basic runtime.** The build links
-  `libamdhip64.so.7`, `libhipblas.so.3` and `libhiprand.so.1`, and those
-  need rocBLAS, rocSOLVER and rocRAND in turn. Where ROCm comes from
-  depends on the Mint release; `verbal-code --doctor` names the right
-  packages for yours.
+Whisper runs on CTranslate2, from PyPI. That build uses the CPU or an NVIDIA
+GPU. For an NVIDIA GPU it needs the driver (`nvidia-smi` works) and the CUDA 12
+cuBLAS and cuDNN 9 libraries, either system-wide or as the
+`nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip packages (see
+[faster-whisper's GPU notes](https://github.com/SYSTRAN/faster-whisper#gpu)).
 
-  **Mint 27 (Ubuntu 26.04): Ubuntu's own ROCm 7.1**, in the regular
-  archive. Nothing else to set up:
+**On an AMD GPU, Whisper runs on the CPU** (MCC-257). With `device: "auto"` the
+app says so once per start and names Parakeet on Vulkan as the engine that uses
+the GPU; `device: "cpu"` silences that. `./update.sh` removes what earlier
+versions installed to run Whisper on AMD GPUs, and prints the space it freed.
+Whisper's models stay selectable in the tray and the installer.
 
-  ```bash
-  sudo apt install rocminfo libamdhip64-7 libhipblas3 libhiprand1
-  ```
-
-  Ubuntu builds rocBLAS without hipBLASLt, and for RDNA4 GPUs (RX 9060 /
-  9070, gfx1200 / gfx1201) it ships only generic kernels, which makes
-  Whisper about 2x slower. For those GPUs, `./install.sh` and `./update.sh`
-  also download **AMD's own ROCm 7.13 libraries**: the two pip wheels AMD
-  publishes for the gfx120X family at `repo.amd.com`, pinned and checked
-  against SHA-256 hashes in `verbal_code/rocm_sdk.py`. That's a 1.4 GB
-  download, and 4.6 GB on disk in `~/.local/share/verbal-code/rocm-sdk/`.
-  Whisper loads them in place of the system's ROCm. They need no `sudo`, a
-  failed download only leaves Whisper on Ubuntu's ROCm, and `./uninstall.sh`
-  removes them. `verbal-code --doctor` shows which libraries Whisper uses,
-  and `verbal-code --doctor --fix` installs them on an existing setup.
-
-  | RX 9060 XT, `large-v3-turbo` | 3.8 s of speech | 14.9 s | Host RAM in use |
-  |---|---|---|---|
-  | Mint 22, AMD's ROCm 7.2 | 362 ms | 469 ms | 1017 MB |
-  | Mint 27, Ubuntu's ROCm 7.1 | 852 ms | 1072 ms | 455 MB |
-  | Mint 27, AMD's ROCm 7.13 libraries | 395 ms | 520 ms | 1100 MB |
-
-  hipBLASLt accounts for the whole gain, and for the extra RAM. The
-  remaining 9–12% against Mint 22 isn't hipBLASLt; it may come from ROCm
-  7.13 against 7.2, the kernel or Python 3.14. AMD's repository has no
-  ROCm 7.2 packages for Ubuntu 26.04 to compare. To keep Ubuntu's ROCm
-  instead (no download, ~650 MB less RAM, 2x the latency), export
-  `VERBAL_CODE_ROCM_SDK=0` in your session (for example in `~/.profile`)
-  and run `./update.sh`. The installer and updater then skip the download,
-  and the app doesn't load the libraries. Delete
-  `~/.local/share/verbal-code/rocm-sdk/` to free the space.
-
-  **Mint 21 and 22 (Ubuntu 22.04 / 24.04): ROCm 7.2 from
-  [AMD's repository](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)**,
-  installed under `/opt/rocm`. `rocm-hip-runtime` alone isn't enough, and
-  the `hiprand` package doesn't pull in `rocrand`, so name it yourself:
-
-  ```bash
-  sudo apt install rocm-hip-runtime hipblas hiprand rocrand
-  sudo ldconfig   # refresh the loader cache so the new libraries are found
-  ```
-
-  Either way, your user must be in the `render` and `video` groups
-  (`sudo usermod -aG render,video $USER`, then log out and in).
-- NVIDIA: the driver (`nvidia-smi` works) plus the CUDA 12 cuBLAS and
-  cuDNN 9 libraries, either system-wide or as the
-  `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip packages (see
-  [faster-whisper's GPU notes](https://github.com/SYSTRAN/faster-whisper#gpu)).
-  The installer checks for them but doesn't install them.
-- AMD's ROCm 7.2 support list names Ubuntu 22.04.5 / 24.04.x and RHEL, not
-  Linux Mint. Mint 22 (Ubuntu 24.04-based) and Mint 27 (with Ubuntu's ROCm)
-  work in practice but aren't AMD-certified. Detection looks for the
-  libraries wherever the system loader finds them (`/opt/rocm/lib` or
-  `/usr/lib/x86_64-linux-gnu`). Only the package names it suggests depend
-  on the release.
-
-The installer never installs drivers, ROCm or CUDA itself, and never runs
-`sudo`. It checks every library the ROCm build would load before
-downloading anything. If one is missing, Whisper stays on CPU and the
-installer prints the exact fix: the packages to install, or `sudo ldconfig`
-when a library is installed but the loader cache predates it. After you
-run the fix, rerun `./install.sh` or `verbal-code --doctor --fix`.
-
-**Choosing a model.** With a Vulkan GPU, a fresh install defaults to Parakeet
-on it (option 8, MCC-252) and downloads nothing of ROCm. With a working ROCm
-or CUDA runtime the menu also offers "Whisper … on your GPU" as option 7;
-only choosing it (or another Whisper model) installs the ROCm build and AMD's
-libraries. It offers `large-v3-turbo` when the card has 4 GB of VRAM
-or more free, and `distil-small.en` otherwise. On the RX 9060 XT
-`large-v3-turbo` and `distil-large-v3.5` both transcribed the benchmark clips
-without errors. `distil-large-v3.5` was 13–19% faster (304/415 ms against
-362/469 ms for 3.8/15.4 s clips; Parakeet on the CPU: 174/483 ms). The
-installer keeps `large-v3-turbo` because it also handles languages other than
-English; pick `distil-large-v3.5` from the tray for English-only speed (see
-[Benchmarking engines](#benchmarking-engines)). An existing
-install keeps its engine; the tray's Model menu marks every model "(GPU)" or
-"(CPU)".
-
-**Verify it works**
-
-```bash
-rocminfo | grep -E 'Marketing Name|Name: +gfx'   # AMD: the GPU and its gfx target
-verbal-code --doctor                            # ends with "Verdict: GPU OK"
-
-# CTranslate2 itself, with the app's own interpreter (the system python3
-# doesn't have ctranslate2):
-~/.local/share/verbal-code/venv/bin/python -c \
-    'import ctranslate2; print(ctranslate2.get_cuda_device_count())'   # 1 or more
-
-# AMD: any ROCm library the loader can't find (Mint 27 / Ubuntu's ROCm)
-ldd /usr/lib/x86_64-linux-gnu/libhipblas.so.3 /usr/lib/x86_64-linux-gnu/libhiprand.so.1 | grep 'not found'
-# (Mint 22 / AMD's ROCm)
-ldd /opt/rocm/lib/libhipblas.so.3 /opt/rocm/lib/libhiprand.so.1 | grep 'not found'
-```
-
-The doctor lists the detected GPUs (gfx target or compute capability, VRAM
-used/total), the ROCm/CUDA runtime status, each ROCm library the GPU build
-loads (ok, missing with its package, or not in the loader cache) with the
-commands to fix it, the installed CTranslate2 build
-against the one the install recorded, the GPU count CTranslate2 sees, the
-relevant environment variables and the device Whisper will use. Under
-**Running app** it finds your running Verbal Code and prints its own host
-memory (RSS and PSS) and, on a GPU machine, the VRAM it holds. It prints
-"not running" when the app isn't started and "unknown" for any figure it
-can't read. Per-process VRAM comes from the DRM `fdinfo` entries under
-`/proc/<pid>/fdinfo` on AMD, and from `nvidia-smi` on NVIDIA. Its last
-line is `GPU OK`, `CPU (no GPU)` or `CPU (GPU problem: …, fix: …)`, and it
-exits 1 when an installed GPU backend isn't working. The app's log also
-has one line per start, e.g.
-`Whisper: model=distil-small.en device=cuda(rocm, gfx1200, idx 0) compute_type=float16`.
-Watch `amdgpu_top`, `rocm-smi` or `nvidia-smi` during a dictation to see
-the GPU work.
-
-**Config.** `device: "cuda"` is the name for the GPU on **AMD/ROCm too**.
-`auto` (the default) uses the GPU when there is one and the CPU otherwise.
-`cuda` insists on the GPU: if it can't be used, Whisper still falls back to
-CPU so dictation works, but it logs an error. **To never run on the CPU,**
-set `gpu_required: true` (with `device` `auto` or `cuda`): a GPU problem then
-loads no CPU model at all, the tray goes to the error state with the reason,
-and the next dictation tries the GPU again.
+**Config.** `auto` (the default) uses an NVIDIA GPU when there is a usable one
+and the CPU otherwise. `cuda` insists on the GPU: if it can't be used, Whisper
+still falls back to CPU so dictation works, but it logs an error. **To never
+run on the CPU,** set `gpu_required: true` (with `device` `auto` or `cuda`): a
+GPU problem then loads no CPU model at all, the tray goes to the error state
+with the reason, and the next dictation tries the GPU again.
 `compute_type: auto` picks float16 on GPU (fastest) and int8 on CPU; an
-explicit value is always used as given, so an older config's `int8` stays
-int8 on the GPU (works, slower). `device_index` picks a GPU when there are
-several. **To force the CPU,** set `device: "cpu"`.
+explicit value is always used as given. `device_index` picks a GPU when there
+are several. **To force the CPU,** set `device: "cpu"`.
 
 **When something goes wrong** Whisper falls back to CPU, logs one line
 saying why, and shows one tray notification naming the cause, under
@@ -623,35 +483,19 @@ The causes: the GPU failed to load or warm up, it ran out of memory during
 a dictation (that dictation is retried on CPU, then the session stays on
 CPU), or not enough VRAM is free. The tray menu's status line always shows
 where the model runs ("on GPU" or "on CPU"). When the cause was too little
-free VRAM, Whisper re-checks after each dictation, which costs two sysfs
-reads, and moves back to the GPU once there is room ("Whisper is back on
-the GPU"). There's no need to restart. If the GPU then fails to load with
-the VRAM free, Whisper stays on CPU until the model next reloads (a model
-switch or a restart). Any other cause keeps the
-session on CPU. Run `verbal-code --doctor` for the details.
+free VRAM, Whisper re-checks after each dictation and moves back to the GPU
+once there is room ("Whisper is back on the GPU"). There's no need to restart.
+If the GPU then fails to load with the VRAM free, Whisper stays on CPU until
+the model next reloads (a model switch or a restart). Any other cause keeps the
+session on CPU.
 
 - *Not enough free GPU memory:* another GPU app is holding VRAM, often
   Ollama, which keeps models loaded for a while. Free it with
   `ollama stop <model>`, or set a shorter `OLLAMA_KEEP_ALIVE`.
-- *After `pip install -U faster-whisper` (or anything that reinstalled
-  `ctranslate2`):* pip put back PyPI's CUDA-only build. The app warns
-  "GPU backend was replaced by a pip upgrade". Run `verbal-code --doctor
-  --fix`, which reinstalls the pinned ROCm build after asking. `./update.sh`
-  does this by itself, and rolls the update back if it can't.
-- *Garbage output or memory faults:* try a different allocator with
-  `stt.whisper.ct2_allocator: "cuda_malloc_async"` (NVIDIA) or
-  `"cub_caching"`, or export `CT2_CUDA_ALLOCATOR` (an exported value wins).
-  On ROCm, `cub_caching` is already the default.
-- *Unsupported AMD card:* `HSA_OVERRIDE_GFX_VERSION` (e.g. `11.0.0`) makes
-  ROCm treat it as a supported target. Verbal Code never sets it for you,
-  because it can crash or produce wrong output.
-- *Several GPUs:* `stt.whisper.device_index`, or `HIP_VISIBLE_DEVICES` /
-  `CUDA_VISIBLE_DEVICES`, chooses which one. The doctor shows each GPU's
-  index.
-- `VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu ./install.sh` overrides the
-  installer's detection.
-- `VERBAL_CODE_ROCM_SDK=0` keeps Whisper on the system's ROCm on Mint 27,
-  without AMD's own libraries (see Requirements above).
+- *Garbage output or memory faults:* export another CTranslate2 allocator,
+  `CT2_CUDA_ALLOCATOR=cuda_malloc_async` or `cub_caching`.
+- *Several GPUs:* `stt.whisper.device_index` or `CUDA_VISIBLE_DEVICES` chooses
+  which one.
 
 ### Audio
 
@@ -1080,7 +924,6 @@ verbal-code --test-audio         # Record 3s, save to WAV
 verbal-code --test-transcribe    # Record 5s, transcribe, print result
 verbal-code --test-inject        # Inject test text into focused window
 verbal-code --doctor             # Is GPU transcription working? Why not?
-verbal-code --doctor --fix       # Install the CTranslate2 build for your GPU
 verbal-code --version            # Print version
 verbal-code --help               # Show all options
 ```
@@ -1102,7 +945,7 @@ $VENV/python scripts/benchmark_cpu.py --wav a.wav --engines whisper \
 ```
 
 `--device` takes `cpu`, `cuda` or `cpu,cuda` (default `cpu`). `cuda` runs
-Whisper on the GPU (NVIDIA, or AMD through the ROCm build); the other engines
+Whisper on an NVIDIA GPU; the other engines
 are CPU-only and run when `cpu` is listed, except transcribe_cpp, which
 always runs once on its Vulkan GPU. Without a usable GPU the GPU rows
 are skipped with the reason, and a GPU row whose model fell back to the CPU
@@ -1110,18 +953,14 @@ is reported as skipped, never as a GPU result. Idle PSS is read after the
 model has loaded and warmed up; the peaks are sampled through load and every
 run. `--json` writes every raw number. `--soak N` runs N more dictations per model
 after the timed runs and prints idle PSS and VRAM before and after,
-flagging growth over 5%. Measured with `--soak 50`: Whisper `large-v3-turbo`
-on the GPU +0.1% (1017 → 1019 MB, VRAM flat), Parakeet +0.1% (1389 → 1390
+flagging growth over 5%. Measured with `--soak 50`: Parakeet +0.1% (1389 → 1390
 MB), sherpa Kroko 0.0% (180 MB).
 
 *CPU s* is the CPU time of every thread of the benchmark process during
 one timed dictation, from `/proc/<pid>/stat`. *GPU ms* is GPU busy time over
 the same window. It comes from the process's own DRM `fdinfo` engine counters
 (`drm-engine-gfx` plus `drm-engine-compute`), so a CPU-only engine shows 0.
-ROCm work bypasses those counters: HIP submits through `/dev/kfd`, which the
-kernel doesn't count per process. For a ROCm row the column is the whole GPU's
-`gpu_busy_percent`, sampled every 5 ms and integrated above its idle level,
-and is marked `*`. Keep the GPU otherwise idle while it runs. A value that
+A value that
 can't be read shows `unread`, and the run carries on.
 Every timed run waits `--idle-gap` seconds first (default 5), the way the GPU
 idles while you speak before a real dictation. The gap is outside every
@@ -1140,8 +979,7 @@ isn't installed or fails to load is listed as skipped. Models download on
 first use.
 
 **Baseline** (Mint 27, MCC-224). Measured on 2026-12-19 on a Ryzen 5 5600G
-with an RX 9060 XT 16 GB (Linux Mint 27, kernel 7.0, Whisper on AMD's ROCm
-7.13 libraries), 3 timed runs per clip, each after the default 5 s idle gap
+with an RX 9060 XT 16 GB (Linux Mint 27, kernel 7.0), 3 timed runs per clip, each after the default 5 s idle gap
 (`--idle-gap 5`, MCC-225). The clips are the
 3.8 s JFK sample that ships with the sherpa Kroko model (`test_wavs/0.wav`)
 and a 15.3 s espeak-ng dictation, made with:
@@ -1156,12 +994,10 @@ one more time before the review meeting."
 Each cell with two numbers is for the 3.8 s / 15.3 s clip: latency and CPU
 seconds are medians, and memory is in MB. *Idle* is read after load and
 warm-up, and *used* after the timed runs: that is what a running app sits at
-between dictations. *GPU ms* marked `*` is the whole GPU's busy time (ROCm
-has no per-process counters; see below).
+between dictations.
 
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Whisper `large-v3-turbo` (GPU default) | cuda float16 | 2.4 | 371 / 503 | 1.38 / 1.60 | 284* / 373* | 1841 | 393 | 1103 | 2752 | 2838 | 0% / 0% |
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
 | sherpa Kroko Zipformer (live; latency = final flush) | cpu | 9.1 | 79 / 78 | 1.61 / 5.30 | 0 / 0 | 191 | 163 | 190 | 0 | 0 | 0% / 41% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
@@ -1189,46 +1025,16 @@ own process and the worker together: 176 MB in use on 2026-12-20
 (MCC-243). That is two Python interpreters, which is why the in-process row
 is lower.
 
-**The idle gap makes no difference to Whisper on ROCm.** With 10 timed runs
-per clip, run twice each way, `large-v3-turbo` took 395–399 / 513–525 ms
-after a 5 s gap and 405–407 / 516–521 ms back to back (`--idle-gap 0`).
-That's within 2%, with the same CPU and GPU time. A run with only 3 timed
-runs varies by about 5%.
-
-A running app that isn't dictating (`--app-idle-cpu`, Whisper loaded on the
-GPU) used **0.02% of one core** over 60 s.
-
-The earlier Mint 22 baseline (MCC-207, ROCm 7.2) measured Whisper
-`large-v3-turbo` at 362 / 469 ms, `distil-large-v3.5` at 304 / 415 ms,
-`distil-small.en` at 144 / 224 ms on the GPU and 1173 / 1367 ms on the CPU,
-on a different 15.4 s espeak-ng clip.
+Whisper on an AMD GPU was part of this baseline until MCC-257 removed it; its
+numbers are in [docs/phase-1-results.md](docs/phase-1-results.md).
 
 What it shows:
 
-- **On the GPU the weights live in VRAM, but the GPU runtime costs host
-  RAM.** A GPU Whisper model idles at about 390 MB until its first real
-  transcription. That transcription makes the ROCm stack allocate about
-  700 MB of host memory, which it keeps, so a running app sits at about
-  1.1 GB. Parakeet sits at 0.95 GB. The memory is
-  stable after that first dictation (it doesn't grow), and it is what the
-  host-RAM tuning work (MCC-211) targets. The host peak during load
-  (1.9 GB for `large-v3-turbo`) is CTranslate2 reading the weights into RAM before copying
-  them to the card.
-- **The HIP runtime costs about 620 MiB of VRAM** on top of the weights
-  (idle VRAM minus the float16 weights), and decoding at `batch_size: 8`
-  adds another 390–560 MiB. Even `distil-small.en` needs about 1.3 GB free.
-- **Parakeet on the CPU is faster than Whisper `large-v3-turbo` on the
-  GPU:** 2.2x on the short clip and 11% on the 15 s clip. On Mint 22,
-  `distil-small.en` on the GPU was faster than Parakeet, and Whisper on the
-  CPU was 3–7x slower.
+- **Parakeet on Vulkan is the fastest and nearly the lightest:** about four
+  times faster than the same model on the CPU, for a fifth of its RAM and a
+  twentieth of its CPU time.
 - **sherpa is the lightest engine** at 185 MB, on CPU only. It is also the
   least accurate on the synthetic voice (41.5% WER on the espeak-ng clip).
-- **A GPU dictation still costs CPU time.** Whisper on the GPU uses 1.4–1.6
-  CPU seconds per dictation, about as much as Parakeet does on the CPU for
-  the short clip: the CPU side stays busy while the GPU works.
-- A released GPU model doesn't return all its memory: with
-  `large-v3-turbo` unloaded, 343 MiB of VRAM stays allocated to the HIP
-  context and the runtime stays mapped.
 
 ### Personal dictation set
 
@@ -1281,14 +1087,10 @@ RX 9060 XT, Mint 27): one speaker, the 50 prompts, 5.8 minutes of audio.
 
 | Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
-| Whisper `large-v3-turbo` | GPU (ROCm, float16) | 8.0% | 2.9% | 13 of 50 |
 | Parakeet TDT 0.6B v2 (`nemo-parakeet-tdt-0.6b-v2`) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
 
-Typed WER is what reaches the window. Whisper's raw WER is higher because it
-turns many spoken commands into punctuation itself ("comma" becomes ","),
-which raw WER counts as a missing word. The typed text is the same either
-way. Both engines got the code prompts wrong most often (5–6 of 12). The two
-Vulkan engines measured on the same recordings are in
+Typed WER is what reaches the window. Whisper `large-v3-turbo` typed 2.9% wrong
+when it still ran on this GPU (removed in MCC-257). The two Vulkan engines measured on the same recordings are in
 [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md).
 
 ### Last-word recall
@@ -1315,8 +1117,8 @@ The method, the baseline and each fix's numbers are in
 - Python 3.10–3.14
 - A working microphone
 - `xdotool` (installed automatically by `install.sh`)
-- Optional GPU acceleration for Whisper: an AMD GPU with ROCm 7 or an
-  NVIDIA GPU with CUDA 12 libraries (see [GPU acceleration](#gpu-acceleration))
+- Optional GPU acceleration: a GPU with a Vulkan driver, or for Whisper an
+  NVIDIA GPU with the CUDA 12 libraries (see [GPU acceleration](#gpu-acceleration))
 
 ### Wayland
 
@@ -1359,7 +1161,7 @@ The evdev listener needs read access to `/dev/input`. Add your user to the `inpu
 The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet), `~/.cache/verbal-code/sherpa-onnx/` (sherpa), or `~/.cache/verbal-code/models/` (Vosk).
 
 **High latency:**
-Switch to a smaller model (`tiny` or `base`). If you have a GPU, run `verbal-code --doctor` to check that Whisper uses it (see [GPU acceleration](#gpu-acceleration)), and check `device: "auto"` in config.
+Switch to a smaller model (`tiny` or `base`). With a GPU, switch to Parakeet on Vulkan (`transcribe_cpp`; see [GPU acceleration](#gpu-acceleration)).
 
 **Permission denied on hotkeys:**
 pynput needs access to `/dev/input/` devices. Add your user to the `input` group: `sudo usermod -aG input $USER` then log out/in.

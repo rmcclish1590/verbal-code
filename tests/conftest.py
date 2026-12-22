@@ -4,27 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from verbal_code import gguf_models, gpu, rocm_sdk, vulkan
+from verbal_code import gguf_models, gpu, vulkan
 
 
 @pytest.fixture(autouse=True)
-def _ubuntu_release_is_noble(monkeypatch):
-    """Which ROCm packages a message names depends on the host's Ubuntu
-    release (MCC-218). Tests see Ubuntu 24.04 (Linux Mint 22) unless they
-    say otherwise, whatever the machine running them."""
-    monkeypatch.setattr(gpu, "read_os_release",
-                        lambda path=gpu.OS_RELEASE: {"UBUNTU_CODENAME": "noble"})
-
-
-@pytest.fixture(autouse=True)
-def _no_host_rocm_sdk(monkeypatch, tmp_path_factory):
-    """AMD's ROCm libraries (MCC-223) are looked up in an empty scratch
-    directory, never the host's ~/.local/share/verbal-code/rocm-sdk, and
-    every test starts with nothing preloaded."""
-    monkeypatch.setattr(rocm_sdk, "SDK_ROOT",
-                        str(tmp_path_factory.mktemp("rocm-sdk") / "rocm-sdk"))
-    monkeypatch.setattr(rocm_sdk, "_preload_tried", False)
-    monkeypatch.setattr(rocm_sdk, "_preloaded", None)
+def _no_host_gpu(monkeypatch, tmp_path_factory):
+    """gpu.detect and amd_gpu_present see a machine without a card, unless
+    a test passes its own sysfs tree."""
+    monkeypatch.setattr(gpu, "SYSFS_ROOT", str(tmp_path_factory.mktemp("gpu-sysfs")))
 
 
 @pytest.fixture(autouse=True)

@@ -23,6 +23,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
+# Where CTranslate2 keeps its library, under site-packages.
+CT2_LIB = "ctranslate2.libs/libctranslate2-x.so"
+
 FAKE_PYTHON = r"""#!/usr/bin/env bash
 venv="$(cd "$(dirname "$0")/.." && pwd)"
 if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
@@ -64,9 +67,12 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
                     "behaviour is the source of the following dependency conflicts." >&2
                 echo "$FAKE_RESOLVER_NOTE" >&2
             fi
-            # A dependency bump makes pip swap the ROCm build for PyPI's.
-            if [ -n "${FAKE_DEPLOY_REPLACES_CT2:-}" ]; then
-                echo "pypi 4.9.1" > "$venv/ct2-flavor"
+            # PyPI's CTranslate2 put back over the ROCm build (MCC-257).
+            if [[ " $* " == *" --force-reinstall "* ]]; then
+                echo "force-reinstall ${*: -1}" >> "$FAKE_LOG"
+                [ "${FAKE_FAIL:-}" = ct2 ] && { echo "no network" >&2; exit 1; }
+                echo "pypi build" > "$venv/lib/python3.14/site-packages/$CT2_LIB"
+                exit 0
             fi
             [ "${FAKE_FAIL:-}" = deploy ] && exit 1
             exit 0 ;;
@@ -88,38 +94,6 @@ fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.depcheck ]; then
     echo "depcheck ${*:3}" >> "$FAKE_LOG"
     exec "$FAKE_REAL_PYTHON" -m verbal_code.depcheck --pip-python "$0" "${@:3}"
-fi
-if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.ct2_backend ]; then
-    echo "ct2 ${*:3}" >> "$FAKE_LOG"
-    flavor=$(cat "$venv/ct2-flavor" 2>/dev/null || echo "pypi 4.9.1")
-    case "${3:-}" in
-        flavor) echo "$flavor" ;;
-        is-pinned-rocm) [ "$flavor" = "rocm 4.9.1" ]; exit ;;
-        verify) [ "${FAKE_FAIL:-}" = verify ] && exit 3 ;;
-        wheel-name) echo "$FAKE_WHEEL" ;;
-        install-rocm)
-            if [ "${FAKE_FAIL:-}" = backend ]; then
-                echo "ctranslate2 sees no GPU device" >&2
-                exit 1
-            fi
-            echo "rocm 4.9.1" > "$venv/ct2-flavor"
-            echo "$FAKE_WHEEL" ;;
-        install-pypi) echo "pypi 4.9.1" > "$venv/ct2-flavor" ;;
-    esac
-    exit 0
-fi
-# AMD's ROCm libraries (MCC-223): FAKE_ROCM_SDK=install|fail|need-not.
-if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.rocm_sdk ]; then
-    echo "rocm_sdk ${*:3}" >> "$FAKE_LOG"
-    case "${3:-}:${FAKE_ROCM_SDK:-need-not}" in
-        ensure:install) echo "installed AMD ROCm 7.13.0 (gfx120X-all)" ;;
-        ensure:fail) echo "AMD's ROCm libraries not installed: download failed"
-                     exit 3 ;;
-        ensure:*) echo "not needed" ;;
-        plan:install) echo "download 1476 MB" ;;
-        plan:*) echo none ;;
-    esac
-    exit 0
 fi
 # The transcribe.cpp wheels (MCC-231): FAKE_TCPP=install|fail|current.
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.tcpp_wheels ]; then
@@ -178,8 +152,6 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
         echo "app ${*:3}" >> "$FAKE_LOG"; exit 0 ;;
     esac
     case "${3:-}" in
-        --gpu-detect)
-            echo "${FAKE_GPU_LINE:-backend=cpu python=cp312 ld_path=0}"; exit 0 ;;
         --doctor) echo "Verdict: ${FAKE_VERDICT:-CPU (no GPU)}"; exit 0 ;;
         --version)
             [ "${FAKE_FAIL:-}" = health ] && exit 1
@@ -194,10 +166,6 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
 fi
 exec python3 "$@"
 """
-
-FAKE_WHEEL = (
-    "ctranslate2-4.9.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-)
 
 # An "old" launcher that really starts the stub app, for restart tests.
 LIVE_LAUNCHER = (
@@ -329,13 +297,33 @@ class Sandbox:
         hub.mkdir(parents=True)
         (hub / "weights").write_bytes(b"\x01" * 64)
 
-    def install_gpu(self, flavor: str = "rocm 4.9.1") -> None:
-        """An existing install on the ROCm backend (MCC-196)."""
+    def install_rocm(self) -> None:
+        """An install with the ROCm path of before MCC-257."""
         self.install()
-        self.stamp.write_text(
-            f"version=0.0.9\ncommit=0ldc0de\ngpu_backend=rocm\nct2_wheel={FAKE_WHEEL}\n"
-        )
-        (self.venv / "ct2-flavor").write_text(flavor + "\n")
+        self.stamp.write_text("version=0.0.9\ncommit=0ldc0de\ngpu_backend=rocm\n"
+                              "ct2_wheel=ctranslate2-x.whl\nrocm_ld_path=1\n")
+        self.launcher.write_text("export LD_LIBRARY_PATH=/opt/rocm/lib\n")
+        self.ct2_lib.parent.mkdir(parents=True)
+        self.ct2_lib.write_bytes(b"\x7fELF\x00libamdhip64.so.7\x00")
+        for name in ("rocm-sdk/7.13.0/lib/librocblas.so", "wheels/ctranslate2-x.whl"):
+            file = self.venv.parent / name
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"\x00" * 2_000_000)
+
+    @property
+    def ct2_lib(self) -> Path:
+        return self.venv / "lib/python3.14/site-packages" / CT2_LIB
+
+    def rocm_left(self) -> list[str]:
+        """What is still there of the ROCm path."""
+        left = [n for n in ("rocm-sdk", "wheels") if (self.venv.parent / n).exists()]
+        if b"libamdhip64" in self.ct2_lib.read_bytes():
+            left.append("ct2")
+        if "LD_LIBRARY_PATH" in self.launcher.read_text():
+            left.append("launcher")
+        stamp = self.stamp.read_text()
+        return left + [k for k in ("gpu_backend", "ct2_wheel", "rocm_ld_path")
+                       if k in stamp]
 
     def make_stale(self, built: str = "3.1.5", dangling: bool = False,
                    extras: tuple[str, ...] = ()) -> None:
@@ -353,12 +341,6 @@ class Sandbox:
         for dist in extras:
             (site / f"{dist}-1.0.dist-info").mkdir()
         (self.venv / "old-venv-marker").touch()
-
-    def flavor(self) -> str:
-        return (self.venv / "ct2-flavor").read_text().strip()
-
-    def ct2_calls(self) -> list[str]:
-        return [c for c in self.calls() if c.startswith("ct2 install")]
 
     def user_data(self) -> dict[str, str]:
         return {
@@ -381,7 +363,7 @@ class Sandbox:
             "HOME": str(self.home),
             "PATH": f"{self.fakebin}:{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
-            "FAKE_WHEEL": FAKE_WHEEL,
+            "CT2_LIB": CT2_LIB,
             "FAKE_REAL_PYTHON": sys.executable,
             "FAKE_REAL_PYTHON3": REAL_PYTHON3,
             # create_venv must use the fake, never the real /usr/bin/python3.
@@ -715,121 +697,68 @@ def test_ctrl_c_during_deploy_rolls_back(sandbox):
     assert not sandbox.backup.exists()
 
 
-# ── GPU backend (MCC-196) ──
+# ── The ROCm path is taken off an install that has it (MCC-257) ──
 
-def test_rocm_wheel_replaced_by_deploy_is_reinstalled(sandbox):
-    sandbox.install_gpu()
+def test_update_removes_the_rocm_path_once(sandbox):
+    sandbox.install_rocm()
     before = sandbox.user_data()
 
-    result = sandbox.run(FAKE_DEPLOY_REPLACES_CT2="1")
-
-    assert result.returncode == 0, _output(result)
-    assert sandbox.ct2_calls() == [
-        f"ct2 install-rocm --cache-dir {sandbox.home}/.local/share/verbal-code/"
-        "wheels --no-fallback"
-    ]
-    # Verified by the installed build, not just the marker.
-    assert sandbox.flavor() == "rocm 4.9.1"
-    stamp = sandbox.stamp.read_text()
-    assert "gpu_backend=rocm" in stamp and f"ct2_wheel={FAKE_WHEEL}" in stamp
-    assert sandbox.user_data() == before
-    assert "User data unchanged" in _output(result)
-
-
-def test_intact_rocm_wheel_is_kept(sandbox):
-    sandbox.install_gpu()
     result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert sandbox.ct2_calls() == []
-    assert sandbox.flavor() == "rocm 4.9.1"
-    assert "gpu_backend=rocm" in sandbox.stamp.read_text()
+
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert sandbox.rocm_left() == []
+    assert "no longer uses: 4 MB of disk space freed" in out
+    # Only once nothing can roll back.
+    assert out.index("Deployed") < out.index("disk space freed")
+    assert sandbox.user_data() == before and "User data unchanged" in out
+
+    again = sandbox.run()
+    assert again.returncode == 0, _output(again)
+    assert "ROCm" not in _output(again)
+    assert len([c for c in sandbox.calls() if c.startswith("force-reinstall")]) == 1
 
 
-def test_failed_backend_reinstall_rolls_back(sandbox):
-    sandbox.install_gpu()
-    before = sandbox.user_data()
-    old_stamp = sandbox.stamp.read_text()
-
-    result = sandbox.run(FAKE_DEPLOY_REPLACES_CT2="1", FAKE_FAIL="backend")
-
+def test_failed_ct2_replacement_rolls_back_and_deletes_nothing(sandbox):
+    sandbox.install_rocm()
+    before = (sandbox.user_data(), sandbox.stamp.read_text(), sandbox.rocm_left())
+    result = sandbox.run(FAKE_FAIL="ct2")
+    out = _output(result)
     assert result.returncode != 0
-    out = _output(result)
-    assert "Could not keep the ROCm build" in out
-    assert "rolling back" in out
-    assert "0.0.9 (0ldc0de) is installed, unchanged" in out
-    # The venv backup comes back with the working ROCm build in it.
-    assert sandbox.flavor() == "rocm 4.9.1"
-    assert not (sandbox.venv / "deployed-marker").exists()
-    assert sandbox.stamp.read_text() == old_stamp
-    assert sandbox.user_data() == before
+    assert "Could not replace the ROCm build" in out and "rolling back" in out
+    assert (sandbox.user_data(), sandbox.stamp.read_text(),
+            sandbox.rocm_left()) == before
 
 
-def test_cpu_marker_means_no_backend_action(sandbox):
+def test_dry_run_names_what_it_would_delete(sandbox):
+    sandbox.install_rocm()
+    left = sandbox.rocm_left()
+    out = _output(sandbox.run("--dry-run"))
+    assert "ROCm files no longer used, to delete: 4 MB" in out
+    assert sandbox.rocm_left() == left
+
+
+def test_a_rebuilt_venv_needs_no_ct2_replacement(sandbox):
+    """MCC-217: the new venv gets PyPI's build; the files go all the same."""
+    sandbox.install_rocm()
+    sandbox.make_stale(built="3.1.5", dangling=True)
+    result = sandbox.run()
+    assert result.returncode == 0, _output(result)
+    assert not [c for c in sandbox.calls() if c.startswith("force-reinstall")]
+    assert not (sandbox.venv.parent / "rocm-sdk").exists()
+
+
+def test_reinstalling_removes_the_rocm_path_too(sandbox):
+    sandbox.install_rocm()
+    out = _fresh(sandbox)
+    assert sandbox.rocm_left() == []
+    assert "4 MB of disk space freed" in out
+
+
+def test_an_install_without_rocm_hears_nothing_of_it(sandbox):
     sandbox.install()
-    sandbox.stamp.write_text("version=0.0.9\ncommit=0ldc0de\ngpu_backend=cpu\n")
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert not any(c.startswith("ct2 ") for c in sandbox.calls())
-    assert "gpu_backend=cpu" in sandbox.stamp.read_text()
-
-
-def test_install_without_marker_stays_without_one(sandbox):
-    sandbox.install()
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert "gpu_backend" not in sandbox.stamp.read_text()
-
-
-def test_dry_run_reports_the_backend_plan(sandbox):
-    sandbox.install_gpu(flavor="pypi 4.9.1")
-    before = sandbox.user_data()
-    result = sandbox.run("--dry-run")
-    assert result.returncode == 0, _output(result)
-    assert "GPU backend: reinstall ROCm wheel" in _output(result)
-    assert sandbox.ct2_calls() == []
-    assert sandbox.flavor() == "pypi 4.9.1"
-    assert sandbox.user_data() == before
-
-
-def test_dry_run_plan_keep_and_none(sandbox):
-    sandbox.install_gpu()
-    assert "GPU backend: keep (ROCm wheel)" in _output(sandbox.run("--dry-run"))
-    sandbox.stamp.write_text("version=0.0.9\ncommit=0ldc0de\n")
-    assert "GPU backend: none" in _output(sandbox.run("--dry-run"))
-
-
-def test_newly_detected_gpu_is_offered_not_switched(sandbox):
-    sandbox.install()
-    result = sandbox.run(
-        FAKE_GPU_LINE="backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0",
-        FAKE_VERDICT="CPU (GPU problem: the ROCm build is not installed)",
-    )
-    assert result.returncode == 0, _output(result)
-    out = _output(result)
-    assert "rocm-capable GPU is now detected" in out
-    assert "--doctor --fix" in out
-    assert "GPU: CPU (GPU problem" in out  # the doctor's verdict (R9.6)
-    assert sandbox.ct2_calls() == []
-
-
-def test_launcher_gets_rocm_lib_path_only_when_recorded(sandbox):
-    """MCC-198: LD_LIBRARY_PATH only for rocm, and only when needed."""
-    sandbox.install_gpu()
-    sandbox.stamp.write_text(sandbox.stamp.read_text() + "rocm_ld_path=1\n")
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    launcher = sandbox.launcher.read_text()
-    assert 'export LD_LIBRARY_PATH="/opt/rocm/lib' in launcher
-    assert "rocm_ld_path=1" in sandbox.stamp.read_text()
-    # A dry run afterwards sees the launcher as current.
-    assert "Files to replace: none" in _output(sandbox.run("--dry-run"))
-
-
-def test_launcher_has_no_rocm_lib_path_by_default(sandbox):
-    sandbox.install_gpu()
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert "LD_LIBRARY_PATH" not in sandbox.launcher.read_text()
+    out = _output(sandbox.run())
+    assert "ROCm" not in out and "freed" not in out
 
 
 # ── Dependency conflicts (MCC-202) ──
@@ -844,7 +773,7 @@ OWN_CONFLICT = ("faster-whisper 1.2.1 has requirement ctranslate2<5,>=4.0, but "
 
 
 def test_unrelated_system_conflict_passes_with_one_note(sandbox):
-    sandbox.install_gpu()
+    sandbox.install()
     result = sandbox.run(FAKE_PIP_CHECK=MINT_CONFLICT,
                          FAKE_RESOLVER_NOTE=MINT_RESOLVER_LINE)
     out = result.stdout + result.stderr
@@ -852,8 +781,6 @@ def test_unrelated_system_conflict_passes_with_one_note(sandbox):
     assert "ERROR:" not in out and "dependency resolver" not in out
     assert out.count("yt-dlp wants websockets>=12.0") == 1
     assert "Verbal Code doesn't use them and isn't affected" in out
-    assert sandbox.flavor() == "rocm 4.9.1"  # the GPU backend stays
-    assert "gpu_backend=rocm" in sandbox.stamp.read_text()
     assert not sandbox.backup.exists()
 
 
@@ -881,14 +808,13 @@ def test_dry_run_ignores_unrelated_conflicts(sandbox):
 # ── A venv left on an old Python by an OS upgrade (MCC-217) ──
 
 def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
-    sandbox.install_gpu()
+    sandbox.install()
     sandbox.make_stale(built="3.1.5", dangling=True,
                        extras=("useful_moonshine_onnx", "vosk"))
     before = sandbox.user_data()
     commit = _git(sandbox.repo, "rev-parse", "--short", "HEAD")
-    new_wheel = FAKE_WHEEL.replace("cp312", "cp314")
 
-    result = sandbox.run(FAKE_WHEEL=new_wheel)
+    result = sandbox.run()
 
     out = _output(result)
     assert result.returncode == 0, out
@@ -900,11 +826,8 @@ def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
     assert f"version = {SYSTEM_MINOR}." in (sandbox.venv / "pyvenv.cfg").read_text()
     # The extras read from the old site-packages are installed again.
     assert f"pip install --quiet -e {sandbox.repo}[moonshine,vosk]" in sandbox.calls()
-    # The ROCm backend the stamp records is put into the new venv.
-    assert sandbox.flavor() == "rocm 4.9.1"
     stamp = sandbox.stamp.read_text()
     assert f"commit={commit}" in stamp
-    assert f"ct2_wheel={new_wheel}" in stamp
     assert sandbox.user_data() == before
     assert not sandbox.backup.exists()
 
@@ -940,18 +863,6 @@ def test_failed_rebuild_puts_the_previous_venv_back(sandbox):
     assert sandbox.stamp.read_text() == "version=0.0.9\ncommit=0ldc0de\n"
     assert sandbox.user_data() == before
     assert not sandbox.backup.exists()
-
-
-def test_rebuild_without_rocm_falls_back_to_cpu_instead_of_rolling_back(sandbox):
-    # Rolling back would restore a venv that can't run at all.
-    sandbox.install_gpu()
-    sandbox.make_stale(built="3.1.5", dangling=True)
-    result = sandbox.run(FAKE_FAIL="backend")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "Whisper will run on CPU" in out
-    assert "gpu_backend=cpu" in sandbox.stamp.read_text()
-    assert not (sandbox.venv / "old-venv-marker").exists()
 
 
 def test_dry_run_on_a_stale_venv_changes_nothing(sandbox):
@@ -1074,71 +985,6 @@ def test_wayland_ready_prints_no_hints(sandbox):
     assert "usermod" not in out and "enable --now ydotool" not in out
 
 
-# ── AMD's ROCm libraries (MCC-223) ──
-
-def _sdk_calls(sandbox) -> list[str]:
-    return [c for c in sandbox.calls() if c.startswith("rocm_sdk ")]
-
-
-def test_update_installs_amd_rocm_libraries_after_deploying(sandbox):
-    sandbox.install_gpu()
-    result = sandbox.run(FAKE_ROCM_SDK="install")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
-    assert _sdk_calls(sandbox) == ["rocm_sdk ensure"]
-    # Only once the update is deployed and its backup gone.
-    assert out.index("Deployed") < out.index("installed AMD ROCm")
-
-
-def test_failed_amd_rocm_download_never_rolls_the_update_back(sandbox):
-    sandbox.install_gpu()
-    result = sandbox.run(FAKE_ROCM_SDK="fail")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "AMD's ROCm libraries not installed: download failed" in out
-    assert "rolling back" not in out
-    assert (sandbox.venv / "deployed-marker").exists()
-
-
-def test_quiet_when_amd_rocm_libraries_are_not_needed(sandbox):
-    sandbox.install_gpu()
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert "not needed" not in _output(result)
-    assert _sdk_calls(sandbox) == ["rocm_sdk ensure"]
-
-
-def test_update_off_the_rocm_backend_never_fetches_amd_libraries(sandbox):
-    """MCC-252: an install on Parakeet's Vulkan engine updates without them."""
-    sandbox.install()
-    result = sandbox.run(FAKE_ROCM_SDK="install", FAKE_GPU_LINE=ROCM_LINE,
-                         FAKE_SELECTION="transcribe_cpp parakeet-tdt-0.6b-v2")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert _sdk_calls(sandbox) == []
-    assert "GPU is now detected" not in out
-
-
-def test_dry_run_reports_the_amd_rocm_plan(sandbox):
-    sandbox.install_gpu()
-    result = sandbox.run("--dry-run", FAKE_ROCM_SDK="install")
-    assert result.returncode == 0, _output(result)
-    assert "AMD's ROCm libraries: download 1476 MB" in _output(result)
-    assert _sdk_calls(sandbox) == ["rocm_sdk plan"]
-
-
-def test_install_sets_up_amd_rocm_libraries(sandbox):
-    """Option 7, Whisper on the GPU, still brings its ROCm runtime."""
-    sandbox.install()
-    result = _install(sandbox, "\n7\n", FAKE_ROCM_SDK="install",
-                      FAKE_GPU_LINE=ROCM_LINE)
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "installed AMD ROCm 7.13.0 (gfx120X-all)" in out
-    assert "rocm_sdk ensure" in sandbox.calls()
-
-
 # ── transcribe.cpp wheels (MCC-231) ──
 
 def _tcpp_calls(sandbox) -> list[str]:
@@ -1206,7 +1052,7 @@ def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
     out = _output(result)
     assert result.returncode == 0, out
     assert f"vulkan_device={RX_UUID}" in _stamp(sandbox)
-    assert "8) Parakeet TDT 0.6B v2 on your GPU (Vulkan)" in out
+    assert "7) Parakeet TDT 0.6B v2 on your GPU (Vulkan)" in out
 
 
 def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
@@ -1217,7 +1063,7 @@ def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
     out = _output(result)
     assert result.returncode == 0, out
     assert "sudo apt install mesa-vulkan-drivers" in out
-    assert ("8) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU "
+    assert ("7) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU "
             "until you install mesa-vulkan-drivers") in out
     assert "on your GPU (Vulkan)" not in out
 
@@ -1227,13 +1073,11 @@ def test_install_without_a_vulkan_gpu_records_none(sandbox):
     result = _install(sandbox, "\n\n", FAKE_TCPP="install")
     assert result.returncode == 0, _output(result)
     assert "vulkan_device=" not in _stamp(sandbox)
-    assert "8) Parakeet" not in _output(result)
+    assert "7) Parakeet" not in _output(result)
 
 
 # ── The model menu's default (MCC-252) ──
 
-ROCM_LINE = ("backend=rocm gfx=gfx1200 index=0 python=cp312 ld_path=0 "
-             "whisper_model=large-v3-turbo")
 VULKAN_OK = f"vulkan_device={RX_UUID} missing=none"
 SET_VULKAN = "app --set-model transcribe_cpp parakeet-tdt-0.6b-v2"
 
@@ -1255,24 +1099,19 @@ def _recommended(out: str) -> list[str]:
 
 @pytest.mark.parametrize("answers", ["\n\n", ""], ids=["enter", "no terminal"])
 def test_fresh_install_with_a_vulkan_gpu_defaults_to_parakeet_on_it(sandbox, answers):
-    out = _fresh(sandbox, answers, FAKE_VULKAN_LINE=VULKAN_OK,
-                 FAKE_GPU_LINE=ROCM_LINE, FAKE_ROCM_SDK="install")
+    out = _fresh(sandbox, answers, FAKE_VULKAN_LINE=VULKAN_OK)
     assert _app_calls(sandbox) == [f"{SET_VULKAN} --download-model"]
-    assert _recommended(out) == ["8)"]
+    assert _recommended(out) == ["7)"]
     assert "~730 MB" in out and "~180 MB RAM, ~0.7 GB VRAM" in out
-    # Nothing of the ROCm path is downloaded, and nothing about it is said.
-    assert sandbox.ct2_calls() == []
-    assert not [c for c in sandbox.calls() if c.startswith("rocm_sdk")]
-    assert "gpu_backend=cpu" in _stamp(sandbox)
+    assert "ROCm" not in out and "Whisper" not in out
     assert "[WARN]" not in out.replace("is not in your PATH", "").split("Choose the")[0]
 
 
 def test_fresh_install_without_a_vulkan_gpu_defaults_to_the_cpu(sandbox):
-    out = _fresh(sandbox, FAKE_GPU_LINE=ROCM_LINE)
+    out = _fresh(sandbox)
     assert _app_calls(sandbox) == [
         "app --set-model parakeet nemo-parakeet-tdt-0.6b-v2 --download-model"]
     assert _recommended(out) == ["1)"]
-    assert sandbox.ct2_calls() == []
 
 
 def test_fresh_install_missing_vulkan_packages_defaults_to_the_cpu(sandbox):
@@ -1284,29 +1123,13 @@ def test_fresh_install_missing_vulkan_packages_defaults_to_the_cpu(sandbox):
 
 def test_existing_install_keeps_its_selection(sandbox):
     sandbox.install()
-    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
+    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK)
     assert _app_calls(sandbox) == ["app --download-model"]
-    assert sandbox.ct2_calls() == []
 
 
 def test_skipping_the_download_still_selects_the_default(sandbox):
     _fresh(sandbox, "\n6\n", FAKE_VULKAN_LINE=VULKAN_OK)
     assert _app_calls(sandbox) == [SET_VULKAN]
-
-
-def test_rerun_keeps_an_existing_rocm_backend(sandbox):
-    """Moving an existing install off ROCm is not the installer's job."""
-    sandbox.install_gpu()
-    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
-    assert sandbox.flavor() == "rocm 4.9.1"
-    assert "gpu_backend=rocm" in _stamp(sandbox)
-
-
-def test_choosing_whisper_on_the_gpu_installs_its_backend(sandbox):
-    _fresh(sandbox, "\n7\n", FAKE_VULKAN_LINE=VULKAN_OK, FAKE_GPU_LINE=ROCM_LINE)
-    assert sandbox.flavor() == "rocm 4.9.1"
-    assert _app_calls(sandbox) == [
-        "app --set-model whisper large-v3-turbo --whisper-gpu --download-model"]
 
 
 def test_update_keeps_the_recorded_device_when_none_is_found(sandbox):

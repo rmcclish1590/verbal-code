@@ -343,10 +343,12 @@ class TestSwitchFits:
 
         def detect():
             state["detect_calls"] += 1
-            device = gpu.GpuDevice("amd", "RX", "1002:7590", vram_total=16 * self.GiB,
+            device = gpu.GpuDevice("nvidia", "RTX", "10de:2786",
+                                   vram_total=16 * self.GiB,
                                    vram_used=16 * self.GiB - state["free"],
                                    index=0, supported=True)
-            return gpu.GpuReport("amd", [device], True, "ok", "rocm", chosen=device)
+            return gpu.GpuReport("nvidia", [device], True, "ok", "cuda",
+                                 chosen=device)
 
         monkeypatch.setattr(app_module, "_gpu_engines", lambda c: state["engines"])
         monkeypatch.setattr(gpu, "detect", detect)

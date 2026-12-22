@@ -41,7 +41,6 @@ stt:
   # reload. Measured on a Ryzen 5 5600G + RX 9060 XT, reload to first text:
   #   transcribe_cpp  0.35 s (0.58 s with the model file cold); the release
   #                   ends its worker process, so the idle app holds no VRAM
-  #   Whisper large-v3-turbo  1.6 s (frees ~2.2 GB of VRAM)
   #   Parakeet        1.5 s (frees ~1.1 GB of RAM)
   #   sherpa Kroko    2.1 s
   # "auto" (the default): 60 for transcribe_cpp, never for the others.
@@ -60,12 +59,14 @@ stt:
     # English-only distil model: near-small accuracy at a lower CPU cost.
     # Other good picks: "small.en" (more accurate, slower), "base.en" (faster).
     model: "distil-small.en"
-    # auto: the GPU when CTranslate2 can use one (NVIDIA CUDA or AMD ROCm),
-    # else CPU. "cuda" insists on the GPU (use "cuda" on AMD/ROCm too);
-    # "cpu" never touches it. Any GPU problem falls back to CPU, logs why and
-    # shows one tray notification naming the cause; the tray's status line
-    # always says "on GPU" or "on CPU". When the cause was too little free
-    # VRAM (another app such as Ollama holds it), Whisper tries the GPU again
+    # auto: an NVIDIA GPU when there is a usable one, else CPU. "cuda" insists
+    # on it; "cpu" never touches it. Whisper can't use an AMD GPU: there it
+    # runs on the CPU and says so once per start ("cpu" silences that), and
+    # the transcribe_cpp engine is the one that uses the GPU. Any GPU problem
+    # falls back to CPU, logs why and shows one tray notification naming the
+    # cause; the tray's status line always says "on GPU" or "on CPU". When
+    # the cause was too little free VRAM (another app such as Ollama holds
+    # it), Whisper tries the GPU again
     # after each dictation. `verbal-code --doctor` explains any fallback.
     device: "auto"
     # true: never fall back to the CPU. A GPU problem leaves no model loaded,
@@ -78,17 +79,6 @@ stt:
     compute_type: "auto"
     # Which GPU, when there are several (0 = the first CTranslate2 sees).
     device_index: 0
-    # GPU memory allocator (CTranslate2's CT2_CUDA_ALLOCATOR): null leaves
-    # CTranslate2's default, which on AMD/ROCm is already "cub_caching". Try
-    # "cuda_malloc_async" (NVIDIA) or "cub_caching" if you see garbage output
-    # or memory faults. An exported CT2_CUDA_ALLOCATOR wins over this.
-    ct2_allocator: null
-    # AMD/ROCm only. false makes rocBLAS skip hipBLASLt: ~580 MB less RAM and
-    # ~200 MiB less VRAM with the model on the GPU (1018 -> 437 MB measured
-    # with large-v3-turbo), but transcription takes about twice as long. Use
-    # it only when RAM matters more than speed. An exported
-    # ROCBLAS_USE_HIPBLASLT wins.
-    rocm_hipblaslt: true
     language: "en"
     # 2 is ~2x faster than 5 on CPU with negligible accuracy loss on short
     # dictations; raise to 5 if you notice misrecognitions on long sentences.
@@ -116,7 +106,7 @@ stt:
   # sherpa-onnx: true live streaming (use with streaming_enabled: true).
   # Punctuated, capitalised output. Downloaded and checksum-verified into
   # ~/.cache/verbal-code/sherpa-onnx/ on first use.
-  # sherpa runs on the CPU only (sherpa-onnx has no ROCm build); the Kroko
+  # sherpa runs on the CPU only; the Kroko
   # model below is the lightest engine overall (~180 MB of RAM in use).
   sherpa:
     # ~57 MB. Or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"

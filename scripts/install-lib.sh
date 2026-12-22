@@ -39,13 +39,6 @@ STAMP_FILE="$VC_DATA_DIR/installed-version"
 # successful update or a rollback. Its presence at start means an earlier
 # update was killed mid-deploy.
 UPDATE_BACKUP_DIR="$VC_DATA_DIR/update-backup"
-# The verified ROCm CTranslate2 wheel (MCC-195), kept so update.sh can
-# reinstall it without a download. Under the app's data dir, not CACHE_DIR:
-# snapshot_user_data lists CACHE_DIR as user data, and update.sh must not
-# see its own wheel there as a user-data change (MCC-196). The pin itself
-# lives in verbal_code/ct2_backend.py.
-WHEEL_CACHE_DIR="$VC_DATA_DIR/wheels"
-
 # Application files: install and update (re)write these. The venv is one
 # too; the app code itself is the repo, installed editable.
 APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
@@ -193,12 +186,9 @@ source_commit() {
     echo "$commit"
 }
 
-# The stamp also carries the GPU backend marker (MCC-195): gpu_backend=
-# rocm|cuda|cpu, and for rocm the wheel file and whether the launcher must
-# put /opt/rocm/lib on LD_LIBRARY_PATH. Without a backend argument the
-# marker lines are left out, as on installs that predate GPU support.
-# repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220).
-write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
+# repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220). Fields
+# an earlier version wrote and this one doesn't know are dropped.
+write_stamp() {  # version commit
     local engine_move
     engine_move=$(read_stamp engine_move)
     mkdir -p "$VC_DATA_DIR"
@@ -206,15 +196,6 @@ write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
         printf 'version=%s\ncommit=%s\ninstalled=%s\n' "$1" "$2" "$(date -Is)"
         if [ -n "${SCRIPT_DIR:-}" ]; then
             printf 'repo=%s\n' "$SCRIPT_DIR"
-        fi
-        if [ -n "${3:-}" ]; then
-            printf 'gpu_backend=%s\n' "$3"
-        fi
-        if [ "${3:-}" = rocm ] && [ -n "${4:-}" ]; then
-            printf 'ct2_wheel=%s\n' "$4"
-        fi
-        if [ "${3:-}" = rocm ] && [ "${5:-0}" = 1 ]; then
-            printf 'rocm_ld_path=1\n'
         fi
         # The Vulkan device transcribe_cpp opens (MCC-232), by UUID.
         if [ -n "${VULKAN_DEVICE:-}" ]; then
@@ -402,8 +383,7 @@ deploy_package() {  # repo extras
 # "ERROR: pip's dependency resolver does not currently take into account
 # ..." after any install that touches one of yt-dlp's dependencies (brotli,
 # on a fresh venv). That is not Verbal Code's problem and must not fail a
-# step. verbal_code.depcheck (also used by the GPU backend step) counts
-# only conflicts inside Verbal Code's own dependency tree.
+# step. verbal_code.depcheck counts only conflicts inside Verbal Code's own dependency tree.
 
 # Removes pip's resolver-conflict block from pip's stderr on stdin;
 # check_dependencies reports what matters instead.
@@ -451,7 +431,7 @@ check_dependencies() {  # [--quiet]
 }
 
 # The installed app starts, its model catalog loads, and its dependencies
-# are consistent (after update.sh's GPU backend step, too). Runs from /
+# are consistent. Runs from /
 # because `python -m` puts the working directory on sys.path, and from a
 # checkout that would import ./verbal_code instead of what was just
 # installed.
@@ -461,164 +441,55 @@ health_check() {
         && check_dependencies --quiet
 }
 
-# ── GPU backend (MCC-195) ──
-# CTranslate2 (Whisper's runtime) comes from PyPI as a CUDA build; an AMD
-# GPU needs the ROCm build pinned in verbal_code/ct2_backend.py, which is
-# the one package installed by file rather than through pyproject.toml.
-# Every helper runs from / so a checkout can't shadow the installed code.
+# ── Leftovers of the ROCm path (MCC-257) ──
+# Until Parakeet on Vulkan replaced it, Whisper ran on AMD GPUs through a
+# ROCm build of CTranslate2 and, on some cards, 4.6 GB of AMD libraries.
+# This takes both off an install that still has them. It is the only ROCm
+# code left, finds nothing the second time, and touches nothing outside the
+# venv and $VC_DATA_DIR (its launcher line and stamp fields go because
+# install_app_files and write_stamp no longer write them).
+ROCM_LEFTOVERS=("$VC_DATA_DIR/rocm-sdk" "$VC_DATA_DIR/wheels")
 
-# Sets GPU_BACKEND (rocm|cuda|cpu) and GPU_LD_PATH (1 when the ROCm libs
-# load only with /opt/rocm/lib on LD_LIBRARY_PATH) from the installed
-# app's detection. VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu overrides it.
-detect_gpu_backend() {
-    local line
-    line=$(cd / && "$PYTHON" -m verbal_code --gpu-detect 2>/dev/null) || line=""
-    GPU_BACKEND=$(sed -n 's/^backend=\([a-z]*\).*/\1/p' <<< "$line")
-    GPU_BACKEND=${GPU_BACKEND:-cpu}
-    # The Whisper model the installer recommends for this GPU (MCC-210).
-    GPU_WHISPER_MODEL=$(sed -n 's/.* whisper_model=\([^ ]*\).*/\1/p' <<< "$line")
-    GPU_WHISPER_MODEL=${GPU_WHISPER_MODEL:-distil-small.en}
-    GPU_LD_PATH=0
-    if [[ " $line " == *" ld_path=1 "* ]]; then
-        GPU_LD_PATH=1
-    fi
+rocm_ct2_installed() {
+    grep -rqs --include='libctranslate2*' libamdhip64 \
+        "$VENV_DIR"/lib/python*/site-packages/ctranslate2*
 }
 
-# Prints the venv's actual CTranslate2 build, read from the installed
-# library (not the marker): rocm, pypi or missing.
-installed_ct2_backend() {
-    local flavor
-    flavor=$(cd / && "$PYTHON" -m verbal_code.ct2_backend flavor 2>/dev/null) \
-        || flavor=missing
-    echo "${flavor%% *}"
+# Puts PyPI's CTranslate2 of the same version back. Returns 1 when it can't
+# (update.sh then rolls back): the ROCm build doesn't import without the
+# libraries remove_rocm_files deletes.
+replace_rocm_ct2() {
+    local version
+    rocm_ct2_installed || return 0
+    version=$("$PYTHON" -m pip show ctranslate2 2>/dev/null \
+        | sed -n 's/^Version: //p') || true
+    info "Replacing the ROCm build of CTranslate2 with PyPI's..."
+    pip_install --quiet --force-reinstall --no-deps \
+        "ctranslate2${version:+==$version}" || return 1
+    ! rocm_ct2_installed
 }
 
-# Puts the build for backend $1 in the venv and verifies a GPU is visible.
-# Sets CT2_BACKEND (what was achieved), CT2_WHEEL and ROCM_LD_PATH for
-# write_stamp. A failure falls back to the PyPI wheel (CPU) with a warning;
-# with "strict" as $2 it returns 1 instead and leaves the rollback to the
-# caller (update.sh).
-install_ct2_backend() {  # rocm|cuda|cpu [strict]
-    local backend=$1 strict=${2:-} wheel rc=0 ld_args=() install_args=()
-    CT2_BACKEND=cpu
-    CT2_WHEEL=""
-    ROCM_LD_PATH=0
-    if [ "${GPU_LD_PATH:-0}" = 1 ]; then
-        ld_args=(--ld-library-path)
-    fi
-    case "$backend" in
-        rocm)
-            if [ -n "$strict" ]; then
-                install_args=(--no-fallback)
-            fi
-            # Already the pinned build and working (a re-run): keep it.
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend is-pinned-rocm) \
-                && (cd / && "$PYTHON" -m verbal_code.ct2_backend verify \
-                    "${ld_args[@]}" 2>/dev/null); then
-                wheel=$(cd / && "$PYTHON" -m verbal_code.ct2_backend wheel-name)
-            else
-                info "Installing the ROCm build of CTranslate2 (pinned, hash-verified)..."
-                wheel=$(cd / && "$PYTHON" -m verbal_code.ct2_backend install-rocm \
-                    --cache-dir "$WHEEL_CACHE_DIR" "${ld_args[@]}" "${install_args[@]}") \
-                    || rc=$?
-            fi
-            if [ "$rc" -eq 0 ]; then
-                CT2_BACKEND=rocm
-                CT2_WHEEL=$wheel
-                ROCM_LD_PATH=${GPU_LD_PATH:-0}
-                ok "GPU backend: rocm ($wheel)"
-            elif [ -n "$strict" ]; then
-                return 1
-            else
-                warn "Whisper will run on CPU (see the reason above)."
-            fi
-            ;;
-        cuda)
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend verify); then  # PyPI wheel
-                CT2_BACKEND=cuda
-                ok "GPU backend: cuda (PyPI CTranslate2)"
-            elif [ -n "$strict" ]; then
-                return 1
-            else
-                warn "NVIDIA GPU not usable by CTranslate2; Whisper will run on CPU."
-            fi
-            ;;
-        cpu)
-            # A ROCm build left from an earlier install can't import without
-            # its runtime, which would break the Whisper engine.
-            if [ "$(installed_ct2_backend)" = rocm ]; then
-                info "Replacing the ROCm build of CTranslate2 with PyPI's..."
-                (cd / && "$PYTHON" -m verbal_code.ct2_backend install-pypi) \
-                    || { [ -n "$strict" ] && return 1; warn "Could not reinstall PyPI's CTranslate2"; }
-            fi
-            ;;
-    esac
-}
-
-# update.sh (MCC-196): keep the backend the install recorded. A deploy's
-# pip run can swap the ROCm build back to PyPI's (a ctranslate2 bump, a
-# new Python tag), so the venv's actual build is checked, not the marker.
-# Sets CT2_BACKEND, CT2_WHEEL and ROCM_LD_PATH for write_stamp; returns 1
-# when the ROCm build can't be put back, so the update rolls back instead
-# of silently dropping to CPU. Never switches backends. With "lenient" ($1,
-# a venv rebuilt after an OS upgrade, MCC-217) a ROCm build that can't be
-# put back warns and leaves Whisper on the CPU instead: the rollback would
-# restore a venv that can't run at all.
-ensure_ct2_backend() {  # [lenient]
-    local marker mode=strict
-    if [ "${1:-}" = lenient ]; then
-        mode=""
-    fi
-    marker=$(read_stamp gpu_backend)
-    CT2_BACKEND=$marker
-    CT2_WHEEL=$(read_stamp ct2_wheel)
-    GPU_LD_PATH=$(read_stamp rocm_ld_path)
-    GPU_LD_PATH=${GPU_LD_PATH:-0}
-    ROCM_LD_PATH=$GPU_LD_PATH
-    case "$marker" in
-        rocm) install_ct2_backend rocm ${mode:+"$mode"} || return 1 ;;
-        cuda)
-            # The PyPI build is the CUDA build; nothing to reinstall. A
-            # driver problem isn't the update's to fix, so only warn.
-            if ! (cd / && "$PYTHON" -m verbal_code.ct2_backend verify 2>/dev/null); then
-                warn "The NVIDIA GPU isn't usable right now; run verbal-code --doctor"
-            fi
-            ;;
-    esac
-}
-
-# What ensure_ct2_backend would do, for update.sh --dry-run: "keep",
-# "reinstall ROCm wheel" or "none". Changes nothing.
-ct2_backend_plan() {
-    case "$(read_stamp gpu_backend)" in
-        rocm)
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend is-pinned-rocm 2>/dev/null); then
-                echo "keep (ROCm wheel)"
-            else
-                echo "reinstall ROCm wheel"
-            fi
-            ;;
-        cuda) echo "keep (PyPI CUDA build)" ;;
-        *) echo none ;;
-    esac
-}
-
-# ── AMD's ROCm libraries (MCC-223) ──
-# Ubuntu's rocBLAS (Mint 27) has no hipBLASLt and only generic kernels for
-# RDNA4, which makes Whisper about 2x slower. For such a GPU, Whisper loads
-# AMD's own ROCm libraries instead: two pinned, hash-verified wheels (~1.4 GB
-# download, ~4.6 GB unpacked) in $VC_DATA_DIR/rocm-sdk, outside the venv
-# (verbal_code/rocm_sdk.py). Removed again when nothing needs them. Never
-# fatal: if they can't be installed, Whisper keeps the system's ROCm.
-ensure_rocm_sdk() {
-    local message
-    if message=$(cd / && "$PYTHON" -m verbal_code.rocm_sdk ensure); then
-        if [ "$message" != "not needed" ]; then
-            ok "$message"
+# Prints the size in MB of the directories remove_rocm_files deletes, or
+# nothing when there are none.
+rocm_files_mb() {
+    local dir found=()
+    for dir in "${ROCM_LEFTOVERS[@]}"; do
+        if [ -d "$dir" ]; then
+            found+=("$dir")
         fi
-    else
-        warn "${message:-the AMD ROCm libraries were not installed}"
+    done
+    if [ ${#found[@]} -gt 0 ]; then
+        du -smc "${found[@]}" | sed -n 's/[[:space:]]*total$//p'
     fi
+}
+
+# Deletes them and says what that freed. Run once nothing can roll back.
+remove_rocm_files() {
+    local mb
+    mb=$(rocm_files_mb)
+    [ -n "$mb" ] || return 0
+    rm -rf "${ROCM_LEFTOVERS[@]}"
+    ok "Removed the ROCm files Verbal Code no longer uses: $mb MB of disk space freed"
 }
 
 # The transcribe.cpp wheels (MCC-231): installed by file name and SHA-256
@@ -705,19 +576,6 @@ transcribe_cpp_plan() {
     fi
 }
 
-# What ensure_rocm_sdk would do, for update.sh --dry-run. Changes nothing.
-rocm_sdk_plan() {
-    (cd / && "$PYTHON" -m verbal_code.rocm_sdk plan 2>/dev/null) || echo unknown
-}
-
-# The engine the user's config selects, through the app's own code.
-selected_engine() {
-    (cd / && "$PYTHON" -c 'import sys
-from verbal_code.app import load_config
-from verbal_code.transcriber import current_selection
-print(current_selection(load_config(sys.argv[1]))[0])' "$CONFIG_DIR/config.yaml" 2>/dev/null) || true
-}
-
 # The doctor's one-line verdict (R9.6), or nothing if it can't run.
 doctor_verdict() {
     (cd / && "$PYTHON" -m verbal_code --doctor 2>/dev/null) \
@@ -731,12 +589,6 @@ doctor_verdict() {
 # since the desktop entry discards stderr. It then prints what is wrong and
 # the command that repairs it, also as a desktop notification when there is
 # no terminal, and exits 1 (MCC-220). The healthy path adds one readlink.
-#
-# With ROCM_LD_PATH=1 (the ROCm backend, whose libraries resolve only from
-# /opt/rocm/lib because ROCm was installed without an ld.so.conf.d entry;
-# detected at install time and kept in the stamp) the launcher puts that
-# directory on LD_LIBRARY_PATH, if it still holds libamdhip64 (MCC-218).
-# Everyone else gets no such line (MCC-198).
 # shellcheck disable=SC2016  # the $-expressions belong to the launcher
 render_launcher() {  # repo
     echo '#!/usr/bin/env bash'
@@ -777,14 +629,6 @@ if [[ "$python_version" =~ ^[0-9]+\.[0-9]+$ ]] && [ ! -d "$VENV/lib/python$pytho
     cannot_start "Verbal Code can't start: it was installed for Python${built:+ $built}, and this system now runs Python $python_version, probably after an OS upgrade." ./update.sh
 fi
 LAUNCHER_EOF
-    if [ "${ROCM_LD_PATH:-0}" = 1 ]; then
-        echo '# The ROCm build of CTranslate2 loads its HIP libraries from here,'
-        echo "# while they are there: after an OS upgrade they can come from the"
-        echo "# distribution instead (MCC-218)."
-        echo 'if [ -e /opt/rocm/lib/libamdhip64.so.7 ]; then'
-        echo '    export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
-        echo 'fi'
-    fi
     echo 'exec "$VENV/bin/python" -m verbal_code "$@"'
 }
 
