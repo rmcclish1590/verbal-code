@@ -7,18 +7,20 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/install-lib.sh
 source "$SCRIPT_DIR/scripts/install-lib.sh"
 
+check_release
+
 # ── Python version check ──
 info "Checking Python version..."
 if ! command -v python3 &>/dev/null; then
-    fail "python3 not found. Install Python 3.10+ first."
+    fail "python3 not found. Install Python 3.14+ first."
 fi
 
 PY_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
 PY_MAJOR=$(echo "$PY_VERSION" | cut -d. -f1)
 PY_MINOR=$(echo "$PY_VERSION" | cut -d. -f2)
 
-if [ "$PY_MAJOR" -lt 3 ] || { [ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 10 ]; }; then
-    fail "Python 3.10+ required, found $PY_VERSION"
+if [ "$PY_MAJOR" -lt 3 ] || { [ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 14 ]; }; then
+    fail "Python 3.14+ required, found $PY_VERSION"
 fi
 ok "Python $PY_VERSION"
 

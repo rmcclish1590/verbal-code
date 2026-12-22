@@ -280,6 +280,8 @@ class Sandbox:
         self.venv_python = tmp / "fake-venv-python"
         _write_exe(self.venv_python, FAKE_PYTHON)
         self.log.touch()
+        self.os_release = tmp / "os-release"
+        self.os_release.write_text('NAME="Linux Mint"\nVERSION_ID="27"\n')
 
     # ── State helpers ──
     def install(self) -> None:
@@ -367,6 +369,7 @@ class Sandbox:
             **os.environ,
             **GIT_ENV,
             "HOME": str(self.home),
+            "OS_RELEASE": str(self.os_release),
             "PATH": f"{self.fakebin}:{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
             "CT2_LIB": CT2_LIB,
@@ -769,11 +772,11 @@ def test_an_install_without_rocm_hears_nothing_of_it(sandbox):
 
 # ── Dependency conflicts (MCC-202) ──
 
-# Linux Mint 22's own conflict, seen through --system-site-packages.
-MINT_CONFLICT = ("yt-dlp 2024.4.9 has requirement websockets>=12.0, but you "
-                 "have websockets 10.4.")
-MINT_RESOLVER_LINE = ("yt-dlp 2024.4.9 requires websockets>=12.0, but you have "
-                      "websockets 10.4 which is incompatible.")
+# Linux Mint 27's own conflict, seen through --system-site-packages.
+MINT_CONFLICT = ("proto-plus 1.27.1 has requirement protobuf<7.0.0,>=3.19.0, but you "
+                 "have protobuf 7.37.1.")
+MINT_RESOLVER_LINE = ("proto-plus 1.27.1 requires protobuf<7.0.0,>=3.19.0, but you "
+                      "have protobuf 7.37.1 which is incompatible.")
 OWN_CONFLICT = ("faster-whisper 1.2.1 has requirement ctranslate2<5,>=4.0, but "
                 "you have ctranslate2 5.0.0.")
 
@@ -785,7 +788,7 @@ def test_unrelated_system_conflict_passes_with_one_note(sandbox):
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert "ERROR:" not in out and "dependency resolver" not in out
-    assert out.count("yt-dlp wants websockets>=12.0") == 1
+    assert out.count("proto-plus wants protobuf<7.0.0,>=3.19.0") == 1
     assert "Verbal Code doesn't use them and isn't affected" in out
     assert not sandbox.backup.exists()
 
@@ -799,7 +802,7 @@ def test_own_dependency_conflict_fails_and_rolls_back(sandbox):
     assert result.returncode != 0
     assert ("Verbal Code's dependencies conflict: faster-whisper 1.2.1 has "
             "requirement ctranslate2<5,>=4.0") in out
-    assert "yt-dlp" not in out.split("dependencies conflict:", 1)[1].splitlines()[0]
+    assert "proto-plus" not in out.split("dependencies conflict:", 1)[1].splitlines()[0]
     assert "Rolled back" in out or "rolled back" in out
     assert sandbox.launcher.read_text() == old_launcher
 
@@ -956,6 +959,50 @@ def test_working_venv_is_healthy_whatever_python3_is_on_path(tmp_path):
              "VC_SYSTEM_PYTHON3": str(other / "python3")},
     ).stdout
     assert "state=healthy" in out
+
+
+# ── The one supported release (MCC-259) ──
+
+def _check_release(tmp_path, os_release: str, answer: str = "", **env):
+    path = tmp_path / "os-release"
+    path.write_text(os_release)
+    script = f'source "{REPO}/scripts/install-lib.sh"; check_release; echo went-on'
+    return subprocess.run(["bash", "-c", script], input=answer, text=True,
+                          capture_output=True,
+                          env={**os.environ, "OS_RELEASE": str(path), **env})
+
+
+@pytest.mark.parametrize("version", ["27", "27.1"])
+def test_mint_27_is_not_asked_about(tmp_path, version):
+    result = _check_release(tmp_path, f'NAME="Linux Mint"\nVERSION_ID="{version}"\n')
+    assert result.returncode == 0 and _output(result).strip() == "went-on"
+
+
+@pytest.mark.parametrize("answer,goes_on", [("y\n", True), ("n\n", False),
+                                            ("\n", False), ("", False)])
+def test_another_release_asks_before_continuing(tmp_path, answer, goes_on):
+    result = _check_release(tmp_path, 'NAME="Ubuntu"\nVERSION_ID="26.04"\n', answer)
+    out = _output(result)
+    assert "Ubuntu 26.04 is not supported" in out and "Linux Mint 27 only" in out
+    assert (result.returncode == 0) is goes_on
+    assert ("went-on" in out) is goes_on
+
+
+def test_another_release_can_be_allowed_without_a_question(tmp_path):
+    result = _check_release(tmp_path, 'NAME="Linux Mint"\nVERSION_ID="270"\n',
+                            VERBAL_CODE_ANY_RELEASE="1")
+    assert result.returncode == 0
+    assert "Linux Mint 270 is not supported" in _output(result)
+
+
+def test_update_on_an_older_python_stops_and_changes_nothing(sandbox):
+    sandbox.install()
+    old = sandbox.stamp.read_text()
+    _write_exe(sandbox.fakebin / "python3.13", "#!/usr/bin/env bash\necho 3.13\n")
+    result = sandbox.run(VC_SYSTEM_PYTHON3=str(sandbox.fakebin / "python3.13"))
+    assert result.returncode != 0
+    assert "needs Python 3.14" in _output(result)
+    assert sandbox.stamp.read_text() == old
 
 
 # ── System packages (MCC-258) ──

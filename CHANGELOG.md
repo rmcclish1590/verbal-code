@@ -443,6 +443,13 @@ below as MCC-NN).
 
 ### Removed
 
+- Support for Linux Mint 22 and every other release
+  ([MCC-259](https://linear.app/mcclish-products/issue/MCC-259)): Verbal Code
+  now supports Linux Mint 27 with Python 3.14 only. The last version for
+  Mint 22 is commit `5938b90`. On another release the installer says so and
+  asks before it continues, and `./update.sh` stops on an older Python without
+  changing the install. Upgrading a machine to Mint 27 and then running
+  `./update.sh` still works.
 - Whisper on AMD GPUs through ROCm
   ([MCC-257](https://linear.app/mcclish-products/issue/MCC-257)): the ROCm
   build of CTranslate2, the 1.4 GB download of AMD's libraries, and the code

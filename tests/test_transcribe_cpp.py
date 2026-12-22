@@ -12,6 +12,7 @@ import types
 
 import numpy as np
 import pytest
+import tomllib
 
 from verbal_code import gguf_models, tcpp_wheels
 from verbal_code.gguf_models import GgufModel
@@ -351,7 +352,6 @@ class TestDownload:
 
 class TestWheels:
     def test_pyproject_pins_match(self):
-        tomllib = pytest.importorskip("tomllib")  # Python 3.11+
         with open(os.path.join(REPO, "pyproject.toml"), "rb") as f:
             project = tomllib.load(f)["project"]
         extra = project["optional-dependencies"]["transcribe-cpp"]

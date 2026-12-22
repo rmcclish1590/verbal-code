@@ -1,5 +1,5 @@
 """MCC-214: huggingface_hub's file locks must not leave broken FileLock
-objects behind (Mint's python3-filelock 3.13.1 shadowed the venv's)."""
+objects behind (the distro's older python3-filelock shadowed the venv's)."""
 
 import gc
 import inspect

@@ -6,10 +6,8 @@ numpy>=1.24,<3
 sounddevice>=0.4.6,<0.6
 faster-whisper>=1.0.0,<2
 onnx-asr[cpu,hub]>=0.12,<0.13  # Parakeet TDT batch STT (INT8, onnxruntime)
-# Newer than the distro's copies, which the venv also sees (pyproject.toml has
-# the details): Mint 22 ships brotli 1.1 and filelock 3.13.1, Mint 27 ships
-# filelock 3.20.3; huggingface_hub needs brotli 1.2 and filelock 3.24.
-brotli>=1.2,<2
+# Newer than Mint 27's 3.20.3, which the venv also sees; huggingface_hub needs
+# 3.24 (pyproject.toml has the details).
 filelock>=3.24,<5
 sherpa-onnx>=2.0,<3  # true live-streaming STT (Zipformer / Nemotron)
 pynput>=1.7.6,<2
