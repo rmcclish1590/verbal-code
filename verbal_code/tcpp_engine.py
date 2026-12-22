@@ -1,11 +1,12 @@
-"""transcribe.cpp on Vulkan (MCC-231): the only module that imports
+"""transcribe.cpp (MCC-231): the only module that imports
 ``transcribe_cpp``.
 
 :class:`Engine` loads one verified GGUF on an explicitly chosen Vulkan GPU,
 runs one warm-up transcription, and then transcribes mono 16 kHz float32
 PCM. Without an explicit device the library can quietly run on the CPU, so
 a machine with no Vulkan GPU raises :class:`NoVulkanDevice` instead, and a
-model that ends up anywhere but Vulkan is refused.
+model that ends up anywhere but Vulkan is refused. ``backend="cpu"`` runs
+the same file on the CPU, for the fallback (MCC-260).
 
 The library's own log lines go to the ``verbal_code.transcribe_cpp`` logger
 at DEBUG. They describe devices and buffers, never transcripts (the
@@ -157,11 +158,14 @@ def list_devices() -> list[dict]:
 
 
 class Engine:
-    """One model on one Vulkan device, with one session."""
+    """One model on one Vulkan device, or on the CPU, with one session."""
 
     def __init__(self, path: str, n_threads: int = DEFAULT_THREADS,
-                 device_uuid: str | None = None, vram_need: int | None = None):
+                 device_uuid: str | None = None, vram_need: int | None = None,
+                 backend: str = "vulkan"):
         self.path = path
+        #: "vulkan", or "cpu" (device_uuid and vram_need don't apply).
+        self.backend = backend
         #: Free VRAM the device must have before the model loads (MCC-241).
         self.vram_need = vram_need
         self.n_threads = n_threads
@@ -179,9 +183,11 @@ class Engine:
         return self._session is not None
 
     def load(self) -> None:
-        """Load the model on the selected Vulkan device, then warm it up."""
-        device = select_device(self.device_uuid)
-        check_vram(device, self.vram_need)
+        """Load the model on the selected device, then warm it up."""
+        device = None
+        if self.backend == "vulkan":
+            device = select_device(self.device_uuid)
+            check_vram(device, self.vram_need)
         if os.environ.get(NO_MMAP_ENV, "") not in ("", "0"):
             _log.warning("%s is set: the model's weights are copied into RAM "
                          "instead of memory-mapped (about 730 MB more). Unset "
@@ -189,10 +195,10 @@ class Engine:
         # Memory-mapped (MCC-239): never no_mmap=True. The weights go to
         # VRAM through the shared page cache, so with the model on the GPU
         # the app holds ~140 MB, not the 730 MB file a second time.
-        model = tc.Model(self.path, backend="vulkan", device=device,
+        model = tc.Model(self.path, backend=self.backend, device=device,
                          no_mmap=False)
         try:
-            if model.device.kind != "vulkan":
+            if self.backend == "vulkan" and model.device.kind != "vulkan":
                 raise NoVulkanDevice(
                     f"the model loaded on {model.device.kind}, not Vulkan")
             session = model.session(n_threads=self.n_threads)
@@ -212,7 +218,8 @@ class Engine:
         silence = np.zeros(int(SAMPLE_RATE * _WARMUP_SECONDS), dtype=np.float32)
         self._session.run(silence)
         capabilities = getattr(self._model, "capabilities", None)
-        if getattr(capabilities, "supports_streaming", False):
+        if (self.backend == "vulkan"  # live typing is GPU only
+                and getattr(capabilities, "supports_streaming", False)):
             self.stream_feed(np.concatenate([silence, silence]))
             self.stream_finish()
 

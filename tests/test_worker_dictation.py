@@ -112,6 +112,9 @@ class _Stream:
 class _Session:
     busy = False
 
+    def __init__(self, cpu):
+        self.cpu = cpu
+
     def stream(self, *, family):
         if _Session.busy:
             raise RuntimeError("Busy")
@@ -125,10 +128,15 @@ class _Session:
             delay = _knob("run_delay")
             if delay:
                 time.sleep(float(delay))
-            if _knob("crash_run"):
+            if _knob("crash_cpu_run" if self.cpu else "crash_run"):
                 os.kill(os.getpid(), 9)
         if _handler:
             _handler(2, "fake: ran %d samples" % len(pcm))
+        if self.cpu:
+            text = "cpu zebra heard %d samples" % len(pcm)
+            if _knob("streams"):  # the same words as the stream
+                text = spoken(len(pcm))
+            return types.SimpleNamespace(text=text)
         return types.SimpleNamespace(text=" zebra heard %d samples " % len(pcm))
 
     def close(self):
@@ -137,17 +145,26 @@ class _Session:
 
 class Model:
     def __init__(self, path, *, backend, device, no_mmap=False):
+        self.cpu = backend == "cpu"
+        if self.cpu:
+            assert device is None
+            # A crashing Vulkan driver must not reach this process.
+            assert os.environ["VK_DRIVER_FILES"] == os.devnull
+            with open(os.path.join(_CTL, "cpu_loads"), "a") as f:
+                f.write("x")
+            device = types.SimpleNamespace(kind="cpu", description="CPU",
+                                           device_uuid=None, device_id=None)
         delay = _knob("load_delay")
         if delay:
             time.sleep(float(delay))
-        if _knob("fail_load"):
+        if _knob("fail_load") and not self.cpu:
             raise RuntimeError("fake load failure")
         self.device = device
         self.capabilities = types.SimpleNamespace(
             supports_streaming=bool(_knob("streams")))
 
     def session(self, n_threads):
-        return _Session()
+        return _Session(self.cpu)
 
     def close(self):
         pass
@@ -224,13 +241,11 @@ class _FakeHotkey:
 
 
 class _CpuParakeet:
-    """The onnx Parakeet engine: the transcribe_cpp CPU fallback, and the
-    "parakeet" entry in the tray. ``load_gate``, when set, holds load_model
-    until the test opens it."""
+    """The onnx Parakeet engine: the "parakeet" entry in the tray.
+    ``load_gate``, when set, holds load_model until the test opens it."""
 
     supports_live_streaming = False
     made: list[_CpuParakeet] = []
-    speaks_words = False  # the same words as the fake stream
     load_gate: threading.Event | None = None
 
     def __init__(self, model_name=CPU_MODEL, **kwargs):
@@ -244,8 +259,6 @@ class _CpuParakeet:
         self.loaded = True
 
     def transcribe_batch(self, audio):
-        if _CpuParakeet.speaks_words:
-            return _spoken(len(audio))
         return f"cpu {SECRET} heard {len(audio)} samples"
 
     def reset(self):
@@ -290,6 +303,12 @@ class _Rig:
     def clear(self, knob):
         (self.ctl / knob).unlink(missing_ok=True)
 
+    @property
+    def cpu_loads(self) -> int:
+        """How often a worker loaded the model on the CPU."""
+        file = self.ctl / "cpu_loads"
+        return len(file.read_text()) if file.exists() else 0
+
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch, caplog):
@@ -307,7 +326,6 @@ def rig(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", _CpuParakeet)
     monkeypatch.setattr(_CpuParakeet, "made", [])
     monkeypatch.setattr(_CpuParakeet, "load_gate", None)
-    monkeypatch.setattr(_CpuParakeet, "speaks_words", False)
     caplog.set_level("DEBUG")
     rig = _Rig(ctl)
     try:
@@ -524,7 +542,7 @@ def test_6_worker_killed_while_idle_the_next_dictation_starts_one(rig):
     # A new worker, on the GPU: not a fallback, no notification.
     _assert_settled(app, [_gpu_text(1.0)], workers=1, device="vulkan")
     assert _workers() != [first]
-    assert not app.tray.notifications and not _CpuParakeet.made
+    assert not app.tray.notifications and not rig.cpu_loads
 
 
 def test_7_load_fails_on_reload_falls_back_notifies_once_then_retries(rig):
@@ -533,7 +551,7 @@ def test_7_load_fails_on_reload_falls_back_notifies_once_then_retries(rig):
     rig.set("fail_load")
     _dictate(app, 1.0)
     _settle_retry(app)  # the retry fails the same way: stays on the CPU
-    _assert_settled(app, [_cpu_text(1.0)], workers=0, device="cpu")
+    _assert_settled(app, [_cpu_text(1.0)], workers=1, device="cpu")
     fallbacks = [n for n in app.tray.notifications if "running on the CPU" in n]
     assert len(fallbacks) == 1 and "fake load failure" in fallbacks[0]
     assert not app.transcriber.gpu_retry_pending  # no flapping
@@ -550,7 +568,7 @@ def test_7_load_fails_on_reload_falls_back_notifies_once_then_retries(rig):
 def test_7b_gpu_retry_after_the_dictation_moves_back(rig):
     rig.set("fail_load")
     app = _make_app(rig)  # the first load fails: CPU from the start
-    assert app.transcriber.device == "cpu" and not _workers()
+    assert app.transcriber.device == "cpu" and len(_workers()) == 1
     rig.clear("fail_load")  # the cause went away before the dictation ended
     _dictate(app, 1.0)
     _settle_retry(app)
@@ -558,6 +576,26 @@ def test_7b_gpu_retry_after_the_dictation_moves_back(rig):
     assert sum("running on the CPU" in n for n in app.tray.notifications) == 1
     assert app.tray.notifications[-1] == "Parakeet is back on the GPU"
     assert app.tray.device == "GPU"
+
+
+def test_7c_the_cpu_worker_dies(rig):
+    app = _make_app(rig, device="cpu")
+    [first] = _workers()
+    # During a dictation: nothing is left to fall back to, so it is an error.
+    rig.set("crash_cpu_run")
+    _dictate(app, 1.0)
+    _assert_settled(app, [], workers=0, state="error")
+    rig.clear("crash_cpu_run")
+    _dictate(app, 1.0)  # the next one starts a new worker
+    _assert_settled(app, [_cpu_text(1.0)], workers=1, device="cpu")
+    # While idle: the next dictation doesn't notice.
+    [second] = _workers()
+    os.kill(second, signal.SIGKILL)
+    assert _wait_for(lambda: not app.transcriber._cpu.alive)
+    _dictate(app, 0.5)
+    _assert_settled(app, [_cpu_text(1.0), _cpu_text(0.5)], workers=1,
+                    device="cpu")
+    assert len({first, second, *_workers()}) == 3
 
 
 def test_8_gpu_required_with_a_failing_worker(rig):
@@ -568,7 +606,7 @@ def test_8_gpu_required_with_a_failing_worker(rig):
     _dictate(app, 1.0)
     _assert_settled(app, [], workers=0, state="error")
     assert "GPU required but unavailable" in app.tray.notifications[-1]
-    assert not _CpuParakeet.made  # no fallback model, ever
+    assert not rig.cpu_loads  # no fallback model, ever
     # The next dictation tries the GPU again.
     rig.clear("fail_load")
     _dictate(app, 1.0)
@@ -722,7 +760,6 @@ class _Keys(_FakeHotkey):
 
 def _live_app(rig, **kwargs) -> VerbalCode:
     rig.set("streams")
-    _CpuParakeet.speaks_words = True
     app = _make_app(rig, **kwargs)
     app.config["stt"]["streaming_enabled"] = True
     app.transcriber.unload_model()
@@ -779,7 +816,7 @@ def test_live_3_worker_killed_mid_stream(rig):
     rig.set("crash_stream")
     app.capture.say(4.0)
     assert _wait_for(lambda: app.transcriber.stream_lost)
-    assert not _CpuParakeet.made  # no model loads while the user speaks
+    assert not rig.cpu_loads  # no model loads while the user speaks
     rig.clear("crash_stream")
     app._on_hotkey_released()
     # What was typed stays, the CPU supplies the rest, nothing twice.
@@ -824,7 +861,7 @@ def test_live_6_gpu_required_fails_visibly_and_keeps_what_was_typed(rig):
     assert _wait_for(lambda: app.transcriber.stream_lost)
     app._on_hotkey_released()
     assert _said(6.0).startswith(_typed(app).strip())
-    assert app.tray.states[-1] == "error" and not _CpuParakeet.made
+    assert app.tray.states[-1] == "error" and not rig.cpu_loads
     assert "GPU required" in app.tray.notifications[-1]
 
 

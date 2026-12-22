@@ -475,6 +475,13 @@ below as MCC-NN).
 
 ### Changed
 
+- When the GPU can't be used, the transcribe_cpp engine now runs its own model
+  file on the CPU instead of starting the onnx Parakeet engine
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). The first GPU
+  failure no longer downloads a second 661 MB model, and accuracy is the same as
+  on the GPU (3.2% of words wrong on the personal set, against 4.7%). A 15 s
+  dictation takes about 0.6 s there and 1.1 GB of RAM. The notices, the GPU
+  retry and `gpu_required` work as before.
 - `./install.sh` and `./update.sh` list the system packages that are missing,
   with the reason for each, and ask for `sudo` once, for that list only
   ([MCC-258](https://linear.app/mcclish-products/issue/MCC-258)). With nothing
