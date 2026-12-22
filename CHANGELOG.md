@@ -20,6 +20,10 @@ below as MCC-NN).
   download under the NVIDIA Open Model License. Commands, dictionary terms and
   addresses give the same text as in batch mode. If the GPU fails, the rest is
   transcribed on the CPU.
+- Gate 2 measurements ([MCC-261](https://linear.app/mcclish-products/issue/MCC-261)):
+  `docs/phase-2-results.md` has every Phase 2 target, the CPU-only numbers and
+  the comparison with the Mint 27 baseline. `scripts/gate1_app.py` takes
+  `--device cpu` and `--tail-ms`.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two

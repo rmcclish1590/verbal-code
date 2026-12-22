@@ -153,7 +153,8 @@ def _int(value):
     return None if value == "unknown" else int(value)
 
 
-def make_app(engine: str, model: str, scratch: str, tap: LogTap):
+def make_app(engine: str, model: str, scratch: str, tap: LogTap,
+             device: str = "auto", tail_ms: float | None = None):
     from verbal_code import vulkan
     from verbal_code.app import VerbalCode, load_config
     from verbal_code.memstats import pin_mmap_threshold
@@ -163,6 +164,9 @@ def make_app(engine: str, model: str, scratch: str, tap: LogTap):
     apply_selection(config, engine, model)
     stt = config.setdefault("stt", {})
     stt["release_after_idle_seconds"] = "auto"  # the default (MCC-236)
+    stt.setdefault(engine, {})["device"] = device
+    if tail_ms is not None:
+        config.setdefault("audio", {})["release_tail_ms"] = tail_ms
     config.setdefault("tray", {})["enabled"] = False
     config.setdefault("logging", {})["log_transcripts"] = False
     dictionary = config.setdefault("dictionary", {})
@@ -235,9 +239,10 @@ def run(args) -> dict:
 
     scratch = tempfile.mkdtemp(prefix="vc-gate1-", dir="/var/tmp")
     tap = LogTap()
-    app = make_app(args.engine, args.model, scratch, tap)
+    app = make_app(args.engine, args.model, scratch, tap, args.device, args.tail_ms)
     out: dict = {"engine": args.engine, "model": args.model,
-                 "device": getattr(app.transcriber, "device", "cpu")}
+                       "device": getattr(app.transcriber, "device", "cpu"),
+                 "release_tail_ms": app._release_tail_s * 1000}
     selection = current_selection(app.config)
     try:
         wait_settled(app)
@@ -353,6 +358,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--engine", default="transcribe_cpp")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--device", choices=("auto", "cpu"), default="auto",
+                        help="cpu: as on a machine without a GPU")
+    parser.add_argument("--tail-ms", type=float, default=None,
+                        help="audio.release_tail_ms (default: from the config)")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--gap", type=float, default=5.0,
                         help="idle seconds before each timed dictation")
