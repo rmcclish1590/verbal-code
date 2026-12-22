@@ -693,6 +693,14 @@ rocm_sdk_plan() {
     (cd / && "$PYTHON" -m verbal_code.rocm_sdk plan 2>/dev/null) || echo unknown
 }
 
+# The engine the user's config selects, through the app's own code.
+selected_engine() {
+    (cd / && "$PYTHON" -c 'import sys
+from verbal_code.app import load_config
+from verbal_code.transcriber import current_selection
+print(current_selection(load_config(sys.argv[1]))[0])' "$CONFIG_DIR/config.yaml" 2>/dev/null) || true
+}
+
 # The doctor's one-line verdict (R9.6), or nothing if it can't run.
 doctor_verdict() {
     (cd / && "$PYTHON" -m verbal_code --doctor 2>/dev/null) \

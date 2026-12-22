@@ -23,6 +23,7 @@ from verbal_code import (
     vulkan,
     vulkan_workarounds,
 )
+from verbal_code.transcriber import current_selection
 
 # Variables that change which GPU CTranslate2 sees or how it allocates
 # (README → GPU acceleration).
@@ -154,6 +155,25 @@ def verdict(
     return Verdict(False, f"CPU (GPU problem: {reason}, fix: {fix})", code)
 
 
+def vulkan_verdict(report: vulkan.VulkanReport, missing: list[str]) -> Verdict:
+    """The final line when Parakeet on Vulkan is the engine (MCC-252): its
+    GPU is the Vulkan device, and Whisper's ROCm or CUDA setup says nothing
+    about it. The recorded device counts, as it does for the engine."""
+    recorded = vulkan.stamp_device()
+    if missing:
+        reason, fix = f"{' '.join(missing)} not installed", vulkan.install_hint(missing)
+    elif report.error:
+        reason, fix = report.error, "./update.sh"
+    elif recorded and vulkan.choose(report.devices, recorded) is None:
+        reason = f"Vulkan device {recorded} not found"
+        fix = "./update.sh records the GPU again"
+    elif report.chosen is None:
+        reason, fix = "no Vulkan GPU found", "see README → GPU acceleration"
+    else:
+        return Verdict(True, "GPU OK", 0)
+    return Verdict(False, f"CPU (GPU problem: {reason}, fix: {fix})", 1)
+
+
 def _gib(value: int | None) -> str:
     return "?" if value is None else f"{value / 1024 ** 3:.1f} GiB"
 
@@ -248,8 +268,8 @@ def run_doctor(
     for name, default in MEMORY_ENV_VARS:
         line(name, env.get(name, f"({default})"))
 
-    _print_vulkan(line, out, vulkan_report or vulkan.detect(run=vulkan_run),
-                  vulkan_run, env, workarounds)
+    vulkan_report = vulkan_report or vulkan.detect(run=vulkan_run)
+    _print_vulkan(line, out, vulkan_report, vulkan_run, env, workarounds)
     _print_gguf_models(line, out)
 
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
@@ -258,14 +278,19 @@ def run_doctor(
     eff_device, eff_compute = effective_whisper_device(
         device, compute, probe.device_count if probe.imported else 0
     )
-    engine = (config.get("stt") or {}).get("engine", "whisper")
+    engine, model = current_selection(config)
+    print("\nSpeech engine", file=out)
+    line("Selected", f"{engine} ({model})")
     print("\nWhisper", file=out)
     line("Configured", f"device={device} compute_type={compute}"
-         + ("" if engine == "whisper" else f" (engine is {engine}; Whisper "
-            "is the only engine that uses the GPU)"))
+         + ("" if engine == "whisper" else f" (not in use: the engine is "
+            f"{engine})"))
     line("Effective", f"device={eff_device} compute_type={eff_compute}")
 
-    result = verdict(report, marker, flavor_name, probe)
+    if engine == "transcribe_cpp":
+        result = vulkan_verdict(vulkan_report, vulkan.missing_packages(vulkan_run))
+    else:
+        result = verdict(report, marker, flavor_name, probe)
     print(f"\nVerdict: {result.text}", file=out)
     suggestion = gpu_suggestion(config, report, result)
     if suggestion:
@@ -337,7 +362,7 @@ def gpu_suggestion(config: dict, report: gpu.GpuReport, result: Verdict) -> str 
     """With a working GPU and a CPU-only engine selected, the switch to
     suggest (MCC-210). Existing installs are never changed silently, so this
     only says how; it never alters the exit code."""
-    engine = (config.get("stt") or {}).get("engine", "whisper")
+    engine, _ = current_selection(config)
     if not result.gpu_ok or engine in gpu.GPU_CAPABLE_ENGINES:
         return None
     model = gpu.gpu_whisper_model(report) or gpu.GPU_WHISPER_MODEL

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from verbal_code import doctor, gpu, memstats
+from verbal_code import doctor, gpu, memstats, vulkan
 
 
 def _report(backend: str, vendor: str = "amd") -> gpu.GpuReport:
@@ -32,7 +32,9 @@ def _run(config=None, **kwargs) -> tuple[int, str]:
     out = io.StringIO()
     kwargs.setdefault("find_app", lambda: [])
     kwargs.setdefault("find_workers", lambda pid: [])
-    code = doctor.run_doctor(config or {}, out=out, env={}, **kwargs)
+    # The verdict on Whisper's backend, unless a test selects another engine.
+    config = config or {"stt": {"engine": "whisper"}}
+    code = doctor.run_doctor(config, out=out, env={}, **kwargs)
     return code, out.getvalue()
 
 
@@ -81,6 +83,36 @@ class TestVerdict:
         assert code == 0
         assert "installed before GPU support" in out
         assert "ROCm build of CTranslate2 is not installed" in out
+
+
+class TestVulkanVerdict:
+    """With Parakeet on Vulkan as the engine, the Vulkan device decides
+    (MCC-252): an absent ROCm build is not a problem."""
+
+    CONFIG = {"stt": {"engine": "transcribe_cpp"}}
+    RX = vulkan.VulkanDevice("vulkan", "gpu", "AMD Radeon RX 9060 XT", None, "u-1")
+
+    def _doctor(self, devices):
+        return _run(self.CONFIG, report=_report("rocm"), probe=NO_DEVICE,
+                    flavor=("pypi", "4.9.1"), marker="cpu",
+                    vulkan_report=vulkan.VulkanReport(devices))
+
+    def test_working_device_is_gpu_ok_without_rocm(self):
+        code, out = self._doctor([self.RX])
+        assert code == 0
+        assert out.rstrip().endswith("Verdict: GPU OK")
+        assert "transcribe_cpp (parakeet-tdt-0.6b-v2)" in out
+
+    def test_no_device_is_a_problem(self):
+        code, out = self._doctor([])
+        assert code == 1
+        assert "CPU (GPU problem: no Vulkan GPU found" in out
+
+    def test_recorded_device_missing_is_a_problem(self, monkeypatch):
+        monkeypatch.setattr(vulkan, "stamp_device", lambda: "gone")
+        code, out = self._doctor([self.RX])
+        assert code == 1
+        assert "Vulkan device gone not found" in out
 
 
 class TestLibraries:

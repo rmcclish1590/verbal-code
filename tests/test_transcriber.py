@@ -156,7 +156,21 @@ class TestTranscriberBaseStreamingDefaults:
 
 class TestModelSelectionHelpers:
     def test_current_selection_defaults(self):
-        assert current_selection({}) == ("whisper", "distil-small.en")
+        assert current_selection({}) == ("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+
+    def test_no_engine_follows_the_installers_default(self, monkeypatch):
+        """MCC-252: a recorded Vulkan GPU and the package pick Parakeet on
+        it; without the package the CPU engine is all there is."""
+        import importlib.util
+
+        from verbal_code import vulkan
+
+        monkeypatch.setattr(vulkan, "stamp_device", lambda: "uuid")
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+        assert current_selection({"stt": {}}) == (
+            "transcribe_cpp", "parakeet-tdt-0.6b-v2")
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+        assert current_selection({"stt": {}})[0] == "parakeet"
 
     def test_current_selection_per_engine(self):
         cfg = {
@@ -243,7 +257,8 @@ class TestCreateTranscriber:
     def test_existing_engines_unchanged(self):
         t = create_transcriber({"stt": {"engine": "vosk"}})
         assert isinstance(t, VoskTranscriber) and t.supports_live_streaming
-        t = create_transcriber({"stt": {"whisper": {"model": "small.en"}}})
+        t = create_transcriber(
+            {"stt": {"engine": "whisper", "whisper": {"model": "small.en"}}})
         assert isinstance(t, WhisperTranscriber)
         assert t.model_size == "small.en" and not t.supports_live_streaming
 

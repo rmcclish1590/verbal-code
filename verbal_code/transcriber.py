@@ -1775,10 +1775,30 @@ def _model_key(engine: str) -> tuple[str, str, str]:
     return section, key, AVAILABLE_MODELS[engine][0]
 
 
+def default_engine() -> str:
+    """The engine of a config that sets none: what a fresh install picks
+    (MCC-252). ``transcribe_cpp`` when the installer recorded a Vulkan GPU
+    and its package is there, else Parakeet on the CPU."""
+    import importlib.util
+
+    from verbal_code import vulkan
+
+    if (vulkan.stamp_device() is not None
+            and importlib.util.find_spec("transcribe_cpp") is not None):
+        return "transcribe_cpp"
+    return "parakeet"
+
+
+def selected_engine(config: dict) -> str:
+    """The config's ``stt.engine``, or :func:`default_engine`."""
+    stt_cfg = config.get("stt") or {}
+    return stt_cfg["engine"] if "engine" in stt_cfg else default_engine()
+
+
 def current_selection(config: dict) -> tuple[str, str]:
     """Return the (engine, model) pair the config currently selects."""
     stt_cfg = config.get("stt", {})
-    engine: str = stt_cfg.get("engine", "whisper")
+    engine = selected_engine(config)
     section, key, default = _model_key(engine)
     model: str = stt_cfg.get(section, {}).get(key, default)
     return engine, model
@@ -1795,11 +1815,11 @@ def apply_selection(config: dict, engine: str, model: str) -> None:
 def create_transcriber(config: dict) -> TranscriberBase:
     """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
 
-    Supported engines: ``"whisper"`` (default), ``"parakeet"``, ``"sherpa"``,
+    Supported engines: ``"whisper"``, ``"parakeet"``, ``"sherpa"``,
     ``"moonshine"``, ``"vosk"`` and ``"transcribe_cpp"``.
     """
     stt_cfg = config.get("stt", {})
-    engine: str = stt_cfg.get("engine", "whisper")
+    engine = selected_engine(config)
     sample_rate: int = config.get("audio", {}).get("sample_rate", _DEFAULT_SAMPLE_RATE)
     # Inference threads for the engines that expose it; None means one per
     # physical core (see physical_core_count).
