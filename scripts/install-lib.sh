@@ -50,12 +50,12 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   a custom dictionary.path or logging.file set in config.yaml
 #   $CACHE_DIR    sherpa-onnx and vosk models, transcribe.cpp GGUF models
 #                 (gguf/, MCC-230), tray icons
-#   $HF_HUB_DIR   whisper, moonshine and parakeet models
+#   $HF_HUB_DIR   whisper and parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 
 # Optional extras (pyproject.toml [project.optional-dependencies]) and the
 # distribution that marks each one as installed.
-declare -A EXTRA_PACKAGES=([moonshine]=useful-moonshine-onnx [vosk]=vosk)
+declare -A EXTRA_PACKAGES=([vosk]=vosk)
 
 # ── The one supported release (MCC-259) ──
 SUPPORTED_RELEASE="Linux Mint 27"
@@ -332,7 +332,7 @@ create_venv() {
 }
 
 # ── Python package ──
-# Prints the extras spec ("[vosk]", "[moonshine,vosk]" or nothing) matching
+# Prints the extras spec ("[vosk]" or nothing) matching
 # the optional engines already in the venv, so an update keeps them. A
 # stale venv (check_venv) can't run pip, so for it the answer comes from
 # the distribution directories under its old site-packages.
@@ -416,8 +416,21 @@ build_package() {  # repo extras
 deploy_package() {  # repo extras
     pip_install --quiet -e "$1$2"
     pip_install --quiet pytest ruff
+    remove_retired_packages \
+        || fail "Could not remove the packages of engines Verbal Code no longer has (see above)."
     check_dependencies \
         || fail "Verbal Code's Python dependencies conflict (listed above). Re-run the installer; if that doesn't fix it, report it."
+}
+
+# Uninstalls the packages of engines Verbal Code no longer has, with those
+# only they needed (MCC-260). What the user added to the venv stays.
+remove_retired_packages() {
+    local packages=() list
+    list=$(cd / && "$PYTHON" -m verbal_code.retired packages) || return 1
+    [ -n "$list" ] || return 0
+    mapfile -t packages <<< "$list"
+    "$PYTHON" -m pip uninstall --quiet -y "${packages[@]}" || return 1
+    info "Python packages no longer used, removed: ${packages[*]}"
 }
 
 # ── Dependency conflicts (MCC-202) ──
@@ -608,6 +621,28 @@ offer_engine_move() {
     trap ':' INT
     (cd / && "$PYTHON" -m verbal_code.engine_move --update \
         --config "$CONFIG_DIR/config.yaml") || true
+    trap 'exit 130' INT
+}
+
+# Fetches the model of the engine that replaces a retired one now, not at a
+# start that would look stuck (MCC-260). The app changes the config itself,
+# with a notice. Never fatal.
+settle_retired_engine() {
+    local note
+    note=$(cd / && "$PYTHON" -m verbal_code.retired engine \
+        --config "$CONFIG_DIR/config.yaml" 2>/dev/null) || return 0
+    [ -n "$note" ] || return 0
+    warn "$note"
+    (cd / && "$PYTHON" -m verbal_code --config "$CONFIG_DIR/config.yaml" \
+        --download-model) \
+        || warn "Its model was not downloaded; Verbal Code tries again when it starts."
+}
+
+# Lists the models no engine can use any more and deletes them on a yes
+# (MCC-260). The trap: see offer_engine_move.
+offer_unused_models() {
+    trap ':' INT
+    (cd / && "$PYTHON" -m verbal_code.retired caches) || true
     trap 'exit 130' INT
 }
 

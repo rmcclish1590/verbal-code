@@ -35,7 +35,7 @@ METADATA = {
         "onnx-asr[cpu,hub]<0.13,>=0.12",
         "Ruamel.YAML<0.19,>=0.18",
         'vosk<0.4,>=0.3.45; extra == "vosk"',
-        'useful-moonshine-onnx>=20251121; extra == "moonshine"',  # not installed
+        'some-engine>=1; extra == "other"',  # not installed
         'tomli>=2; python_version < "3.0"',  # never applies
     ],
     "faster-whisper": ["ctranslate2<5,>=4.0", "tokenizers<1,>=0.13"],
@@ -84,7 +84,7 @@ class TestDependencyTree:
         assert {"vosk", "cffi", "pycparser"} <= tree
 
     def test_uninstalled_and_inapplicable_requirements_are_skipped(self, tree):
-        assert "useful-moonshine-onnx" not in tree
+        assert "some-engine" not in tree
         assert "tomli" not in tree
 
     def test_names_are_normalized(self, tree):

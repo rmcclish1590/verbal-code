@@ -109,7 +109,7 @@ def test_offered_for_the_old_engines(move, engine):
     assert yaml.safe_load(move.path.read_text())["stt"]["engine"] == "transcribe_cpp"
 
 
-@pytest.mark.parametrize("engine", ["transcribe_cpp", "moonshine", "vosk"])
+@pytest.mark.parametrize("engine", ["transcribe_cpp", "vosk"])
 def test_other_engines_are_left_alone(move, engine, capsys):
     text = f"stt:\n  engine: {engine}\n"
     move.path.write_text(text)

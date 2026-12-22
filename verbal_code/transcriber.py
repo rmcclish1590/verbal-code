@@ -17,9 +17,6 @@ logger = logging.getLogger("verbal_code")
 _DEFAULT_SAMPLE_RATE = 16000
 _STREAM_INTERVAL_SECONDS = 1.5
 _VOSK_PCM_CHUNK_SIZE = 4000
-# Moonshine accepts 0.1s–64s per call; split long recordings into 30s windows.
-_MOONSHINE_CHUNK_SECONDS = 30
-_MOONSHINE_MIN_SECONDS = 0.1
 # Parakeet's FastConformer attention is tuned for segments up to ~25-30s;
 # longer recordings are cut at quiet points into windows of at most this.
 _PARAKEET_CHUNK_SECONDS = 25
@@ -221,8 +218,6 @@ _HOST_PEAK_MIB: dict[tuple[str, str], int] = {
     ("sherpa", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"): 100,
     ("sherpa",
      "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"): 900,
-    ("moonshine", "moonshine/base"): 600,
-    ("moonshine", "moonshine/tiny"): 300,
     ("vosk", "vosk-model-small-en-us-0.15"): 300,
 }
 _UNKNOWN_HOST_PEAK_MIB = 1500
@@ -920,92 +915,6 @@ class VoskTranscriber(TranscriberBase):
         with self._lock:
             self._recognizer = None
             self._model = None
-        gc.collect()
-
-
-class MoonshineTranscriber(TranscriberBase):
-    """Moonshine (ONNX) backend — fast English-only ASR tuned for short audio.
-
-    Runs on onnxruntime with no torch/CUDA dependency and is markedly faster
-    than Whisper on short utterances, making it a strong fit for push-to-talk
-    dictation on modest CPUs.  Moonshine accepts segments up to ~64s, so longer
-    recordings are split into ``_MOONSHINE_CHUNK_SECONDS`` windows and rejoined.
-    """
-
-    def __init__(
-        self,
-        model_name: str = "moonshine/base",
-        sample_rate: int = _DEFAULT_SAMPLE_RATE,
-    ):
-        self.model_name = model_name
-        self.sample_rate = sample_rate
-        self._model: Any = None
-        self._tokenizer: Any = None
-        self._lock = threading.Lock()
-
-    def load_model(self) -> None:
-        """Load the Moonshine ONNX model and tokenizer, then warm them up."""
-        from moonshine_onnx import MoonshineOnnxModel, load_tokenizer
-
-        logger.info("Loading Moonshine model '%s'...", self.model_name)
-        t0 = time.monotonic()
-        self._model = MoonshineOnnxModel(model_name=self.model_name)
-        self._tokenizer = load_tokenizer()
-        logger.info("Moonshine model loaded in %.2fs", time.monotonic() - t0)
-        self._warmup()
-
-    def _warmup(self) -> None:
-        """Run one throwaway inference so the first dictation isn't penalised by
-        lazy init."""
-        try:
-            silence = np.zeros(self.sample_rate, dtype=np.float32)
-            with self._lock:
-                self._generate(silence)
-            logger.info("Moonshine warmup complete")
-        except Exception as exc:  # noqa: BLE001 — warmup is best-effort
-            logger.debug("Warmup skipped: %s", exc)
-
-    def _generate(self, segment: np.ndarray) -> str:
-        """Transcribe a single in-range segment (caller holds the lock)."""
-        tokens = self._model.generate(segment[None, ...])
-        decoded: list[str] = self._tokenizer.decode_batch(tokens)
-        return decoded[0].strip() if decoded else ""
-
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Transcribe ``audio``, segmenting recordings longer than the model limit."""
-        if self._model is None:
-            self.load_model()
-
-        audio = np.asarray(audio, dtype=np.float32)
-        duration = len(audio) / self.sample_rate
-        logger.info("Transcribing %.2fs of audio (Moonshine)...", duration)
-        if duration < _MOONSHINE_MIN_SECONDS:
-            return ""
-
-        t0 = time.monotonic()
-        chunk_samples = _MOONSHINE_CHUNK_SECONDS * self.sample_rate
-        parts: list[str] = []
-        with self._lock:
-            for start in range(0, len(audio), chunk_samples):
-                segment = audio[start : start + chunk_samples]
-                if len(segment) / self.sample_rate < _MOONSHINE_MIN_SECONDS:
-                    continue
-                text = self._generate(segment)
-                if text:
-                    parts.append(text)
-
-        logger.info("Moonshine transcription done in %.2fs", time.monotonic() - t0)
-        return " ".join(parts)
-
-    def reset(self) -> None:
-        """No persistent per-session state; retained for interface compatibility."""
-        return
-
-    def unload_model(self) -> None:
-        """Drop the ONNX sessions and tokenizer so their memory can be reclaimed."""
-        with self._lock:
-            self._model = None
-            self._tokenizer = None
         gc.collect()
 
 
@@ -1860,7 +1769,6 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
         "small.en",
         "large-v3-turbo",
     ],
-    "moonshine": ["moonshine/base", "moonshine/tiny"],
     "vosk": ["vosk-model-small-en-us-0.15"],
     # Parakeet TDT 0.6B v2 Q8_0 on a Vulkan GPU (MCC-231); the names are
     # gguf_models.GGUF_MODELS keys.
@@ -1871,7 +1779,6 @@ _ENGINE_PACKAGES: dict[str, str] = {
     "parakeet": "onnx_asr",
     "sherpa": "sherpa_onnx",
     "whisper": "faster_whisper",
-    "moonshine": "moonshine_onnx",
     "vosk": "vosk",
     "transcribe_cpp": "transcribe_cpp",
 }
@@ -1881,7 +1788,6 @@ _MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "parakeet": ("parakeet", "model"),
     "sherpa": ("sherpa", "model"),
     "whisper": ("whisper", "model"),
-    "moonshine": ("moonshine", "model"),
     "vosk": ("vosk", "model_name"),
     "transcribe_cpp": ("transcribe_cpp", "model"),
 }
@@ -1978,7 +1884,7 @@ def create_transcriber(config: dict) -> TranscriberBase:
     """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
 
     Supported engines: ``"whisper"``, ``"parakeet"``, ``"sherpa"``,
-    ``"moonshine"``, ``"vosk"`` and ``"transcribe_cpp"``.
+    ``"vosk"`` and ``"transcribe_cpp"``.
     """
     stt_cfg = config.get("stt", {})
     engine = selected_engine(config)
@@ -2007,8 +1913,6 @@ def create_transcriber(config: dict) -> TranscriberBase:
     if engine == "vosk":
         return VoskTranscriber(model_name=model, sample_rate=sample_rate)
 
-    if engine == "moonshine":
-        return MoonshineTranscriber(model_name=model, sample_rate=sample_rate)
 
     if engine == "transcribe_cpp":
         from verbal_code import vulkan

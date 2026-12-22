@@ -59,15 +59,14 @@ def _unavailable(config: dict) -> str | None:
 
 
 def _apply(config_path: str, engine: str, model: str) -> None:
-    from verbal_code.config_store import update_config
+    from verbal_code.config_store import comment_above, update_config
     from verbal_code.transcriber import apply_selection
 
     def mutate(cfg: Any) -> None:
         apply_selection(cfg, ENGINE, MODEL)
-        cfg["stt"].yaml_set_comment_before_after_key(
-            "engine", indent=cfg["stt"].lc.col or 2,
-            before=f"was: {engine}, model {model} (moved to Parakeet on the "
-                   f"GPU on {datetime.date.today().isoformat()})")
+        comment_above(cfg["stt"], "engine",
+                      f"was: {engine}, model {model} (moved to Parakeet on the "
+                      f"GPU on {datetime.date.today().isoformat()})")
 
     update_config(config_path, mutate)
 

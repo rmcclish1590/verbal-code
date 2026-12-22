@@ -92,20 +92,16 @@ esac
 
 # ── Optional STT engines ──
 # parakeet, sherpa and whisper are core dependencies in pyproject.toml and
-# are always installed; only moonshine and vosk are extras.
+# are always installed; only vosk is an extra.
 echo ""
 info "Parakeet, sherpa-onnx and faster-whisper engines are always installed."
-info "Choose optional extra engine(s):"
+info "Choose an optional extra engine:"
 echo "  1) none (recommended)"
-echo "  2) moonshine (fast English-only, CPU/onnxruntime, no torch)"
-echo "  3) vosk (lightweight streaming, ~40MB, lower accuracy)"
-echo "  4) both"
+echo "  2) vosk (lightweight streaming, ~40MB, lower accuracy)"
 echo ""
 # Enter keeps the extras already installed.
 case "$PREVIOUS_EXTRAS" in
-    "[moonshine]") EXTRAS_DEFAULT=2 ;;
-    "[vosk]") EXTRAS_DEFAULT=3 ;;
-    "[moonshine,vosk]") EXTRAS_DEFAULT=4 ;;
+    "[vosk]") EXTRAS_DEFAULT=2 ;;
     *) EXTRAS_DEFAULT=1 ;;
 esac
 # `|| true`: with no terminal, EOF takes the default, as Enter does.
@@ -114,9 +110,7 @@ STT_CHOICE="${STT_CHOICE:-$EXTRAS_DEFAULT}"
 
 case "$STT_CHOICE" in
     1) EXTRAS="" ;;
-    2) EXTRAS="[moonshine]" ;;
-    3) EXTRAS="[vosk]" ;;
-    4) EXTRAS="[moonshine,vosk]" ;;
+    2) EXTRAS="[vosk]" ;;
     *)
         warn "Invalid choice, installing no extra engines"
         EXTRAS=""

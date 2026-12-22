@@ -81,6 +81,13 @@ def add_key(mapping: Any, key: str, value: Any) -> None:
             None, None, CommentToken("\n" + moved, CommentMark(0), None), None]
 
 
+def comment_above(mapping: Any, key: str, text: str) -> None:
+    """Put ``# text`` on its own line above ``key`` (round-trip maps only)."""
+    if isinstance(mapping, CommentedMap):
+        mapping.yaml_set_comment_before_after_key(
+            key, before=text, indent=mapping.lc.col or 2)
+
+
 def update_config(path: str, mutate: Callable[[dict], None]) -> None:
     """Read the YAML config at ``path``, apply ``mutate``, and write it back.
 

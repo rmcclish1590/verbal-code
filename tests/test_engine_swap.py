@@ -22,7 +22,7 @@ from verbal_code.dictionary_corrector import DictionaryCorrector
 from verbal_code.injector import TextProcessor
 from verbal_code.transcriber import AVAILABLE_MODELS, create_transcriber
 
-ENGINES = ["parakeet", "sherpa", "whisper", "moonshine", "vosk"]
+ENGINES = ["parakeet", "sherpa", "whisper", "vosk"]
 LIVE = {"sherpa", "vosk"}
 
 # The attribute(s) each engine's load_model fills and unload_model clears.
@@ -30,7 +30,6 @@ _MODEL_ATTRS = {
     transcriber_module.ParakeetTranscriber: ("_model",),
     transcriber_module.SherpaOnnxTranscriber: ("_recognizer", "_stream"),
     transcriber_module.WhisperTranscriber: ("_model", "_batched"),
-    transcriber_module.MoonshineTranscriber: ("_model", "_tokenizer"),
     transcriber_module.VoskTranscriber: ("_model", "_recognizer"),
 }
 
@@ -124,7 +123,7 @@ class TestHotSwapAcrossEngines:
     def test_cycle_through_every_engine(self, tmp_path, events):
         app = _make_switch_app(tmp_path)  # starts on whisper
         # Visits every engine and crosses batch->live and live->batch.
-        for engine in ["parakeet", "sherpa", "moonshine", "vosk", "whisper"]:
+        for engine in ["parakeet", "sherpa", "vosk", "whisper"]:
             previous = app.transcriber
             model = AVAILABLE_MODELS[engine][-1]
             events.clear()

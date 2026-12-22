@@ -180,15 +180,11 @@ class TestModelSelectionHelpers:
             }
         }
         assert current_selection(cfg) == ("vosk", "vosk-model-small-en-us-0.15")
-        cfg = {"stt": {"engine": "moonshine", "moonshine": {"model": "moonshine/tiny"}}}
-        assert current_selection(cfg) == ("moonshine", "moonshine/tiny")
 
     def test_apply_selection_round_trips(self):
         cfg: dict = {}
         apply_selection(cfg, "whisper", "small.en")
         assert current_selection(cfg) == ("whisper", "small.en")
-        apply_selection(cfg, "moonshine", "moonshine/base")
-        assert current_selection(cfg) == ("moonshine", "moonshine/base")
 
     def test_apply_selection_preserves_other_settings(self):
         cfg = {"stt": {"whisper": {"beam_size": 3}}}
@@ -592,7 +588,6 @@ _LIVE_STREAMING_CONTRACT = {
     "parakeet": False,
     "sherpa": True,
     "whisper": False,
-    "moonshine": False,
     "vosk": True,
     "transcribe_cpp": False,
 }

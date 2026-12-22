@@ -129,6 +129,17 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
     echo "${FAKE_VULKAN_LINE:-vulkan_device=none missing=none}"
     exit 0
 fi
+# Engines that are gone (MCC-260): FAKE_RETIRED (the packages), FAKE_FAIL=
+# retired, FAKE_RETIRED_NOTE (the config selects one).
+if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.retired ]; then
+    echo "retired $3" >> "$FAKE_LOG"
+    case "$3" in
+        packages) [ "${FAKE_FAIL:-}" = retired ] && exit 1
+                  [ -z "${FAKE_RETIRED:-}" ] || tr ' ' '\n' <<< "$FAKE_RETIRED" ;;
+        engine) echo "${FAKE_RETIRED_NOTE:-}" ;;
+    esac
+    exit 0
+fi
 # The engine move offer (MCC-255): FAKE_MOVE=yes|fail|wait, else silent.
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.engine_move ]; then
     echo "move ${*:3}" >> "$FAKE_LOG"
@@ -487,11 +498,9 @@ def test_update_keeps_installed_extras(sandbox):
 
 def test_extra_without_a_build_for_this_python_is_skipped(sandbox):
     sandbox.install()
-    result = sandbox.run(FAKE_INSTALLED="useful-moonshine-onnx vosk",
-                         FAKE_UNRESOLVABLE="vosk")
+    result = sandbox.run(FAKE_INSTALLED="vosk", FAKE_UNRESOLVABLE="vosk")
     assert result.returncode == 0, _output(result)
-    assert sandbox.real_installs() == [
-        f"pip install --quiet -e {sandbox.repo}[moonshine]"]
+    assert sandbox.real_installs() == [f"pip install --quiet -e {sandbox.repo}"]
     lines = [line for line in _output(result).splitlines() if "vosk engine" in line]
     assert len(lines) == 1
     assert "Skipping the optional vosk engine" in lines[0]
@@ -819,7 +828,7 @@ def test_dry_run_ignores_unrelated_conflicts(sandbox):
 def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
     sandbox.install()
     sandbox.make_stale(built="3.1.5", dangling=True,
-                       extras=("useful_moonshine_onnx", "vosk"))
+                       extras=("vosk",))
     before = sandbox.user_data()
     commit = _git(sandbox.repo, "rev-parse", "--short", "HEAD")
 
@@ -834,7 +843,7 @@ def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
     assert not (sandbox.venv / "old-venv-marker").exists()
     assert f"version = {SYSTEM_MINOR}." in (sandbox.venv / "pyvenv.cfg").read_text()
     # The extras read from the old site-packages are installed again.
-    assert f"pip install --quiet -e {sandbox.repo}[moonshine,vosk]" in sandbox.calls()
+    assert f"pip install --quiet -e {sandbox.repo}[vosk]" in sandbox.calls()
     stamp = sandbox.stamp.read_text()
     assert f"commit={commit}" in stamp
     assert sandbox.user_data() == before
@@ -1301,6 +1310,36 @@ def test_update_warms_after_the_deploy_and_keeps_the_recorded_mesa(sandbox):
     result = sandbox.run(FAKE_WARMUP="warm")
     assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
     assert "mesa_version=26.1.0" not in _stamp(sandbox)
+
+
+def test_update_removes_the_packages_of_retired_engines(sandbox):
+    """MCC-260: inside the transaction, so a failure rolls back."""
+    sandbox.install()
+    result = sandbox.run(FAKE_RETIRED="useful-moonshine-onnx numba")
+    out = _output(result)
+    assert result.returncode == 0, out
+    assert "pip uninstall --quiet -y useful-moonshine-onnx numba" in sandbox.calls()
+    assert "no longer used, removed: useful-moonshine-onnx numba" in out
+    # Its models are offered for deletion once the update is complete.
+    calls = [c.split(" --")[0] for c in sandbox.calls()]
+    assert calls.index("retired caches") > calls.index("warmup")
+
+
+def test_failing_to_check_for_retired_engines_rolls_back(sandbox):
+    sandbox.install()
+    before = sandbox.user_data()
+    result = sandbox.run(FAKE_FAIL="retired")
+    assert result.returncode != 0 and "Rolled back" in _output(result)
+    assert sandbox.user_data() == before
+
+
+def test_the_replacement_of_a_retired_engine_is_downloaded(sandbox):
+    sandbox.install()
+    sandbox.run()
+    assert not [c for c in sandbox.calls() if "--download-model" in c]
+    result = sandbox.run(FAKE_RETIRED_NOTE="Verbal Code no longer has X")
+    assert "Verbal Code no longer has X" in _output(result)
+    assert [c for c in sandbox.calls() if "--download-model" in c]
 
 
 class TestEngineMove:

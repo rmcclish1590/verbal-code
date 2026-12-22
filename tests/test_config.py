@@ -57,7 +57,7 @@ class TestValidateConfig:
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
         assert "stt.engine" in caplog.text
-        assert "'whisper', 'parakeet', 'sherpa', 'moonshine', 'vosk'" in caplog.text
+        assert "'whisper', 'parakeet', 'sherpa', 'vosk'" in caplog.text
         assert "wisper" in caplog.text
 
     def test_whisper_rejects_non_16k_sample_rate(self):
