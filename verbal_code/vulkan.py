@@ -228,6 +228,12 @@ def stamp_device(stamp_file: str | None = None) -> str | None:
     return value if value != "none" else None
 
 
+def no_gpu_recorded(stamp_file: str | None = None) -> bool:
+    """The installer looked for a Vulkan GPU and there was none. False when
+    it found one, or couldn't tell (:func:`machine_field`)."""
+    return stamp_field(STAMP_KEY, stamp_file) == "none"
+
+
 def stamp_field(name: str, stamp_file: str | None = None) -> str | None:
     """A ``name=value`` line of the installed-version stamp, or None."""
     try:
@@ -262,10 +268,16 @@ def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> boo
     return True
 
 
-def machine_field(report: VulkanReport) -> str:
-    """``vulkan_device=<uuid>`` (or ``none``) for :func:`main`'s line."""
+def machine_field(report: VulkanReport, missing: list[str]) -> str:
+    """``vulkan_device=…`` for :func:`main`'s line: the GPU's UUID, ``none``
+    when there is no GPU, or ``unknown`` when that can't be told: the listing
+    failed, a driver package is missing, or the GPU has no UUID."""
     chosen = report.chosen
-    return f"{STAMP_KEY}={(chosen.device_uuid if chosen else None) or 'none'}"
+    if chosen is not None:
+        value = chosen.device_uuid or "unknown"
+    else:
+        value = "unknown" if report.error or missing else "none"
+    return f"{STAMP_KEY}={value}"
 
 
 def install_hint(missing: list[str]) -> str:
@@ -276,11 +288,11 @@ def install_hint(missing: list[str]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     """``python -m verbal_code.vulkan``: one line for the install scripts,
-    ``vulkan_device=<uuid|none> missing=<packages|none>``. Exits 0 even
+    ``vulkan_device=<uuid|none|unknown> missing=<packages|none>``. Exits 0 even
     when nothing is found."""
     del argv
     missing = missing_packages()
-    print(machine_field(detect()), f"missing={','.join(missing) or 'none'}")
+    print(machine_field(detect(), missing), f"missing={','.join(missing) or 'none'}")
     return 0
 
 

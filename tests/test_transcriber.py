@@ -1,20 +1,18 @@
 import os
 import sys
-import types
 
 import numpy as np
 import pytest
 
+from verbal_code import vulkan
 from verbal_code.transcriber import (
     AVAILABLE_MODELS,
-    PARAKEET_EXPORTS,
-    ParakeetTranscriber,
+    DEFAULT_ENGINE,
     TranscriberBase,
     apply_selection,
     create_transcriber,
     current_selection,
     installed_engines,
-    parakeet_files,
     physical_core_count,
 )
 
@@ -44,86 +42,75 @@ class TestTranscriberBaseStreamingDefaults:
 
 
 class TestModelSelectionHelpers:
-    def test_current_selection_defaults(self):
-        assert current_selection({}) == ("parakeet", "nemo-parakeet-tdt-0.6b-v2")
+    MODEL = "parakeet-tdt-0.6b-v2"
 
-    def test_no_engine_follows_the_installers_default(self, monkeypatch):
-        """MCC-252: a recorded Vulkan GPU and the package pick Parakeet on
-        it; without the package the CPU engine is all there is."""
-        import importlib.util
+    @pytest.mark.parametrize("config", [
+        {}, {"stt": None}, {"stt": {}}, {"stt": {"transcribe_cpp": None}}])
+    def test_current_selection_defaults(self, config):
+        assert current_selection(config) == ("transcribe_cpp", self.MODEL)
 
-        from verbal_code import vulkan
+    def test_the_default_engine_is_in_the_catalogue(self):
+        assert list(AVAILABLE_MODELS) == [DEFAULT_ENGINE] == installed_engines()
 
-        monkeypatch.setattr(vulkan, "stamp_device", lambda: "uuid")
-        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
-        assert current_selection({"stt": {}}) == (
-            "transcribe_cpp", "parakeet-tdt-0.6b-v2")
-        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-        assert current_selection({"stt": {}})[0] == "parakeet"
-
-    def test_current_selection_per_engine(self):
-        cfg = {"stt": {"engine": "parakeet", "parakeet": {"model": "m"}}}
-        assert current_selection(cfg) == ("parakeet", "m")
+    def test_not_installed_means_no_engine(self, monkeypatch):
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+        assert installed_engines() == []
 
     def test_apply_selection_round_trips(self):
         cfg: dict = {}
-        apply_selection(cfg, "parakeet", "m")
-        assert current_selection(cfg) == ("parakeet", "m")
+        apply_selection(cfg, "transcribe_cpp", "m")
+        assert current_selection(cfg) == ("transcribe_cpp", "m")
 
     def test_apply_selection_preserves_other_settings(self):
-        cfg = {"stt": {"parakeet": {"quantization": ""}}}
-        apply_selection(cfg, "parakeet", "m")
-        assert cfg["stt"]["parakeet"]["quantization"] == ""
-        assert cfg["stt"]["parakeet"]["model"] == "m"
-
-    def test_installed_engines_includes_core_engines_in_dev_env(self):
-        # onnx-asr is a core dependency (MCC-118).
-        for engine in ("parakeet",):
-            assert engine in installed_engines()
-
-    def test_available_models_cover_installed_engines(self):
-        for engine in installed_engines():
-            assert AVAILABLE_MODELS[engine]
-
-    @pytest.mark.parametrize("engine", ["parakeet", "transcribe_cpp"])
-    def test_new_engines_round_trip(self, engine):
-        for model in AVAILABLE_MODELS[engine]:
-            cfg: dict = {}
-            apply_selection(cfg, engine, model)
-            assert current_selection(cfg) == (engine, model)
-            assert cfg["stt"][engine]["model"] == model
-
-    @pytest.mark.parametrize("engine", list(AVAILABLE_MODELS))
-    def test_default_model_is_first_listed(self, engine):
-        cfg = {"stt": {"engine": engine}}
-        assert current_selection(cfg) == (engine, AVAILABLE_MODELS[engine][0])
+        cfg = {"stt": {"transcribe_cpp": {"n_threads": 3}}}
+        apply_selection(cfg, "transcribe_cpp", "m")
+        assert cfg["stt"]["transcribe_cpp"] == {"n_threads": 3, "model": "m"}
 
 
 class TestCreateTranscriber:
-    def test_parakeet_is_batch_only(self):
-        t = create_transcriber(
-            {"stt": {"engine": "parakeet", "parakeet": {"quantization": ""}}}
-        )
-        assert isinstance(t, ParakeetTranscriber)
-        assert t.supports_live_streaming is False
-        assert t.model_name == "nemo-parakeet-tdt-0.6b-v2"
-        assert t.quantization is None
-
-    @pytest.mark.parametrize("engine", ["parakeet", "transcribe_cpp"])
-    def test_cpu_threads_reaches_engine(self, engine):
-        t = create_transcriber({"stt": {"engine": engine, "cpu_threads": 3}})
+    def test_cpu_threads_reaches_the_engine(self):
+        t = create_transcriber({"stt": {"cpu_threads": 3}})
         assert t.cpu_threads == 3
 
-    @pytest.mark.parametrize("engine", ["parakeet", "transcribe_cpp"])
-    def test_cpu_threads_unset_uses_physical_cores(self, engine, monkeypatch):
+    def test_cpu_threads_unset_uses_physical_cores(self, monkeypatch):
         monkeypatch.setattr(
             "verbal_code.transcriber.physical_core_count", lambda: 6
         )
-        assert create_transcriber({"stt": {"engine": engine}}).cpu_threads == 6
+        assert create_transcriber({}).cpu_threads == 6
 
     def test_an_unknown_engine_is_an_error(self):
         with pytest.raises(ValueError, match="nonsense"):
             create_transcriber({"stt": {"engine": "nonsense"}})
+
+
+class TestMachineWithoutAGpu:
+    """The installer recorded that there is none: the CPU from the start, not
+    as a fallback the user is told about at every load (MCC-260)."""
+
+    @pytest.fixture(autouse=True)
+    def _recorded(self):
+        with open(vulkan.STAMP_FILE, "w") as f:
+            f.write("vulkan_device=none\n")
+
+    def test_runs_on_the_cpu_by_design(self):
+        t = create_transcriber({})
+        assert t.requested_device == t.device == "cpu"
+        assert t.fallback_reason is None
+
+    def test_live_typing_stays_off(self):
+        config = {"stt": {"streaming_enabled": True}}
+        assert current_selection(config)[1] == "parakeet-tdt-0.6b-v2"
+        assert not create_transcriber(config).supports_live_streaming
+
+    def test_gpu_required_still_tries_the_gpu(self):
+        t = create_transcriber({"stt": {"transcribe_cpp": {"gpu_required": True}}})
+        assert t.requested_device == "auto"
+
+    @pytest.mark.parametrize("stamp", ["", "vulkan_device=u-1\n"])
+    def test_anything_else_tries_the_gpu(self, stamp):
+        with open(vulkan.STAMP_FILE, "w") as f:
+            f.write(stamp)
+        assert create_transcriber({}).requested_device == "auto"
 
 
 def _write_topology(root, cpu: int, package: int, core: int) -> None:
@@ -143,224 +130,6 @@ class TestPhysicalCoreCount:
     def test_falls_back_to_cpu_count_without_topology(self, tmp_path, monkeypatch):
         monkeypatch.setattr("os.cpu_count", lambda: 3)
         assert physical_core_count(str(tmp_path)) == 3
-
-
-class _FakeParakeetModel:
-    def __init__(self, text="Hello world."):
-        self.text = text
-        self.calls: list[int] = []  # sample count of each recognize() call
-        self.sample_rates: list[int] = []
-
-    def recognize(self, waveform, sample_rate=16000):
-        assert waveform.dtype == np.float32
-        self.calls.append(len(waveform))
-        self.sample_rates.append(sample_rate)
-        return self.text
-
-
-@pytest.fixture
-def fake_hub(monkeypatch, tmp_path):
-    """Stand-in huggingface_hub: snapshot_download records its calls and
-    "downloads" the requested files into a per-revision directory; with
-    ``cached`` False a local-only lookup finds nothing."""
-    hub = types.SimpleNamespace(calls=[], cached=True)
-
-    def snapshot_download(repo, *, revision, allow_patterns, local_files_only):
-        hub.calls.append((repo, revision, tuple(allow_patterns), local_files_only))
-        path = tmp_path / "hub" / repo.replace("/", "--") / revision
-        if local_files_only and not hub.cached:
-            raise FileNotFoundError(f"{repo}@{revision} is not cached")
-        if not local_files_only or not path.exists():
-            # A download, or the first look at a cache that already has it.
-            path.mkdir(parents=True, exist_ok=True)
-            for name in allow_patterns:
-                if "?" not in name:
-                    (path / name).write_text("x")
-        return str(path)
-
-    hub.snapshot_download = snapshot_download
-    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    return hub
-
-
-@pytest.fixture
-def fake_onnx_asr(monkeypatch, fake_hub):
-    """Stand-in onnx_asr module recording load_model() arguments."""
-    module = types.SimpleNamespace(loads=[], model=_FakeParakeetModel())
-
-    def load_model(name, path=None, **kwargs):
-        module.loads.append((name, {"path": path, **kwargs}))
-        return module.model
-
-    module.load_model = load_model
-    monkeypatch.setitem(sys.modules, "onnx_asr", module)
-    return module
-
-
-class TestParakeetTranscriber:
-    def test_is_batch_only(self):
-        assert ParakeetTranscriber.supports_live_streaming is False
-
-    def test_load_model_configures_int8_cpu_threads(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=6)
-        t.load_model()
-
-        name, kwargs = fake_onnx_asr.loads[0]
-        assert name == "nemo-parakeet-tdt-0.6b-v2"
-        assert kwargs["quantization"] == "int8"
-        assert kwargs["providers"] == ["CPUExecutionProvider"]
-        assert kwargs["sess_options"].intra_op_num_threads == 6
-        assert kwargs["sess_options"].inter_op_num_threads == 1
-
-    def test_empty_quantization_loads_float_model(self, fake_onnx_asr):
-        ParakeetTranscriber(quantization="", cpu_threads=2).load_model()
-        assert fake_onnx_asr.loads[0][1]["quantization"] is None
-
-    def test_cpu_threads_defaults_to_physical_cores(self, monkeypatch):
-        monkeypatch.setattr(
-            "verbal_code.transcriber.physical_core_count", lambda: 6
-        )
-        assert ParakeetTranscriber().cpu_threads == 6
-
-    def test_empty_audio_returns_empty_without_inference(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=2)
-        t.load_model()
-        warmup_calls = len(fake_onnx_asr.model.calls)
-        assert t.transcribe_batch(np.array([], dtype=np.float32)) == ""
-        assert len(fake_onnx_asr.model.calls) == warmup_calls
-
-    def test_short_clip_is_one_call(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=2)
-        t.load_model()
-        fake_onnx_asr.model.calls.clear()
-        assert t.transcribe_batch(np.zeros(5 * 16000, dtype=np.float32)) == (
-            "Hello world."
-        )
-        assert fake_onnx_asr.model.calls == [5 * 16000]
-
-    def test_long_clip_is_chunked_and_joined(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=2)
-        t.load_model()
-        fake_onnx_asr.model.calls.clear()
-        text = t.transcribe_batch(np.zeros(60 * 16000, dtype=np.float32))
-
-        assert len(fake_onnx_asr.model.calls) == 3
-        assert all(n <= 25 * 16000 for n in fake_onnx_asr.model.calls)
-        assert sum(fake_onnx_asr.model.calls) == 60 * 16000
-        assert text == "Hello world. Hello world. Hello world."
-
-    def test_capture_rate_is_passed_for_resampling(self, fake_onnx_asr):
-        # onnx-asr resamples from the rate it is told; claiming 16 kHz for
-        # 48 kHz capture would garble the audio (MCC-124).
-        t = ParakeetTranscriber(cpu_threads=2, sample_rate=48000)
-        t.load_model()
-        t.transcribe_batch(np.zeros(48000, dtype=np.float32))
-        assert set(fake_onnx_asr.model.sample_rates) == {48000}
-
-    def test_transcribe_loads_lazily(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=2)
-        t.transcribe_batch(np.zeros(16000, dtype=np.float32))
-        assert len(fake_onnx_asr.loads) == 1
-
-    def test_unload_releases_model(self, fake_onnx_asr):
-        t = ParakeetTranscriber(cpu_threads=2)
-        t.load_model()
-        t.unload_model()
-        assert t._model is None
-
-    def test_110m_model_loads_by_type_from_its_pinned_repo(
-        self, fake_onnx_asr, fake_hub
-    ):
-        # onnx-asr has no alias for the 110M model (MCC-130).
-        ParakeetTranscriber("nemo-parakeet-tdt_ctc-110m", cpu_threads=2).load_model()
-        name, kwargs = fake_onnx_asr.loads[0]
-        assert name == "nemo-conformer-tdt"
-        repo, revision, _, _ = fake_hub.calls[0]
-        assert (repo, revision) == (
-            "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx",
-            "40cd0e28e787fc8a2635abf5258e0f886b5304a9",
-        )
-        assert kwargs["path"].endswith(revision)
-
-
-class TestParakeetPinnedExports:
-    """Every catalog model loads from a pinned commit (MCC-222): the 0.6B
-    repos' December 2026 re-exports transcribe to empty text."""
-
-    def test_every_catalog_model_is_pinned_to_a_full_commit(self):
-        assert set(PARAKEET_EXPORTS) == set(AVAILABLE_MODELS["parakeet"])
-        for export in PARAKEET_EXPORTS.values():
-            assert len(export.revision) == 40
-            int(export.revision, 16)
-
-    def test_known_good_revisions(self):
-        assert PARAKEET_EXPORTS["nemo-parakeet-tdt-0.6b-v2"].revision.startswith(
-            "adf8a747"
-        )
-        assert PARAKEET_EXPORTS["nemo-parakeet-tdt-0.6b-v3"].revision.startswith(
-            "96a516af"
-        )
-
-    def test_cached_snapshot_loads_without_network(self, fake_onnx_asr, fake_hub):
-        ParakeetTranscriber(cpu_threads=2).load_model()
-        assert [c[3] for c in fake_hub.calls] == [True]
-        name, kwargs = fake_onnx_asr.loads[0]
-        assert name == "nemo-parakeet-tdt-0.6b-v2"
-        assert kwargs["path"].endswith("adf8a747f5575a5305f17542fba5c695b2adea18")
-
-    def test_missing_snapshot_is_downloaded_at_the_pinned_commit(
-        self, fake_onnx_asr, fake_hub
-    ):
-        fake_hub.cached = False
-        ParakeetTranscriber("nemo-parakeet-tdt-0.6b-v3", cpu_threads=2).load_model()
-        assert [(c[1], c[3]) for c in fake_hub.calls] == [
-            ("96a516af41686ac16739edcdf3f3292d8cab5789", True),
-            ("96a516af41686ac16739edcdf3f3292d8cab5789", False),
-        ]
-
-    def test_only_the_selected_quantization_is_fetched(self):
-        assert parakeet_files("int8") == [
-            "config.json", "vocab.txt",
-            "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
-            "encoder-model.int8.onnx?data", "decoder_joint-model.int8.onnx?data",
-        ]
-        assert "encoder-model.onnx" in parakeet_files(None)
-
-    def test_model_outside_the_catalog_loads_by_name(self, fake_onnx_asr, fake_hub):
-        ParakeetTranscriber("nemo-parakeet-rnnt-0.6b", cpu_threads=2).load_model()
-        assert fake_onnx_asr.loads[0][0] == "nemo-parakeet-rnnt-0.6b"
-        assert fake_onnx_asr.loads[0][1]["path"] is None
-        assert fake_hub.calls == []
-
-
-class TestParakeetDownload:
-    """install.sh pre-downloads the model via these (MCC-130), at the
-    pinned commit (MCC-222)."""
-
-    def test_cached_model_is_reported_downloaded_offline(self, fake_hub):
-        assert ParakeetTranscriber(cpu_threads=2).is_model_downloaded() is True
-        assert [c[3] for c in fake_hub.calls] == [True]
-
-    def test_missing_files_mean_not_downloaded(self, fake_hub):
-        fake_hub.cached = False
-        assert ParakeetTranscriber(cpu_threads=2).is_model_downloaded() is False
-        assert [c[3] for c in fake_hub.calls] == [True]
-
-    def test_incomplete_snapshot_is_not_downloaded(self, fake_hub, tmp_path):
-        t = ParakeetTranscriber(cpu_threads=2)
-        path = t._snapshot(local_files_only=True)
-        os.remove(os.path.join(path, "encoder-model.int8.onnx"))
-        assert t.is_model_downloaded() is False
-
-    def test_download_fetches_only_the_selected_quantization(self, fake_hub):
-        fake_hub.cached = False
-        ParakeetTranscriber(
-            "nemo-parakeet-tdt_ctc-110m", quantization="", cpu_threads=2
-        ).download_model()
-        repo, revision, patterns, local_only = fake_hub.calls[-1]
-        assert repo == "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx"
-        assert local_only is False
-        assert patterns == tuple(parakeet_files(None))
 
 
 class TestDefaultDownload:
@@ -389,7 +158,6 @@ class TestDefaultDownload:
 # The MCC-42 contract in one table: only engines whose streamed text is final
 # may claim live streaming, since the app injects that text as it arrives.
 _LIVE_STREAMING_CONTRACT = {
-    "parakeet": False,
     "transcribe_cpp": False,
 }
 
@@ -411,67 +179,24 @@ class TestEngineContract:
         create_transcriber({"stt": {"engine": engine}}).unload_model()
 
 
-class TestHostRamTuning:
-    """MCC-211: onnxruntime memory options and per-engine imports."""
-
-    @pytest.fixture
-    def fake_ort(self, monkeypatch):
-        class SessionOptions:
-            def __init__(self):
-                self.enable_cpu_mem_arena = True
-                self.enable_mem_pattern = True
-
-        module = types.SimpleNamespace(SessionOptions=SessionOptions)
-        monkeypatch.setitem(sys.modules, "onnxruntime", module)
-        return module
-
-    @pytest.mark.parametrize(("onnx_cfg", "arena", "pattern"), [
-        ({}, True, True),
-        ({"cpu_mem_arena": False}, False, True),
-        ({"mem_pattern": False}, True, False),
-        ({"cpu_mem_arena": False, "mem_pattern": False}, False, False),
-    ])
-    def test_onnx_options_reach_the_parakeet_session(
-        self, fake_onnx_asr, fake_ort, onnx_cfg, arena, pattern
-    ):
-        cfg = {"stt": {"engine": "parakeet", "onnx": onnx_cfg, "cpu_threads": 2}}
-        create_transcriber(cfg).load_model()
-        options = fake_onnx_asr.loads[0][1]["sess_options"]
-        assert (options.enable_cpu_mem_arena, options.enable_mem_pattern) == (
-            arena, pattern)
-
-    def test_defaults_match_the_constants(self):
-        from verbal_code.transcriber import (
-            ONNX_CPU_MEM_ARENA_DEFAULT,
-            ONNX_MEM_PATTERN_DEFAULT,
-        )
-
-        t = create_transcriber({"stt": {"engine": "parakeet"}})
-        assert (t.cpu_mem_arena, t.mem_pattern) == (
-            ONNX_CPU_MEM_ARENA_DEFAULT, ONNX_MEM_PATTERN_DEFAULT)
-
-    @pytest.mark.parametrize(("engine", "forbidden"), [
-        ("parakeet", ("transcribe_cpp",)),
-        # MCC-231: validation only finds the package; nothing imports it
-        # (it starts the native runtime) until a model loads.
-        ("transcribe_cpp", ("onnx_asr", "transcribe_cpp")),
-    ])
-    def test_only_the_selected_engine_is_imported(self, engine, forbidden, tmp_path):
-        """Validation, construction and the tray's engine list import no other
-        engine's library (checked in a fresh interpreter)."""
+class TestImportIsolation:
+    def test_no_engine_library_is_imported(self, tmp_path):
+        """MCC-231: validation, construction and the tray's model list only
+        find the package. Importing it starts the native runtime (checked in
+        a fresh interpreter), and it is never imported in the daemon."""
         import json
         import subprocess
 
         code = (
             "import json, sys\n"
-            "from verbal_code.app import validate_config, _gpu_engines\n"
+            "from verbal_code.app import validate_config, _uses_gpu\n"
             "from verbal_code.transcriber import create_transcriber, "
             "installed_engines, current_selection\n"
-            f"cfg = {{'stt': {{'engine': {engine!r}}}, "
+            "cfg = {'stt': {}, "
             "'audio': {'sample_rate': 16000}}\n"
             "validate_config(cfg); create_transcriber(cfg); installed_engines()\n"
-            "current_selection(cfg); _gpu_engines(cfg)\n"
-            f"print(json.dumps([m for m in {list(forbidden)!r} if m in sys.modules]))\n"
+            "current_selection(cfg); _uses_gpu(cfg)\n"
+            "print(json.dumps([m for m in ('transcribe_cpp',) if m in sys.modules]))\n"
         )
         # validate_config only find_spec()s transcribe_cpp, so an empty stand-in
         # package lets this run where the real wheels aren't installed (CI).

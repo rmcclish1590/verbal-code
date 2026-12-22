@@ -51,6 +51,23 @@ class TestVulkanVerdict:
         assert "Vulkan device gone not found" in out
 
 
+    def test_a_machine_without_a_gpu_is_fine_on_the_cpu(self, monkeypatch):
+        monkeypatch.setattr(vulkan, "no_gpu_recorded", lambda: True)
+        code, out = self._doctor([])
+        assert code == 0
+        assert "Verdict: CPU (no Vulkan GPU on this machine)" in out
+
+    def test_a_gpu_added_later_is_pointed_out(self, monkeypatch):
+        monkeypatch.setattr(vulkan, "no_gpu_recorded", lambda: True)
+        code, out = self._doctor([RX])
+        assert code == 1 and "./update.sh" in out
+
+    def test_the_cpu_by_choice_is_fine(self):
+        code, out = _run({"stt": {"transcribe_cpp": {"device": "cpu"}}},
+                         vulkan_report=WITH_RX)
+        assert code == 0 and "device is cpu" in out
+
+
 @pytest.mark.parametrize(("env", "last"), [
     ({}, "default, 8 arenas per core)"), ({"MALLOC_ARENA_MAX": "2"}, "2")])
 def test_allocator_variables_are_listed(env, last):
@@ -62,26 +79,6 @@ def test_allocator_variables_are_listed(env, last):
     line = next(ln for ln in text.splitlines() if "MALLOC_ARENA_MAX" in ln)
     assert line.endswith(last)
     assert "MALLOC_MMAP_THRESHOLD_" in text and "pins 128 KiB" in text
-
-
-class TestGpuSuggestion:
-    """An engine on the CPU beside a Vulkan GPU gets a switch suggestion
-    (MCC-210, MCC-257)."""
-
-    def test_an_engine_on_the_cpu_gets_the_command(self):
-        code, out = _run({"stt": {"engine": "parakeet"}}, vulkan_report=WITH_RX)
-        assert code == 0
-        line = next(ln for ln in out.splitlines() if ln.startswith("Suggestion:"))
-        assert "parakeet engine runs on the CPU" in line
-        assert ("verbal-code --set-model transcribe_cpp parakeet-tdt-0.6b-v2 "
-                "--download-model") in line
-
-    @pytest.mark.parametrize("kwargs", [
-        {"config": {"stt": {"engine": "transcribe_cpp"}}, "vulkan_report": WITH_RX},
-        {"config": {"stt": {"engine": "parakeet"}}},
-    ], ids=["on the GPU", "no GPU"])
-    def test_no_suggestion(self, kwargs):
-        assert "Suggestion:" not in _run(**kwargs)[1]
 
 
 class TestRunningApp:
@@ -155,5 +152,5 @@ def test_cli_doctor_skips_validation_and_needs_no_config(tmp_path):
         capture_output=True, text=True, env=env, timeout=120,
     )
     assert "Verdict:" in result.stdout, result.stderr
-    # An unknown engine runs on the CPU: nothing GPU is expected, so exit 0.
-    assert result.returncode == 0
+    assert "unknown stt.engine 'nonsense'" in result.stdout
+    assert result.returncode == 1

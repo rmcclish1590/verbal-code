@@ -290,7 +290,7 @@ class TestConfig:
         ],
     )
     def test_bad_values_fail_fast(self, address):
-        config = {"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}}
+        config = {"hotkey": {}, "stt": {"engine": "transcribe_cpp"}, "audio": {}}
         config["address"] = address
         with pytest.raises(SystemExit):
             validate_config(config)
@@ -299,7 +299,7 @@ class TestConfig:
         validate_config(
             {
                 "hotkey": {},
-                "stt": {"engine": "parakeet"},
+                "stt": {"engine": "transcribe_cpp"},
                 "audio": {},
                 "address": {
                     "enabled": True,

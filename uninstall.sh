@@ -246,8 +246,8 @@ else
     SKIPPED+=("silero-vad cache (not found)")
 fi
 
-# ── Parakeet models, and the ones of engines older versions had ──
-# One glob per Hugging Face org the engines download from: faster-whisper's
+# ── Models of the engines older versions had (MCC-260) ──
+# One glob per Hugging Face org they downloaded from: faster-whisper's
 # model table spans Systran (plain and distil), distil-whisper and
 # mobiuslabsgmbh (large-v3-turbo).
 HF_MODELS=(

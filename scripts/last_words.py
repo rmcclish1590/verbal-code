@@ -32,7 +32,7 @@ the ``vad`` config, and the engine's ``transcribe_batch``.
 
     python scripts/last_words.py build          # find the word boundaries
     python scripts/last_words.py score --json out.json
-    python scripts/last_words.py score --engines parakeet --pad 0,0.25,0.5
+    python scripts/last_words.py score --engines transcribe_cpp --pad 0,0.25,0.5
     python scripts/last_words.py wer            # the whole set, WER
 
 ``wer`` sends every recording of the personal set, whole, through the same
@@ -42,7 +42,7 @@ capture and trim and reports the benchmark's pooled raw and typed WER, a
 how many outputs have words after the last word they matched (a check
 that padding or a longer tail doesn't make an engine invent an ending).
 
-``build`` runs Parakeet (CPU) with timestamps over the set to find where
+``build`` runs Parakeet with token timestamps over the set to find where
 the last two words start and end, and writes ``manifest.json`` and the
 variants as WAVs (to listen to) into ``<set dir>/last-words/``: outside the
 repository, like the recordings. ``score`` prints recall only; transcripts
@@ -91,7 +91,6 @@ SKIPPED_CATEGORIES = ("address",)  # their last "words" are dots and slashes
 
 DEFAULT_ENGINES = (
     ("transcribe_cpp", "parakeet-tdt-0.6b-v2", "vulkan"),
-    ("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu"),
 )
 
 # Spoken commands (verbal_code.injector), dropped from both sides before
@@ -411,12 +410,15 @@ def engine_audio(release: Release, config: dict, pad_s: float = 0.0,
 
 
 def build(set_dir: str, out_dir: str) -> list[Boundary]:
-    from verbal_code.transcriber import create_transcriber
+    # The library itself, in this process: the app has no use for timestamps.
+    import transcribe_cpp
 
-    transcriber = create_transcriber(
-        benchmark_config("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu", None))
-    transcriber.load_model()
-    model = transcriber._model.with_timestamps()
+    from verbal_code import gguf_models
+    from verbal_code.transcriber import physical_core_count
+
+    model = transcribe_cpp.Model(
+        gguf_models.ensure_downloaded("parakeet-tdt-0.6b-v2"), backend="cpu")
+    session = model.session(n_threads=physical_core_count())
     boundaries, skipped = [], []
     os.makedirs(os.path.join(out_dir, "variants"), exist_ok=True)
     for prompt in load_prompts():
@@ -424,9 +426,10 @@ def build(set_dir: str, out_dir: str) -> list[Boundary]:
         if prompt.category in SKIPPED_CATEGORIES or not os.path.exists(wav):
             continue
         audio = load_wav(wav)
-        result = model.recognize(audio, sample_rate=SAMPLE_RATE)
-        b = find_boundary(prompt.id, prompt.say, audio, list(result.tokens),
-                          list(result.timestamps))
+        tokens = session.run(np.ascontiguousarray(audio, dtype=np.float32),
+                             timestamps="token").tokens
+        b = find_boundary(prompt.id, prompt.say, audio, [t.text for t in tokens],
+                          [t.t0_ms / 1000 for t in tokens])
         if b is None:
             skipped.append(prompt.id)
             continue
@@ -664,7 +667,7 @@ def format_markdown(results: list[EngineRecall]) -> str:
 
 
 def _engine_spec(value: str) -> tuple[str, str, str]:
-    """``parakeet`` or ``transcribe_cpp:parakeet-tdt-0.6b-v2:cpu``."""
+    """``transcribe_cpp`` or ``transcribe_cpp:parakeet-tdt-0.6b-v2:cpu``."""
     parts = value.split(":")
     default = next((e for e in DEFAULT_ENGINES if e[0] == parts[0]), None)
     if default is None and len(parts) < 3:
@@ -681,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set-dir", default=DEFAULT_SET_DIR)
     parser.add_argument("--out", help="default: <set dir>/last-words")
     parser.add_argument("--engines", help="comma-separated ENGINE[:MODEL:DEVICE] "
-                        "(default: transcribe_cpp, parakeet)")
+                        "(default: transcribe_cpp)")
     parser.add_argument("--variants", default=",".join(VARIANTS))
     parser.add_argument("--pad", default="0",
                         help="comma-separated seconds of silence to append")

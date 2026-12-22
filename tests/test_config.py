@@ -39,14 +39,14 @@ class TestLoadConfig:
 
 class TestValidateConfig:
     def test_warns_on_unknown_sections(self, caplog):
-        config = {"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}, "bogus": {}}
+        config = {"hotkey": {}, "stt": {}, "audio": {}, "bogus": {}}
         with caplog.at_level("WARNING"), contextlib.suppress(SystemExit):
             validate_config(config)
         assert "Unknown config sections" in caplog.text
         assert "bogus" in caplog.text
 
     def test_warns_on_missing_required_sections(self, caplog):
-        config = {"stt": {"engine": "parakeet"}}
+        config = {"stt": {"engine": "transcribe_cpp"}}
         with caplog.at_level("WARNING"), contextlib.suppress(SystemExit):
             validate_config(config)
         assert "Missing config section" in caplog.text
@@ -57,46 +57,18 @@ class TestValidateConfig:
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
         assert "stt.engine" in caplog.text
-        assert "'parakeet', 'transcribe_cpp'" in caplog.text
+        assert "one of 'transcribe_cpp'" in caplog.text
         assert "wisper" in caplog.text
 
     def test_a_known_engine_is_accepted(self):
-        validate_config({"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}})
+        validate_config({"stt": {"engine": "transcribe_cpp"}})
 
-    def test_missing_engine_package_names_the_pip_package(self, caplog, monkeypatch):
-        import importlib
 
-        real_import = importlib.import_module
-
-        def fake_import(name, *args, **kwargs):
-            if name == "onnx_asr":
-                raise ImportError(name)
-            return real_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(importlib, "import_module", fake_import)
-        config = {"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}}
+    def test_a_missing_package_says_how_to_install_it(self, caplog, monkeypatch):
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(config)
-        assert "pip install onnx-asr" in caplog.text
-
-    def test_parakeet_accepts_resampled_capture_rates(self):
-        config = {
-            "hotkey": {},
-            "stt": {"engine": "parakeet"},
-            "audio": {"sample_rate": 48000},
-        }
-        validate_config(config)
-
-    def test_parakeet_rejects_unsupported_sample_rate(self, caplog):
-        config = {
-            "hotkey": {},
-            "stt": {"engine": "parakeet"},
-            "audio": {"sample_rate": 96000},
-        }
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(config)
-        assert "parakeet" in caplog.text
-
+            validate_config({"hotkey": {}, "stt": {}, "audio": {}})
+        assert "./update.sh" in caplog.text
 
 
 class TestNumericConfigValidation:
@@ -106,7 +78,7 @@ class TestNumericConfigValidation:
     def _config(**overrides):
         config = {
             "hotkey": {},
-            "stt": {"engine": "parakeet", "transcribe_cpp": {}},
+            "stt": {"engine": "transcribe_cpp", "transcribe_cpp": {}},
             "audio": {"sample_rate": 16000},
             "injection": {},
             "vad": {},
@@ -186,7 +158,7 @@ class TestNumericConfigValidation:
         validate_config(self._config(stt__cpu_threads=6))
 
     def test_missing_values_use_defaults(self):
-        validate_config({"stt": {"engine": "parakeet"}, "audio": {}, "hotkey": {}})
+        validate_config({"stt": {}, "audio": {}, "hotkey": {}})
 
     def test_error_names_the_offending_key(self, caplog):
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
@@ -301,37 +273,15 @@ class TestTemplatePresets:
         path = os.path.join(os.path.dirname(__file__), "..", "config.yaml")
         return load_config(path)
 
-    def test_template_defaults_to_parakeet_push_to_talk(self):
+    def test_template_defaults_to_push_to_talk(self):
         config = self._template()
         validate_config(config)
-        assert config["stt"]["engine"] == "parakeet"
+        assert config["stt"]["engine"] == "transcribe_cpp"
         assert config["stt"]["streaming_enabled"] is False
         assert "cpu_threads" not in config["stt"]  # unset = physical cores
 
-    def test_live_streaming_preset_validates(self, monkeypatch):
-        # The transcribe-cpp wheels aren't installed on CI.
-        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    def test_live_streaming_preset_validates(self):
         config = self._template()
-        config["stt"]["engine"] = "transcribe_cpp"
         config["stt"]["streaming_enabled"] = True
         config["stt"]["cpu_threads"] = 6
         validate_config(config)
-
-
-class TestOnnxOptions:
-    """stt.onnx.cpu_mem_arena / mem_pattern (MCC-211)."""
-
-    @pytest.mark.parametrize("onnx", [{"cpu_mem_arena": "no"}, {"mem_pattern": 0},
-                                      "off"])
-    def test_non_boolean_exits(self, onnx, caplog):
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config({"stt": {"engine": "parakeet", "onnx": onnx}})
-        assert "stt.onnx" in caplog.text
-
-    @pytest.mark.parametrize("onnx", [None, {}, {"cpu_mem_arena": False},
-                                      {"cpu_mem_arena": True, "mem_pattern": False}])
-    def test_valid_or_missing_loads(self, onnx):
-        cfg = {"stt": {"engine": "parakeet"}}
-        if onnx is not None:
-            cfg["stt"]["onnx"] = onnx
-        validate_config(cfg)

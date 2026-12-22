@@ -43,7 +43,7 @@ class Box:
     def install(self, dictionary: object = ENTRIES, config: str = "") -> None:
         (self.data_dir / "venv/bin").mkdir(parents=True)
         self.config_dir.mkdir(parents=True)
-        default = "stt:\n  engine: parakeet\n"
+        default = "stt:\n  engine: transcribe_cpp\n"
         (self.config_dir / "config.yaml").write_text(config or default)
         (self.config_dir / "vc.log").write_text("INFO started\n")
         if dictionary is not None:

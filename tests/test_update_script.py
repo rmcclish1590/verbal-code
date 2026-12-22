@@ -116,32 +116,23 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.vulkan ]; then
     exit 0
 fi
 # Engines that are gone (MCC-260): FAKE_RETIRED (the packages), FAKE_FAIL=
-# retired, FAKE_RETIRED_NOTE (the config selects one).
+# retired, FAKE_RETIRED_NOTE (the config selects one),
+# FAKE_CACHES_WAIT=1 (the question about their models stays open).
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.retired ]; then
     echo "retired $3" >> "$FAKE_LOG"
     case "$3" in
         packages) [ "${FAKE_FAIL:-}" = retired ] && exit 1
                   [ -z "${FAKE_RETIRED:-}" ] || tr ' ' '\n' <<< "$FAKE_RETIRED" ;;
         engine) echo "${FAKE_RETIRED_NOTE:-}" ;;
+        caches) [ -z "${FAKE_CACHES_WAIT:-}" ] || {
+                    echo $$ > "$FAKE_LOG.asking"; sleep 30; } ;;
     esac
     exit 0
 fi
-# The engine move offer (MCC-255): FAKE_MOVE=yes|fail|wait, else silent.
-if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code.engine_move ]; then
-    echo "move ${*:3}" >> "$FAKE_LOG"
-    case "${FAKE_MOVE:-}" in
-        yes) sed -i 's/engine: parakeet/engine: transcribe_cpp/' "$5" ;;
-        fail) echo "The move failed (checksum)" >&2; exit 1 ;;
-        wait) echo $$ > "$FAKE_LOG.move-pid"; sleep 30 ;;
-    esac
-    exit 0
-fi
-# install.sh reads the configured model through the app's own code.
+# install.sh asks the app's own code which model is missing
+# (FAKE_HAVE_MODEL=1: none).
 if [ "${1:-}" = -c ] && [[ "${2:-}" == *current_selection* ]]; then
-    selection=${FAKE_SELECTION:-parakeet nemo-parakeet-tdt-0.6b-v2}
-    # install-lib's selected_engine prints the engine alone.
-    if [[ "$2" == *"[0]"* ]]; then selection=${selection%% *}; fi
-    echo "$selection"
+    [ -n "${FAKE_HAVE_MODEL:-}" ] || echo "parakeet-tdt-0.6b-v2"
     exit 0
 fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
@@ -153,7 +144,7 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = verbal_code ]; then
         --version)
             [ "${FAKE_FAIL:-}" = health ] && exit 1
             echo "Verbal Code 0.1.0"; exit 0 ;;
-        --list-models) echo "parakeet nemo-parakeet-tdt-0.6b-v2"; exit 0 ;;
+        --list-models) echo "transcribe_cpp parakeet-tdt-0.6b-v2"; exit 0 ;;
         "")
             echo $$ > "$FAKE_LOG.app-pid"
             trap 'exit 0' TERM
@@ -1041,24 +1032,26 @@ def _tcpp_calls(sandbox) -> list[str]:
     return [c for c in sandbox.calls() if c.startswith("tcpp ")]
 
 
-def test_update_installs_the_transcribe_cpp_wheels_after_deploying(sandbox):
+def test_update_installs_the_transcribe_cpp_wheels(sandbox):
     sandbox.install()
     result = sandbox.run(FAKE_TCPP="install")
     out = _output(result)
     assert result.returncode == 0, out
     assert "transcribe.cpp 0.6.0 installed (SHA-256 verified)" in out
     assert _tcpp_calls(sandbox) == ["tcpp ensure"]
-    assert out.index("Deployed") < out.index("transcribe.cpp 0.6.0 installed")
+    # Inside the transaction: a refused wheel must still roll back.
+    assert out.index("transcribe.cpp 0.6.0 installed") < out.index("Deployed")
 
 
-def test_a_refused_transcribe_cpp_wheel_never_rolls_the_update_back(sandbox):
+def test_a_refused_transcribe_cpp_wheel_rolls_the_update_back(sandbox):
+    """The app has no other engine (MCC-260)."""
     sandbox.install()
+    before = sandbox.user_data(), sandbox.stamp.read_text()
     result = sandbox.run(FAKE_TCPP="fail")
     out = _output(result)
-    assert result.returncode == 0, out
-    assert "did not match its pinned SHA-256" in out.replace("\n", " ")
-    assert "rolling back" not in out
-    assert (sandbox.venv / "deployed-marker").exists()
+    assert result.returncode != 0
+    assert "did not match its pinned SHA-256" in out and "Rolled back" in out
+    assert (sandbox.user_data(), sandbox.stamp.read_text()) == before
 
 
 def test_dry_run_reports_the_transcribe_cpp_plan(sandbox):
@@ -1077,13 +1070,12 @@ def test_install_sets_up_the_transcribe_cpp_wheels(sandbox):
     assert "transcribe.cpp 0.6.0 installed (SHA-256 verified)" in out
 
 
-def test_install_keeps_going_when_a_transcribe_cpp_wheel_is_refused(sandbox):
-    sandbox.install()
+def test_install_stops_when_a_transcribe_cpp_wheel_is_refused(sandbox):
     result = _install(sandbox, "\n", FAKE_TCPP="fail")
     out = _output(result)
-    assert result.returncode == 0, out
+    assert result.returncode != 0
     assert "did not match its pinned SHA-256" in out
-    assert "installed successfully" in out
+    assert "installed successfully" not in out
 
 
 # ── The Vulkan device (MCC-232) ──
@@ -1095,41 +1087,7 @@ def _stamp(sandbox) -> str:
     return (sandbox.home / ".local/share/verbal-code/installed-version").read_text()
 
 
-def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
-    sandbox.install()
-    result = _install(sandbox, "\n", FAKE_TCPP="install",
-                      FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert f"vulkan_device={RX_UUID}" in _stamp(sandbox)
-    assert "7) Parakeet TDT 0.6B v2 on your GPU (Vulkan)" in out
-
-
-def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
-    sandbox.install()
-    result = _install(sandbox, "\n", FAKE_TCPP="install",
-                      FAKE_VULKAN_LINE="vulkan_device=none "
-                                       "missing=mesa-vulkan-drivers")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "sudo apt install mesa-vulkan-drivers" in out
-    assert ("7) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU "
-            "until you install mesa-vulkan-drivers") in out
-    assert "on your GPU (Vulkan)" not in out
-
-
-def test_install_without_a_vulkan_gpu_records_none(sandbox):
-    sandbox.install()
-    result = _install(sandbox, "\n", FAKE_TCPP="install")
-    assert result.returncode == 0, _output(result)
-    assert "vulkan_device=" not in _stamp(sandbox)
-    assert "7) Parakeet" not in _output(result)
-
-
-# ── The model menu's default (MCC-252) ──
-
 VULKAN_OK = f"vulkan_device={RX_UUID} missing=none"
-SET_VULKAN = "app --set-model transcribe_cpp parakeet-tdt-0.6b-v2"
 
 
 def _app_calls(sandbox) -> list[str]:
@@ -1142,44 +1100,43 @@ def _fresh(sandbox, answers: str = "\n", **env: str) -> str:
     return _output(result)
 
 
-def _recommended(out: str) -> list[str]:
-    return [ln.strip()[:2] for ln in out.splitlines()
-            if "recommended" in ln and "~" in ln]
+@pytest.mark.parametrize(("line", "recorded", "says"), [
+    (VULKAN_OK, f"vulkan_device={RX_UUID}", f"Vulkan GPU for Parakeet: {RX_UUID}"),
+    ("vulkan_device=none missing=none", "vulkan_device=none",
+     "No Vulkan GPU found: Verbal Code runs on the CPU"),
+    # Can't tell: nothing recorded, so the app tries the GPU at every load.
+    ("vulkan_device=unknown missing=mesa-vulkan-drivers", None,
+     "sudo apt install mesa-vulkan-drivers"),
+], ids=["a GPU", "no GPU", "no driver"])
+def test_install_records_the_gpu(sandbox, line, recorded, says):
+    out = _fresh(sandbox, FAKE_VULKAN_LINE=line)
+    assert says in out
+    lines = [ln for ln in _stamp(sandbox).splitlines() if "vulkan_device" in ln]
+    assert lines == ([recorded] if recorded else [])
 
 
-@pytest.mark.parametrize("answers", ["\n", ""], ids=["enter", "no terminal"])
-def test_fresh_install_with_a_vulkan_gpu_defaults_to_parakeet_on_it(sandbox, answers):
+# ── The model download ──
+
+
+@pytest.mark.parametrize("answers", ["\n", "", "y\n"],
+                         ids=["enter", "no terminal", "yes"])
+def test_install_downloads_the_model(sandbox, answers):
     out = _fresh(sandbox, answers, FAKE_VULKAN_LINE=VULKAN_OK)
-    assert _app_calls(sandbox) == [f"{SET_VULKAN} --download-model"]
-    assert _recommended(out) == ["7)"]
-    assert "~730 MB" in out and "~180 MB RAM, ~0.7 GB VRAM" in out
-    assert "ROCm" not in out and "Whisper" not in out
-    assert "[WARN]" not in out.replace("is not in your PATH", "").split("Choose the")[0]
+    config = sandbox.config_dir / "config.yaml"
+    assert _app_calls(sandbox) == [f"app --config {config} --download-model"]
+    assert "Speech model ready" in out
+    assert "[WARN]" not in out.replace("is not in your PATH", "").split(
+        "Speech model ready")[0]
 
 
-def test_fresh_install_without_a_vulkan_gpu_defaults_to_the_cpu(sandbox):
-    out = _fresh(sandbox)
-    assert _app_calls(sandbox) == [
-        "app --set-model parakeet nemo-parakeet-tdt-0.6b-v2 --download-model"]
-    assert _recommended(out) == ["1)"]
+def test_the_download_can_be_skipped(sandbox):
+    assert "Skipped" in _fresh(sandbox, "n\n")
+    assert _app_calls(sandbox) == []
 
 
-def test_fresh_install_missing_vulkan_packages_defaults_to_the_cpu(sandbox):
-    out = _fresh(sandbox, FAKE_VULKAN_LINE="vulkan_device=none "
-                                           "missing=mesa-vulkan-drivers")
-    assert "--set-model parakeet " in _app_calls(sandbox)[0]
-    assert _recommended(out) == ["1)"]
-
-
-def test_existing_install_keeps_its_selection(sandbox):
-    sandbox.install()
-    _fresh(sandbox, FAKE_VULKAN_LINE=VULKAN_OK)
-    assert _app_calls(sandbox) == ["app --download-model"]
-
-
-def test_skipping_the_download_still_selects_the_default(sandbox):
-    _fresh(sandbox, "6\n", FAKE_VULKAN_LINE=VULKAN_OK)
-    assert _app_calls(sandbox) == [SET_VULKAN]
+def test_a_model_that_is_there_is_not_asked_about(sandbox):
+    assert "already downloaded" in _fresh(sandbox, "", FAKE_HAVE_MODEL="1")
+    assert _app_calls(sandbox) == []
 
 
 def test_update_keeps_the_recorded_device_when_none_is_found(sandbox):
@@ -1191,8 +1148,17 @@ def test_update_keeps_the_recorded_device_when_none_is_found(sandbox):
     assert f"vulkan_device={RX_UUID}" in _stamp(sandbox)
 
 
-def test_update_records_a_newly_found_device(sandbox):
+def test_update_records_that_there_is_no_gpu(sandbox):
     sandbox.install()
+    out = _output(sandbox.run())
+    assert "vulkan_device=none" in _stamp(sandbox)
+    assert "runs on the CPU" in out and "shaders" not in out
+
+
+@pytest.mark.parametrize("before", ["", "vulkan_device=none\n"])
+def test_update_records_a_newly_found_device(sandbox, before):
+    sandbox.install()
+    sandbox.stamp.write_text(sandbox.stamp.read_text() + before)
     result = sandbox.run(FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
     assert result.returncode == 0, _output(result)
     assert _stamp(sandbox).count(f"vulkan_device={RX_UUID}") == 1
@@ -1212,17 +1178,9 @@ def test_install_warms_the_shaders_and_records_mesa(sandbox):
     assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
 
 
-def test_install_without_a_gpu_skips_the_warm_up_with_a_note(sandbox):
-    sandbox.install()
-    result = _install(sandbox, "\n", FAKE_TCPP="install")
-    out = _output(result)
-    assert result.returncode == 0, out
-    assert "Shader warm-up skipped: no Vulkan GPU found" in out
-
-
 def test_a_failed_warm_up_never_fails_the_update(sandbox):
     sandbox.install()
-    result = sandbox.run(FAKE_WARMUP="fail")
+    result = sandbox.run(FAKE_WARMUP="fail", FAKE_VULKAN_LINE=VULKAN_OK)
     out = _output(result)
     assert result.returncode == 0, out
     assert "Shader warm-up failed" in out
@@ -1232,12 +1190,12 @@ def test_update_warms_after_the_deploy_and_keeps_the_recorded_mesa(sandbox):
     sandbox.install()
     stamp = sandbox.home / ".local/share/verbal-code/installed-version"
     stamp.write_text(stamp.read_text() + "mesa_version=26.1.0\n")
-    result = sandbox.run()  # warm-up skipped: the old record stays
+    result = sandbox.run(FAKE_VULKAN_LINE=VULKAN_OK)  # skipped: the record stays
     assert result.returncode == 0, _output(result)
     assert "mesa_version=26.1.0" in _stamp(sandbox)
     calls = sandbox.log.read_text()
     assert calls.rindex("vulkan") < calls.rindex("warmup --record")
-    result = sandbox.run(FAKE_WARMUP="warm")
+    result = sandbox.run(FAKE_WARMUP="warm", FAKE_VULKAN_LINE=VULKAN_OK)
     assert "mesa_version=26.2.4-1ubuntu1" in _stamp(sandbox)
     assert "mesa_version=26.1.0" not in _stamp(sandbox)
 
@@ -1245,7 +1203,8 @@ def test_update_warms_after_the_deploy_and_keeps_the_recorded_mesa(sandbox):
 def test_update_removes_the_packages_of_retired_engines(sandbox):
     """MCC-260: inside the transaction, so a failure rolls back."""
     sandbox.install()
-    result = sandbox.run(FAKE_RETIRED="useful-moonshine-onnx numba")
+    result = sandbox.run(FAKE_RETIRED="useful-moonshine-onnx numba",
+                         FAKE_VULKAN_LINE=VULKAN_OK)
     out = _output(result)
     assert result.returncode == 0, out
     assert "pip uninstall --quiet -y useful-moonshine-onnx numba" in sandbox.calls()
@@ -1272,60 +1231,23 @@ def test_the_replacement_of_a_retired_engine_is_downloaded(sandbox):
     assert [c for c in sandbox.calls() if "--download-model" in c]
 
 
-class TestEngineMove:
-    """The offer to move to Parakeet on the GPU (MCC-255); the offer itself
-    is tested in tests/test_engine_move.py."""
-
-    def test_runs_after_the_deploy_and_before_the_restart(self, sandbox):
-        sandbox.install()
-        _write_exe(sandbox.launcher, LIVE_LAUNCHER)
-        old = sandbox.start_app()
-        result = sandbox.run(FAKE_MOVE="yes")
-        assert result.returncode == 0, _output(result)
-        assert sandbox.wait_for_new_app(old) is not None
-        assert "User data unchanged" in _output(result)
-        assert "engine: transcribe_cpp" in (
-            sandbox.config_dir / "config.yaml").read_text()
-        calls = sandbox.calls()
-        move = calls.index(
-            f"move --update --config {sandbox.config_dir}/config.yaml")
-        assert move > calls.index(sandbox.real_installs()[0])
-
-    def test_a_failed_move_does_not_fail_the_update(self, sandbox):
-        sandbox.install()
-        result = sandbox.run(FAKE_MOVE="fail")
-        assert result.returncode == 0, _output(result)
-        assert "The move failed" in _output(result)
-        assert "version=0.1.0" in sandbox.stamp.read_text()
-
-    def test_ctrl_c_at_the_offer_still_restarts_the_app(self, sandbox):
-        sandbox.install()
-        _write_exe(sandbox.launcher, LIVE_LAUNCHER)
-        old = sandbox.start_app()
-        sandbox.extra_env["FAKE_MOVE"] = "wait"
-        proc = subprocess.Popen(
-            ["bash", str(sandbox.repo / "update.sh")], env=sandbox.env(),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True)
-        waiting = Path(f"{sandbox.log}.move-pid")
-        for _ in range(400):
-            if waiting.exists():
-                break
-            time.sleep(0.05)
-        os.killpg(proc.pid, signal.SIGINT)
-        out, _ = proc.communicate(timeout=30)
-        assert proc.returncode == 0, out
-        assert "version=0.1.0" in sandbox.stamp.read_text()
-        assert sandbox.wait_for_new_app(old) is not None
-
-    def test_the_answer_survives_later_updates(self, sandbox):
-        sandbox.install()
-        with sandbox.stamp.open("a") as f:
-            f.write("engine_move=declined\n")
-        assert sandbox.run().returncode == 0
-        assert sandbox.stamp.read_text().count("engine_move=declined") == 1
-
-    def test_a_dry_run_does_not_ask(self, sandbox):
-        sandbox.install()
-        assert sandbox.run("--dry-run").returncode == 0
-        assert not [c for c in sandbox.calls() if c.startswith("move")]
+def test_ctrl_c_at_the_models_question_still_restarts_the_app(sandbox):
+    """The update is complete by then (MCC-255, MCC-260)."""
+    sandbox.install()
+    _write_exe(sandbox.launcher, LIVE_LAUNCHER)
+    old = sandbox.start_app()
+    sandbox.extra_env["FAKE_CACHES_WAIT"] = "1"
+    proc = subprocess.Popen(
+        ["bash", str(sandbox.repo / "update.sh")], env=sandbox.env(),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        start_new_session=True)
+    waiting = Path(f"{sandbox.log}.asking")
+    for _ in range(400):
+        if waiting.exists():
+            break
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 0, out
+    assert "version=0.1.0" in sandbox.stamp.read_text()
+    assert sandbox.wait_for_new_app(old) is not None

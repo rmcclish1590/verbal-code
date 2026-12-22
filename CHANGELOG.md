@@ -19,14 +19,7 @@ below as MCC-NN).
   set (sherpa Kroko: 7.6%). It uses Parakeet Unified EN 0.6B, a separate 731 MB
   download under the NVIDIA Open Model License. Commands, dictionary terms and
   addresses give the same text as in batch mode. If the GPU fails, the rest is
-  transcribed on the CPU. The move to the GPU engine is now offered with live
-  typing on too.
-- `./update.sh` offers, once, to move an install that uses Whisper, Parakeet
-  on the CPU or sherpa to Parakeet on the GPU
-  ([MCC-255](https://linear.app/mcclish-products/issue/MCC-255)). It asks only
-  in a terminal and on a machine with a usable Vulkan GPU, checks the model
-  before changing anything, and keeps every other setting and comment. `verbal-code
-  --migrate-engine` asks again.
+  transcribed on the CPU.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two
@@ -488,16 +481,18 @@ below as MCC-NN).
   missing they never ask. No GPU package or repository is on the list.
   `portaudio19-dev` is no longer installed: nothing used it. README has the
   full list, and which packages Linux Mint 27 ships.
-- A fresh install on a machine with a Vulkan GPU now defaults to Parakeet TDT
-  0.6B v2 on the GPU
+- The speech model runs on the GPU by default when the machine has a Vulkan GPU
   ([MCC-252](https://linear.app/mcclish-products/issue/MCC-252)): faster than
   Whisper on ROCm (54 / 113 ms against 293 / 361 ms for a 3.8 / 15 s clip)
-  with a sixth of the RAM. Without a usable Vulkan GPU the default stays
-  Parakeet on the CPU, and an existing install keeps its selection. The ROCm
-  build of CTranslate2 and AMD's libraries are downloaded only when Whisper
-  is chosen. An install without a terminal takes the same defaults, a config
-  with no `stt.engine` follows the installer's default instead of Whisper,
-  and `--doctor` judges the GPU the selected engine uses.
+  with a sixth of the RAM. Without one it runs on the CPU, without treating
+  that as a failure, and `--doctor` agrees.
+- `./install.sh` asks one yes/no question, whether to download the speech model
+  now, instead of showing a model menu
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). **If you pipe
+  answers into it, pipe `y` or `n`, or nothing.**
+- `./update.sh` rolls back when transcribe.cpp can't be installed (MCC-260). It
+  used to go on, because there were other engines.
+- A model switch in the tray always unloads the current model first (MCC-260).
 - Lower RAM use on every engine (MCC-211): at startup the app pins glibc's
   mmap threshold at 128 KiB, so freed model memory goes back to the system
   instead of staying in the heap. In use after a dictation, Parakeet drops
@@ -554,11 +549,16 @@ below as MCC-NN).
   Vulkan runs on NVIDIA GPUs too, three to five times faster than Whisper
   `large-v3-turbo` did on the reference GPU. Whisper typed slightly more
   accurately there: 2.9% of words wrong against 3.4%. It was also the engine
-  with the most languages; what is left is English, plus the 24 European
-  languages of `nemo-parakeet-tdt-0.6b-v3`. To keep it:
+  with the most languages. To keep it:
   `git checkout 3a04346 && ./install.sh`.
-- `./install.sh`'s menu option 4 ("another engine or model"). The other numbers
-  are unchanged.
+- Parakeet on onnxruntime, the last engine besides transcribe.cpp
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)), with the
+  settings `stt.parakeet` and `stt.onnx`. **Verbal Code now understands English
+  only:** the multilingual v3 model went with it, and so did the small 110M
+  model. On a machine without a GPU, dictation gets slower for long clips: 165 /
+  617 ms for a 3.8 / 15 s clip against 185 / 458 ms, with 1.1 GB of RAM, but
+  fewer words wrong (3.2% against 4.7%). To keep it:
+  `git checkout 3a04346 && ./install.sh`.
 
 ### Fixed
 

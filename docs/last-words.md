@@ -49,9 +49,15 @@ Only counts and recording ids reach the output and the JSON.
 VENV=~/.local/share/verbal-code/venv/bin
 $VENV/python scripts/last_words.py build
 $VENV/python scripts/last_words.py score --json out.json
-$VENV/python scripts/last_words.py score --engines parakeet --variants a --pad 0,0.5
+$VENV/python scripts/last_words.py score --variants a --pad 0,0.5
 $VENV/python scripts/last_words.py score --set vad.trim_silence=false
 ```
+
+MCC-260 left `transcribe_cpp` as the only engine; the other rows are the record
+of what was measured before. `build` now takes the word boundaries from it too.
+On the reference set its last-word ends match the old ones on 36 of 39
+recordings (at most 0.08 s apart); two recordings no longer qualify, so compare
+a new `score` with a baseline of the same `build` only.
 
 Engines: `transcribe_cpp` (Parakeet TDT 0.6B v2 Q8_0, Vulkan), `parakeet`
 (`nemo-parakeet-tdt-0.6b-v2`, CPU INT8) and `whisper` (`large-v3-turbo`,

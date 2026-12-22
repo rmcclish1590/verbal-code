@@ -49,6 +49,9 @@ RETIRED: dict[str, Retired] = {
         "models--Systran--faster-distil-whisper-*",
         "models--distil-whisper--distil-*-ct2",
         "models--mobiuslabsgmbh--faster-whisper-*")),
+    "parakeet": Retired("Parakeet (onnx)", "onnx-asr", hf_models=(
+        "models--istupakov--parakeet-*",
+        "models--OpenVoiceOS--nvidia-parakeet-*")),
 }
 
 
@@ -60,13 +63,12 @@ def replace_engine(config: dict, config_path: str | None = None) -> str | None:
     ``config`` and in the file at ``config_path`` (so this happens once).
     Returns the notice for the user, or None."""
     from verbal_code.config_store import comment_above, update_config
-    from verbal_code.transcriber import default_engine
+    from verbal_code.transcriber import DEFAULT_ENGINE as new
 
     stt = config.get("stt")
     old = RETIRED.get(stt.get("engine")) if isinstance(stt, dict) else None
     if old is None:
         return None
-    new = default_engine()
     today = datetime.date.today().isoformat()
 
     def mutate(cfg: dict) -> None:
@@ -75,8 +77,7 @@ def replace_engine(config: dict, config_path: str | None = None) -> str | None:
         comment_above(cfg["stt"], "engine",
                       f"was: {was}, which Verbal Code no longer has ({today})")
         audio = cfg.get("audio")
-        if (new == "transcribe_cpp" and isinstance(audio, dict)
-                and audio.get("sample_rate", 16000) != 16000):
+        if isinstance(audio, dict) and audio.get("sample_rate", 16000) != 16000:
             audio["sample_rate"] = 16000  # the only rate it takes
 
     mutate(config)
@@ -86,14 +87,9 @@ def replace_engine(config: dict, config_path: str | None = None) -> str | None:
         except Exception as exc:  # noqa: BLE001 — the app still starts
             logger.warning("Could not save the engine change: %s", exc)
     message = (f"Verbal Code no longer has the {old.name} engine, so it now "
-               f"uses {_engine_label(new)}. Other models are in the Model menu.")
+               "uses Parakeet (transcribe.cpp), which understands English.")
     logger.warning("%s", message)
     return message
-
-
-def _engine_label(engine: str) -> str:
-    return {"transcribe_cpp": "Parakeet (transcribe.cpp)",
-            "parakeet": "Parakeet on the CPU"}.get(engine, engine)
 
 
 # ── Packages in the venv ──

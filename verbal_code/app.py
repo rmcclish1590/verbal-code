@@ -42,17 +42,7 @@ DEFAULT_HOTKEY_KEY = "space"
 
 _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 
-_KNOWN_STT_ENGINES = ("parakeet", "transcribe_cpp")
-
-# engine -> (importable module, pip package to suggest when it's missing)
-_STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
-    "parakeet": ("onnx_asr", "onnx-asr[cpu,hub]"),
-    # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
-    "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
-}
-
-# Input rates onnx-asr resamples from for Parakeet (onnx_asr.utils.SampleRates).
-_PARAKEET_SAMPLE_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000)
+_KNOWN_STT_ENGINES = ("transcribe_cpp",)
 
 
 def _create_address_normalizer(config: dict, on_spelled=None):
@@ -180,11 +170,10 @@ def validate_config(config: dict) -> None:
             engine,
         )
         sys.exit(1)
-    _assert_stt_engine_available(engine)
+    _assert_stt_engine_available()
     _assert_numeric_values(config)
     _assert_tcpp_device(config)
-    _assert_onnx_options(config)
-    _assert_sample_rate_supported(engine, config)
+    _assert_sample_rate_supported(config)
 
     mode = config.get("hotkey", {}).get("mode", "hold")
     if mode not in ("hold", "toggle"):
@@ -208,25 +197,6 @@ def _assert_injection_options(config: dict) -> None:
                 "injection.%s must be one of %s, got %r",
                 key, ", ".join(f'"{value}"' for value in allowed), section[key],
             )
-            sys.exit(1)
-
-
-_ONNX_BOOL_KEYS = ("cpu_mem_arena", "mem_pattern")
-
-
-def _assert_onnx_options(config: dict) -> None:
-    """``stt.onnx.cpu_mem_arena`` / ``mem_pattern`` must be booleans
-    (MCC-211); missing keys use the measured defaults."""
-    section = (config.get("stt") or {}).get("onnx")
-    if section is None:
-        return
-    if not isinstance(section, dict):
-        logger.error("stt.onnx must be a mapping, got %r", section)
-        sys.exit(1)
-    for key in _ONNX_BOOL_KEYS:
-        if key in section and not isinstance(section[key], bool):
-            logger.error("stt.onnx.%s must be true or false, got %r",
-                         key, section[key])
             sys.exit(1)
 
 
@@ -285,15 +255,14 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
 
 # Numeric options where null means "off".
 _NULLABLE_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
-# Numeric options that also take "auto" (a default per engine).
+# Numeric options that also take "auto".
 _AUTO_NUMERIC = frozenset({"stt.release_after_idle_seconds"})
 
-#: Idle release per engine when stt.release_after_idle_seconds is "auto" or
-#: absent (MCC-236). transcribe_cpp reloads in ~0.35 s (a fresh worker,
-#: 0.58 s with the model file cold) and its idle release ends the worker,
-#: which returns all of its RAM and VRAM. The others take 1.5-2.1 s to
-#: reload, so they keep the model unless asked.
-IDLE_RELEASE_DEFAULTS = {"transcribe_cpp": 60}
+#: Idle release when stt.release_after_idle_seconds is "auto" or absent
+#: (MCC-236). A reload takes ~0.35 s (a fresh worker, 0.58 s with the model
+#: file cold), and the release ends the worker, which returns all of its RAM
+#: and VRAM.
+IDLE_RELEASE_DEFAULT_S = 60
 
 
 def idle_release_seconds(config: dict) -> float:
@@ -301,11 +270,7 @@ def idle_release_seconds(config: dict) -> float:
     never. An explicit number, null or 0 in the config always wins."""
     stt = config.get("stt") or {}
     value = stt.get("release_after_idle_seconds", "auto")
-    if value == "auto":
-        from verbal_code.transcriber import selected_engine
-
-        return IDLE_RELEASE_DEFAULTS.get(selected_engine(config), 0)
-    return value or 0
+    return IDLE_RELEASE_DEFAULT_S if value == "auto" else value or 0
 
 
 def _assert_numeric_values(config: dict) -> None:
@@ -357,52 +322,28 @@ def _assert_tcpp_device(config: dict) -> None:
         sys.exit(1)
 
 
-def _assert_sample_rate_supported(engine: str, config: dict) -> None:
-    """Exit if the configured capture rate cannot work with the STT engine."""
+def _assert_sample_rate_supported(config: dict) -> None:
+    """Exit if the configured capture rate cannot work with the engine."""
     sample_rate = config.get("audio", {}).get("sample_rate", 16000)
-    if engine == "transcribe_cpp" and sample_rate != 16000:
+    if sample_rate != 16000:
         logger.error(
             "audio.sample_rate is %d, but the transcribe_cpp engine requires "
             "16000. Set audio.sample_rate: 16000.", sample_rate,
         )
         sys.exit(1)
-    if engine == "parakeet" and sample_rate not in _PARAKEET_SAMPLE_RATES:
-        logger.error(
-            "audio.sample_rate is %d, but the parakeet engine only accepts %s. "
-            "Set audio.sample_rate: 16000.",
-            sample_rate,
-            ", ".join(str(r) for r in _PARAKEET_SAMPLE_RATES),
-        )
-        sys.exit(1)
 
 
-def _assert_stt_engine_available(engine: str) -> None:
-    """Exit with a helpful message if the required STT package is not installed."""
-    import importlib
+def _assert_stt_engine_available() -> None:
+    """Exit with a helpful message if transcribe-cpp isn't installed. It is
+    only looked for: importing it starts the native runtime and probes
+    Vulkan, and the model load reports a broken install."""
+    import importlib.util
 
-    module, pip_name = _STT_ENGINE_PACKAGES[engine]
-    if engine == "transcribe_cpp":
-        # Importing it starts the native runtime and probes Vulkan; finding
-        # it is enough here, and the model load reports a broken install.
-        import importlib.util
-
-        if importlib.util.find_spec(module) is not None:
-            return
+    if importlib.util.find_spec("transcribe_cpp") is None:
         logger.error(
             "transcribe-cpp is not installed. Run ./update.sh (or "
             "%s -m verbal_code.tcpp_wheels ensure) to install the pinned, "
             "hash-checked wheels.", sys.executable,
-        )
-        sys.exit(1)
-    try:
-        importlib.import_module(module)
-    except ImportError:
-        logger.error(
-            "%s is not installed. Install it with:\n"
-            "  pip install %s\n"
-            "Or run ./install.sh to set up everything.",
-            pip_name,
-            pip_name,
         )
         sys.exit(1)
 
@@ -450,11 +391,6 @@ def setup_logging(config: dict) -> None:
         handlers=[logging.StreamHandler(sys.stderr)],
         force=True,
     )
-    # huggingface_hub's HTTP client logs every request of a model download
-    # at INFO; keep only its warnings.
-    for http_logger in ("httpx", "httpx2"):
-        logging.getLogger(http_logger).setLevel(logging.WARNING)
-
     log_file = log_cfg.get("file")
     if not log_file:
         return
@@ -476,66 +412,15 @@ def setup_logging(config: dict) -> None:
     logging.getLogger().addHandler(handler)
 
 
-#: The engine that can use a GPU, through Vulkan (MCC-231).
-_GPU_ENGINE = "transcribe_cpp"
-
-
-def _gpu_engines(config: dict) -> frozenset[str]:
-    """Engines whose models run on the GPU here, for the tray's "(GPU)" /
-    "(CPU)" labels: transcribe_cpp, unless its ``device`` is ``cpu``, when
-    this machine has a Vulkan GPU. A label only (MCC-210); imports no GPU
-    library."""
+def _uses_gpu(config: dict) -> bool:
+    """Whether the model runs on the GPU here, for the tray's "(GPU)" /
+    "(CPU)" labels (MCC-210). A label only; imports no GPU library."""
     from verbal_code import vulkan
+    from verbal_code.transcriber import tcpp_device
 
-    section = (config.get("stt") or {}).get(_GPU_ENGINE) or {}
-    # The installer recorded a Vulkan GPU (MCC-232); an install that
-    # predates that counts any hardware Vulkan driver.
-    available = (vulkan.stamp_device() is not None
-                 or vulkan.driver_present())
-    if available and section.get("device", "auto") != "cpu":
-        return frozenset({_GPU_ENGINE})
-    return frozenset()
-
-
-# Written the first time the tray suggests a GPU engine, so the hint shows
-# once per install rather than on every start (MCC-210). uninstall.sh
-# removes it with the rest of ~/.local/share/verbal-code.
-GPU_SUGGESTION_MARKER = os.path.expanduser(
-    "~/.local/share/verbal-code/gpu-suggestion-shown"
-)
-
-
-def suggest_gpu_engine(
-    config: dict,
-    tray: object,
-    gpu_engines: frozenset[str],
-    marker_path: str = GPU_SUGGESTION_MARKER,
-) -> bool:
-    """One tray notification per install when a CPU-only engine is selected
-    on a machine whose GPU an engine could use. Never changes the config.
-    Returns True when it notified."""
-    from verbal_code.transcriber import current_selection
-
-    engine, _ = current_selection(config)
-    if engine == _GPU_ENGINE or not gpu_engines:
-        return False
-    if os.path.exists(marker_path):
-        return False
-    tray.notify(  # type: ignore[attr-defined]
-        APP_NAME,
-        f"Your GPU can run speech recognition; {engine} runs on the CPU. "
-        "Pick a model "
-        "marked (GPU) in the Model menu to use it (verbal-code --doctor has "
-        "the command).",
-    )
-    try:
-        os.makedirs(os.path.dirname(marker_path), exist_ok=True)
-        with open(marker_path, "w") as f:
-            f.write(f"{engine}\n")
-    except OSError as exc:
-        logger.warning("Could not record the GPU suggestion: %s", exc)
-    logger.info("Suggested a GPU engine (the %s engine is CPU-only)", engine)
-    return True
+    # An install that recorded nothing counts any hardware Vulkan driver.
+    return (tcpp_device(config) != "cpu"
+            and (vulkan.stamp_device() is not None or vulkan.driver_present()))
 
 
 def _unload_quietly(
@@ -557,31 +442,8 @@ def _unload_quietly(
         log_memory(event, selection, transcriber)
 
 
-#: Engines a tray switch to or from always unloads first (MCC-241).
-_UNLOAD_FIRST_ENGINES = frozenset({"transcribe_cpp"})
-
-
-def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
-    """Whether ``engine``/``model`` (selected in ``config``) can load while
-    the current model stays loaded (MCC-209), by ``MemAvailable``. The GPU
-    engine always unloads first (``_UNLOAD_FIRST_ENGINES``), so VRAM doesn't
-    count. Unknown figures count as fitting, which keeps the load-then-swap
-    order. Returns (fits, why not)."""
-    from verbal_code import memstats
-    from verbal_code.transcriber import model_footprint
-
-    host_need, _ = model_footprint(engine, model, engine in _gpu_engines(config))
-    mib = 1024 * 1024
-    available = memstats.mem_available()
-    if available is not None and available < host_need:
-        return False, (f"{available // mib} MiB of RAM available, "
-                       f"~{host_need // mib} MiB needed")
-    return True, ""
-
-
 def device_label(transcriber: object) -> str:
-    """"GPU" or "CPU": where the loaded model runs. transcribe_cpp
-    (MCC-231) reports a device; the parakeet engine is CPU-only."""
+    """Where the loaded model runs: "GPU" or "CPU"."""
     on_gpu = getattr(transcriber, "device", None) == "vulkan"
     return "GPU" if on_gpu else "CPU"
 
@@ -596,7 +458,7 @@ def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> N
     engine, model = selection
     device = getattr(transcriber, "device", None)
     if device != "vulkan":
-        device = "cpu"  # only transcribe_cpp reports a device
+        device = "cpu"
     logger.info(
         "Memory %s: engine=%s model=%s device=%s daemon %s | %s",
         event, engine, model, device, memstats.snapshot().describe(),
@@ -766,7 +628,7 @@ class VerbalCode:
             on_model_selected=self._on_model_requested,
             model_menu=model_menu,
             current_model=current_selection(config),
-            gpu_engines=_gpu_engines(config),
+            on_gpu=_uses_gpu(config),
         )
         self._model_switch_lock = threading.Lock()
         self._dictation_lock = threading.Lock()
@@ -816,9 +678,6 @@ class VerbalCode:
         # This dictation had to wait for (or start) a reload: logged with
         # its latency.
         self._dictation_reloaded = False
-        # Can a new model load beside the current one? (MCC-209; injectable
-        # so tests never run real GPU detection.)
-        self._switch_fits = switch_fits
 
         self._stream_stop = threading.Event()
         self._stream_thread: threading.Thread | None = None
@@ -837,9 +696,8 @@ class VerbalCode:
         )
         if self._streaming_enabled and not self._live_injection:
             logger.info(
-                "stt.streaming_enabled is on, but the configured engine can't "
-                "type while you speak (transcribe_cpp on a GPU "
-                "can); text is typed in one batch on hotkey release."
+                "stt.streaming_enabled is on, but typing while you speak needs "
+                "a GPU; text is typed in one batch on hotkey release."
             )
 
     def start(self) -> None:
@@ -863,7 +721,6 @@ class VerbalCode:
         log_memory("at startup", current_selection(self.config), self.transcriber)
         if self._tray_enabled:
             self.tray.start()
-            suggest_gpu_engine(self.config, self.tray, _gpu_engines(self.config))
         if gpu_required_error is not None:
             self._report_gpu_required(gpu_required_error)
         elif bad_model_file is not None:
@@ -990,17 +847,15 @@ class VerbalCode:
     def _switch_model(self, engine: str, model: str) -> None:
         """Load the requested engine/model, swap it in, and persist the choice.
 
-        When both models fit in memory (MCC-209), the new one loads beside
-        the old, which stays the fallback for a failed or cancelled switch
-        (MCC-44, MCC-125). When they don't, the old one is unloaded first and
-        reloaded if the new load fails or a dictation started meanwhile.
+        The old model is unloaded first (a model holds a Vulkan context and
+        a worker process, never two at once; MCC-241) and reloaded if the
+        new one fails to load or a dictation started meanwhile.
         """
         import copy
 
         from verbal_code.transcriber import (
             apply_selection,
             create_transcriber,
-            selected_engine,
         )
 
         if self._recording:
@@ -1023,20 +878,7 @@ class VerbalCode:
             apply_selection(new_config, engine, model)
             transcriber = create_transcriber(new_config)
             watch_memory(transcriber, (engine, model))
-            current = selected_engine(self.config)
-            if _UNLOAD_FIRST_ENGINES & {engine, current}:
-                # transcribe_cpp holds a Vulkan context (and, with MCC-235,
-                # a worker process): never beside another model (MCC-241).
-                fits, why = False, "transcribe_cpp never loads beside another model"
-            else:
-                fits, why = self._switch_fits(new_config, engine, model)
-            if fits:
-                done = self._switch_load_beside(engine, model, transcriber)
-            else:
-                logger.info("Switch to %s (%s): %s; unloading the current model "
-                            "first", engine, model, why)
-                done = self._switch_unload_first(engine, model, transcriber)
-            if done:
+            if self._replace_model(engine, model, transcriber):
                 self._finish_switch(engine, model)
         except Exception as exc:
             logger.error("Model switch to %s (%s) failed: %s", engine, model, exc)
@@ -1079,33 +921,10 @@ class VerbalCode:
             APP_NAME, "Dictation in progress — model switch cancelled, try again"
         )
 
-    def _switch_load_beside(self, engine: str, model: str, transcriber) -> bool:
-        """Both models fit: load the new one while the old stays loaded."""
-        selection = (engine, model)
-        try:
-            transcriber.load_model()
-        except Exception:
-            # Free whatever loaded before failing.
-            _unload_quietly(transcriber, selection)
-            raise
-        log_memory("after load", selection, transcriber)
-        committed = self._commit_switch(engine, model, transcriber)
-        if committed is None:
-            _unload_quietly(transcriber, selection)
-            self._cancel_switch(engine, model)
-            return False
-        previous, previous_selection = committed
-        # The outgoing model stayed loaded until now as the fallback for
-        # a failed or cancelled switch; nothing can be using it anymore.
-        with self._lifecycle_lock:
-            _unload_quietly(previous, previous_selection)
-        self._model_ready.set()
-        return True
-
-    def _switch_unload_first(self, engine: str, model: str, transcriber) -> bool:
-        """The models don't both fit (MCC-209): unload the old one, load the
-        new one, and put the old one back if that fails or a dictation
-        started meanwhile. Dictations wait on ``_model_ready`` throughout."""
+    def _replace_model(self, engine: str, model: str, transcriber) -> bool:
+        """Unload the old model, load the new one, and put the old one back
+        if that fails or a dictation started meanwhile. Dictations wait on
+        ``_model_ready`` throughout."""
         from verbal_code.transcriber import current_selection
 
         selection = (engine, model)
@@ -1142,15 +961,13 @@ class VerbalCode:
                 self._model_ready.set()
 
     def _restore_model(self, transcriber, selection: tuple[str, str]) -> None:
-        """Reload the model an unload-first switch took out (MCC-209)."""
+        """Reload the model a switch took out (MCC-209)."""
         logger.info("Reloading %s (%s) after the switch did not complete",
                     *selection)
         transcriber.load_model()
         log_memory("after reload", selection, transcriber)
 
     def _finish_switch(self, engine: str, model: str) -> None:
-        # "auto" idle release follows the engine (MCC-236).
-        self._idle_release_seconds = idle_release_seconds(self.config)
         self._arm_idle_timer()
         self._save_stt_selection(engine, model)
         self.tray.set_model(engine, model)
@@ -2067,12 +1884,6 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "with --set-model, the newly selected one",
     )
     parser.add_argument(
-        "--migrate-engine",
-        action="store_true",
-        help="Offer again to move from Parakeet on the CPU "
-        "to Parakeet on the GPU, and exit",
-    )
-    parser.add_argument(
         "--doctor",
         action="store_true",
         help="Report whether GPU transcription works, and why not; exits 1 "
@@ -2089,8 +1900,8 @@ def main() -> None:
     args = _build_argument_parser().parse_args()
     config = load_config(args.config)
     # Before any model loads: keep glibc from moving large buffers into the
-    # heap, where freed model memory gets stuck (MCC-206, MCC-211: Parakeet
-    # uses ~30% less RAM). An exported MALLOC_MMAP_THRESHOLD_ wins.
+    # heap, where freed memory gets stuck (MCC-206, MCC-211). An exported
+    # MALLOC_MMAP_THRESHOLD_ wins.
     from verbal_code.memstats import pin_mmap_threshold
     from verbal_code.retired import replace_engine
 
@@ -2104,12 +1915,6 @@ def main() -> None:
 
         replace_engine(config)  # report on what the app would run
         sys.exit(run_doctor(config))
-    if args.migrate_engine:
-        # Before validate_config: the current engine may be what is broken.
-        from verbal_code.engine_move import offer
-
-        sys.exit(offer(config, resolve_config_path(args.config), update=False,
-                       interactive=sys.stdin.isatty()))
     if args.list_devices:
         _run_list_devices()
         sys.exit(0)

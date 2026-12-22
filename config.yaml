@@ -6,29 +6,10 @@ hotkey:
   mode: "hold"
 
 stt:
-  # Three recommended presets (switch any time from the tray's Model menu,
-  # where every model is marked (GPU) or (CPU); the tray saves your choice
-  # back to this file):
-  #
-  #   GPU (installer default with a Vulkan GPU): Parakeet in VRAM (~0.7 GB);
-  #   the app uses ~180 MB of RAM. Text arrives on hotkey release.
-  #     engine: "transcribe_cpp"  transcribe_cpp.model: "parakeet-tdt-0.6b-v2"
-  #
-  #   Push-to-talk on the CPU (default without a GPU): text arrives in one
-  #   batch on hotkey release. Parakeet runs on the CPU only (~1.4 GB RAM).
-  #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
-  #     streaming_enabled: false
-  #
-  #   Live typing on the GPU: words appear while you speak.
-  #     engine: "transcribe_cpp"
-  #     streaming_enabled: true
-  #
-  # Engines: "transcribe_cpp" (Parakeet on a Vulkan GPU) and "parakeet"
-  # (the same model on the CPU). The installer writes its
-  # choice here. With no engine set, the app uses "transcribe_cpp" when the
-  # install recorded a Vulkan GPU, else "parakeet".
-  engine: "parakeet"
-  # Inference threads on the CPU. Unset = one per
+  # The engine: Parakeet through transcribe.cpp, on any GPU with a Vulkan
+  # driver, or on the CPU without one. English.
+  engine: "transcribe_cpp"
+  # Inference threads when the model runs on the CPU. Unset = one per
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
   # SMT/hyper-threads add contention rather than speed.
   # cpu_threads: 6
@@ -36,42 +17,24 @@ stt:
   # dictation (null or 0 = never). The next hotkey press reloads it while
   # you speak, and recording starts at once, so no audio is lost; the first
   # dictation after a release waits only for whatever is left of the
-  # reload. Measured on a Ryzen 5 5600G + RX 9060 XT, reload to first text:
-  #   transcribe_cpp  0.35 s (0.58 s with the model file cold); the release
-  #                   ends its worker process, so the idle app holds no VRAM
-  #   Parakeet        1.5 s (frees ~1.1 GB of RAM)
-  # "auto" (the default): 60 for transcribe_cpp, never for the others.
-  # A number, null or 0 here always wins. 600 (10 minutes) suits the other
-  # engines if you dictate in bursts.
+  # reload: 0.35 s on a Ryzen 5 5600G + RX 9060 XT (0.58 s with the model
+  # file cold). The idle app then holds no VRAM.
+  # "auto" (the default): 60.
   release_after_idle_seconds: "auto"
-  # Type while you speak. transcribe_cpp types word by word on the GPU, about
-  # a second behind you; it loads Parakeet Unified for this (another 731 MB
-  # download, NVIDIA Open Model License) instead of transcribe_cpp.model.
-  # The other engines can't, and type everything on release.
+  # Type while you speak: word by word, about a second behind you. It needs a
+  # GPU (without one, text is typed on release) and loads Parakeet Unified
+  # (another 731 MB download, NVIDIA Open Model License) instead of
+  # transcribe_cpp.model.
   # On Wayland this needs hotkey.mode: "toggle".
   # It transcribes for as long as you record.
   streaming_enabled: false
-  # onnxruntime memory options for Parakeet. Both on is the measured
-  # default: turning the arena off saves ~29% RAM but makes Parakeet ~15%
-  # slower on short dictations; mem_pattern off saves only ~9%.
-  onnx:
-    cpu_mem_arena: true
-    mem_pattern: true
-  # Parakeet: NVIDIA Parakeet TDT on onnxruntime (INT8). Very fast, highly
-  # accurate batch transcription with punctuation and capitalisation.
-  # Downloaded from Hugging Face by install.sh, or on first use (~660 MB).
-  parakeet:
-    # Or "nemo-parakeet-tdt-0.6b-v3" (multilingual, ~670 MB), or
-    # "nemo-parakeet-tdt_ctc-110m" (English, ~140 MB, for slower CPUs).
-    model: "nemo-parakeet-tdt-0.6b-v2"
-    # "int8" (fast) or "" for the full-precision model (larger, slower).
-    quantization: "int8"
   # transcribe_cpp: Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   # Vulkan. English, punctuated and capitalised. Measured on an RX 9060 XT:
   # 57 / 119 ms on 3.8 / 15 s clips, ~140 MB of RAM and ~710 MiB of VRAM in
   # use. The 730 MB file is downloaded and checked (size and SHA-256) into
   # ~/.cache/verbal-code/gguf/. Needs a Vulkan GPU driver (Mesa's RADV on
   # AMD).
+  # Without a GPU: 165 / 617 ms on a Ryzen 5 5600G and ~1.1 GB of RAM.
   transcribe_cpp:
     model: "parakeet-tdt-0.6b-v2"  # not used with streaming_enabled: true
     # CPU threads per transcription; the GPU does the work. 2 is as fast as
@@ -79,9 +42,10 @@ stt:
     n_threads: 2
     # auto: the Vulkan GPU. When it can't be used (no device, a failed load,
     # a failure mid-dictation) Verbal Code switches to the same Parakeet
-    # model file on the CPU, retries the dictation there,
-    # shows one notification with the reason, and tries the GPU again after
-    # later dictations. "cpu" uses the CPU model from the start.
+    # model file on the CPU, retries the dictation there, shows one
+    # notification with the reason, and tries the GPU again after
+    # later dictations. On a machine without a GPU it runs on the CPU from
+    # the start, as "cpu" does.
     device: "auto"
     # true: never fall back to the CPU. A GPU problem leaves no model loaded
     # and the tray in the error state with the reason; the next dictation
