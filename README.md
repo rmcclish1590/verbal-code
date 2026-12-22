@@ -669,6 +669,8 @@ injection:
   method: "auto"           # auto|xdotool|clipboard|ydotool
   delay_ms: 0              # delay between keystrokes, in ms PER CHARACTER
   clipboard_threshold: 100 # auto only: paste texts this long instead of typing
+  punctuation_commands: true # "period", "new line", "bullet point", ...
+  bullet_marker: "-"       # what "bullet point" types: "-", "•" or "*"
 ```
 
 `delay_ms` is the pause between each simulated keystroke, not a one-time delay —
@@ -682,12 +684,29 @@ always type; an explicit `method` disables the automatic switch entirely.
 
 `punctuation_commands` (default on) turns spoken commands into punctuation and
 formatting: "period" / "full stop", "comma", "question mark", "exclamation
-mark", "colon", "semicolon", "ellipsis", "new line", and "new paragraph".
+mark", "colon", "semicolon", "ellipsis", "new line", "new paragraph", and
+"bullet point".
 Sentence starts are capitalised automatically — "hello period how are you"
 becomes `Hello. How are you`. Engines that punctuate on their own often write
 marks around the command word as well (`code base, comma, run a test`); the
 command types its own single mark in their place, and a line break takes none
 (MCC-245). Set it to `false` to type such words literally.
+
+"bullet point" starts a new line with `bullet_marker` and a space (MCC-250).
+"here is the plan bullet point buy milk bullet point call Sam" types:
+
+```
+Here is the plan
+- Buy milk
+- Call Sam
+```
+
+Each item starts with a capital, and the period an engine writes at the end of
+an item is dropped; a question or exclamation mark stays, and so does a period
+you say. "new line" or "new paragraph" ends the list. At the very start of a
+dictation the marker is typed where the cursor is, without a line break.
+"bullet points" and "bullet" alone are ordinary words. Quote the marker in the
+config file, because a bare `*` or `-` means something else in YAML.
 
 ### Voice Activity Detection
 

@@ -195,6 +195,21 @@ def validate_config(config: dict) -> None:
         logger.error("hotkey.mode must be 'hold' or 'toggle', got %r", mode)
         sys.exit(1)
     _assert_address_config(config)
+    _assert_injection_options(config)
+
+
+def _assert_injection_options(config: dict) -> None:
+    """Exit when an ``injection`` option isn't one of its allowed values."""
+    from verbal_code.injector import BULLET_MARKERS
+
+    section = config.get("injection") or {}
+    for key, allowed in (("bullet_marker", BULLET_MARKERS),):
+        if key in section and section[key] not in allowed:
+            logger.error(
+                "injection.%s must be one of %s, got %r",
+                key, ", ".join(f'"{value}"' for value in allowed), section[key],
+            )
+            sys.exit(1)
 
 
 _ONNX_BOOL_KEYS = ("cpu_mem_arena", "mem_pattern")
@@ -736,7 +751,11 @@ class VerbalCode:
             DictionaryCorrector,
         )
         from verbal_code.hotkeys import create_hotkey_listener
-        from verbal_code.injector import TextProcessor, create_injector
+        from verbal_code.injector import (
+            DEFAULT_BULLET_MARKER,
+            TextProcessor,
+            create_injector,
+        )
         from verbal_code.transcriber import create_transcriber, current_selection
         from verbal_code.tray import SystemTray, TrayState
 
@@ -787,7 +806,10 @@ class VerbalCode:
         self.text_processor = TextProcessor(
             punctuation_commands=config.get("injection", {}).get(
                 "punctuation_commands", True
-            )
+            ),
+            bullet_marker=config.get("injection", {}).get(
+                "bullet_marker", DEFAULT_BULLET_MARKER
+            ),
         )
 
         # Corrects known-mangled proper nouns/jargon/acronyms before

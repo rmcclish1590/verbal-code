@@ -12,6 +12,15 @@ below as MCC-NN).
 
 ### Added
 
+- Say "bullet point" to start a bulleted line
+  ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
+  plan bullet point buy milk bullet point call Sam" types the plan and two
+  `- ` lines, each starting with a capital. Marks the engine writes around the
+  command are dropped, and so is the period it adds at the end of an item.
+  "new line" or "new paragraph" ends the list. The new setting
+  `injection.bullet_marker` takes `"-"` (default), `"•"` or `"*"`, and
+  `injection.punctuation_commands: false` turns the command off with the
+  others.
 - A "last words" test set and score for cut-off dictation endings
   ([MCC-246](https://linear.app/mcclish-products/issue/MCC-246)).
   `scripts/last_words.py` cuts the personal set's recordings the way a
