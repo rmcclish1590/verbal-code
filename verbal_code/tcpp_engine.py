@@ -110,7 +110,7 @@ def free_vram(device: Any) -> int | None:
 
 def check_vram(device: Any, need: int | None) -> None:
     """Raise NotEnoughVram when ``device`` has less than ``need`` bytes
-    free. An unknown figure lets the load go ahead, as for Whisper."""
+    free. An unknown figure lets the load go ahead."""
     if not need:
         return
     free = free_vram(device)

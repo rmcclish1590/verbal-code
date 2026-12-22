@@ -23,7 +23,7 @@ def xdg_config(tmp_path, monkeypatch):
     cfg_path = cfg_dir / "config.yaml"
     cfg_path.write_text(
         "hotkey:\n  modifiers: [super, alt]\n  key: space\n"
-        "stt:\n  engine: whisper\n  whisper:\n    model: distil-small.en\n"
+        "stt:\n  engine: parakeet\n  parakeet:\n    model: nemo-parakeet-tdt-0.6b-v3\n"
     )
     return str(cfg_path)
 
@@ -101,12 +101,13 @@ class TestPersistenceRoundtrip:
 
         # The tray's quick-switch writes to the config file...
         app = _make_app(xdg_config, load_config(None))
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         # ...and a fresh start resolves the same model.
         assert resolve_config_path(None) == xdg_config
         restarted_config = load_config(None)
-        assert current_selection(restarted_config) == ("whisper", "small.en")
+        assert current_selection(restarted_config) == (
+            "parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
     def test_switch_preserves_unrelated_settings(self, xdg_config, monkeypatch):
         import verbal_code.transcriber as transcriber_module
@@ -116,7 +117,7 @@ class TestPersistenceRoundtrip:
         )
 
         app = _make_app(xdg_config, load_config(None))
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         config = load_config(None)
         assert config["hotkey"]["key"] == "space"
@@ -133,11 +134,11 @@ class TestPersistenceRoundtrip:
         )
 
         app = _make_app(cfg_path, {})
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         assert current_selection(load_config(None)) == (
-            "whisper",
-            "small.en",
+            "parakeet",
+            "nemo-parakeet-tdt-0.6b-v3",
         )
 
 

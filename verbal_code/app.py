@@ -42,15 +42,10 @@ DEFAULT_HOTKEY_KEY = "space"
 
 _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 
-# Engines create_transcriber() can actually build; anything else would
-# silently fall through to the whisper branch there.
-_KNOWN_STT_ENGINES = (
-    "whisper", "parakeet", "transcribe_cpp",
-)
+_KNOWN_STT_ENGINES = ("parakeet", "transcribe_cpp")
 
 # engine -> (importable module, pip package to suggest when it's missing)
 _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
-    "whisper": ("faster_whisper", "faster-whisper"),
     "parakeet": ("onnx_asr", "onnx-asr[cpu,hub]"),
     # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
     "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
@@ -187,7 +182,6 @@ def validate_config(config: dict) -> None:
         sys.exit(1)
     _assert_stt_engine_available(engine)
     _assert_numeric_values(config)
-    _assert_whisper_device(config)
     _assert_tcpp_device(config)
     _assert_onnx_options(config)
     _assert_sample_rate_supported(engine, config)
@@ -267,7 +261,7 @@ def _assert_address_config(config: dict) -> None:
 
 # (section path, key, expected type, min, max) — bounds are inclusive. Values
 # outside these ranges either crash the subsystems or exhaust resources
-# (e.g. a huge chunk_size or beam_size).
+# (e.g. a huge chunk_size).
 _BoundSpec = tuple[tuple[str, ...], str, "type | tuple", float, float]
 _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("audio",), "sample_rate", int, 8000, 192000),
@@ -279,9 +273,6 @@ _NUMERIC_CONFIG_BOUNDS: list[_BoundSpec] = [
     (("stt",), "cpu_threads", int, 1, 256),
     # null or 0 = never release (MCC-208).
     (("stt",), "release_after_idle_seconds", (int, float), 0, 7 * 86400),
-    (("stt", "whisper"), "beam_size", int, 1, 20),
-    (("stt", "whisper"), "batch_size", int, 1, 64),
-    (("stt", "whisper"), "device_index", int, 0, 63),
     # Session threads with the model on the GPU (MCC-231): 2 matches the
     # library default's latency for a third of the CPU time.
     (("stt", "transcribe_cpp"), "n_threads", int, 1, 64),
@@ -366,49 +357,9 @@ def _assert_tcpp_device(config: dict) -> None:
         sys.exit(1)
 
 
-def _assert_whisper_device(config: dict) -> None:
-    """Exit on a ``stt.whisper.device`` / ``compute_type`` CTranslate2
-    doesn't know. ``cuda`` means an NVIDIA GPU (MCC-197, MCC-257)."""
-    from verbal_code.transcriber import WHISPER_COMPUTE_TYPES, WHISPER_DEVICES
-
-    whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
-    for key, allowed in (("device", WHISPER_DEVICES),
-                         ("compute_type", WHISPER_COMPUTE_TYPES)):
-        if key in whisper_cfg and whisper_cfg[key] not in allowed:
-            logger.error(
-                "stt.whisper.%s must be one of %s, got %r%s",
-                key,
-                ", ".join(f"'{v}'" for v in allowed),
-                whisper_cfg[key],
-                " ('cuda' is an NVIDIA GPU)" if key == "device" else "",
-            )
-            sys.exit(1)
-    if "gpu_required" in whisper_cfg:
-        required = whisper_cfg["gpu_required"]
-        if not isinstance(required, bool):
-            logger.error("stt.whisper.gpu_required must be true or false, got %r",
-                         required)
-            sys.exit(1)
-        if required and whisper_cfg.get("device") == "cpu":
-            logger.error("stt.whisper.gpu_required is true but stt.whisper.device "
-                         "is 'cpu'; use 'auto' or 'cuda'")
-            sys.exit(1)
-
-
 def _assert_sample_rate_supported(engine: str, config: dict) -> None:
-    """Exit if the configured capture rate cannot work with the STT engine.
-
-    faster-whisper interprets raw numpy input as 16 kHz and does not resample,
-    so any other capture rate produces silently garbled transcriptions.
-    """
+    """Exit if the configured capture rate cannot work with the STT engine."""
     sample_rate = config.get("audio", {}).get("sample_rate", 16000)
-    if engine == "whisper" and sample_rate != 16000:
-        logger.error(
-            "audio.sample_rate is %d, but the whisper engine requires 16000. "
-            "Set audio.sample_rate: 16000 (or switch to the parakeet engine).",
-            sample_rate,
-        )
-        sys.exit(1)
     if engine == "transcribe_cpp" and sample_rate != 16000:
         logger.error(
             "audio.sample_rate is %d, but the transcribe_cpp engine requires "
@@ -525,25 +476,25 @@ def setup_logging(config: dict) -> None:
     logging.getLogger().addHandler(handler)
 
 
+#: The engine that can use a GPU, through Vulkan (MCC-231).
+_GPU_ENGINE = "transcribe_cpp"
+
+
 def _gpu_engines(config: dict) -> frozenset[str]:
     """Engines whose models run on the GPU here, for the tray's "(GPU)" /
-    "(CPU)" labels: each GPU-capable engine (``gpu.GPU_CAPABLE_ENGINES``)
-    whose ``device`` setting allows the GPU, when this machine has the GPU it
-    needs: a Vulkan one, or for Whisper an NVIDIA one. A label only (MCC-197,
-    MCC-210); imports no GPU library."""
-    from verbal_code import gpu, vulkan
+    "(CPU)" labels: transcribe_cpp, unless its ``device`` is ``cpu``, when
+    this machine has a Vulkan GPU. A label only (MCC-210); imports no GPU
+    library."""
+    from verbal_code import vulkan
 
-    stt = config.get("stt") or {}
+    section = (config.get("stt") or {}).get(_GPU_ENGINE) or {}
     # The installer recorded a Vulkan GPU (MCC-232); an install that
     # predates that counts any hardware Vulkan driver.
-    available = {"vulkan": vulkan.stamp_device() is not None
-                 or gpu.vulkan_driver_present(),
-                 "cuda": gpu.detect().recommended_backend == "cuda"}
-    return frozenset(
-        engine for engine in gpu.GPU_CAPABLE_ENGINES
-        if available[gpu.GPU_RUNTIME[engine]]
-        and (stt.get(engine) or {}).get("device", "auto") != "cpu"
-    )
+    available = (vulkan.stamp_device() is not None
+                 or vulkan.driver_present())
+    if available and section.get("device", "auto") != "cpu":
+        return frozenset({_GPU_ENGINE})
+    return frozenset()
 
 
 # Written the first time the tray suggests a GPU engine, so the hint shows
@@ -563,11 +514,10 @@ def suggest_gpu_engine(
     """One tray notification per install when a CPU-only engine is selected
     on a machine whose GPU an engine could use. Never changes the config.
     Returns True when it notified."""
-    from verbal_code import gpu
     from verbal_code.transcriber import current_selection
 
     engine, _ = current_selection(config)
-    if engine in gpu.GPU_CAPABLE_ENGINES or not gpu_engines:
+    if engine == _GPU_ENGINE or not gpu_engines:
         return False
     if os.path.exists(marker_path):
         return False
@@ -601,7 +551,7 @@ def _unload_quietly(
     except Exception as exc:  # noqa: BLE001 — best-effort memory release
         logger.warning("Could not unload transcriber: %s", exc)
     # Freed model memory stays in the allocator, so RSS sits near its peak
-    # until it is handed back (MCC-208; ~810 MB for large-v3-turbo int8).
+    # until it is handed back (MCC-208).
     trim_heap()
     if selection is not None:
         log_memory(event, selection, transcriber)
@@ -613,23 +563,15 @@ _UNLOAD_FIRST_ENGINES = frozenset({"transcribe_cpp"})
 
 def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
     """Whether ``engine``/``model`` (selected in ``config``) can load while
-    the current model stays loaded (MCC-209): free VRAM for a GPU model,
-    ``MemAvailable`` for the host side. Unknown figures count as fitting,
-    which keeps today's load-then-swap order. Returns (fits, why not)."""
-    from verbal_code import gpu, memstats
+    the current model stays loaded (MCC-209), by ``MemAvailable``. The GPU
+    engine always unloads first (``_UNLOAD_FIRST_ENGINES``), so VRAM doesn't
+    count. Unknown figures count as fitting, which keeps the load-then-swap
+    order. Returns (fits, why not)."""
+    from verbal_code import memstats
     from verbal_code.transcriber import model_footprint
 
-    on_gpu = engine in _gpu_engines(config)
-    host_need, vram_need = model_footprint(engine, model, on_gpu)
+    host_need, _ = model_footprint(engine, model, engine in _gpu_engines(config))
     mib = 1024 * 1024
-    if on_gpu and vram_need:
-        index = ((config.get("stt") or {}).get(engine) or {}).get("device_index", 0)
-        device = next((d for d in gpu.detect().devices
-                       if d.index == index and d.supported), None)
-        free = device.vram_free if device is not None else None
-        if free is not None and free < vram_need:
-            return False, (f"{free // mib} MiB of VRAM free, "
-                           f"~{vram_need // mib} MiB needed")
     available = memstats.mem_available()
     if available is not None and available < host_need:
         return False, (f"{available // mib} MiB of RAM available, "
@@ -638,10 +580,9 @@ def switch_fits(config: dict, engine: str, model: str) -> tuple[bool, str]:
 
 
 def device_label(transcriber: object) -> str:
-    """"GPU" or "CPU": where the loaded model runs. Whisper (MCC-197) and
-    transcribe_cpp (MCC-231) report a device; the other engines are
-    CPU-only."""
-    on_gpu = getattr(transcriber, "device", None) in ("cuda", "vulkan")
+    """"GPU" or "CPU": where the loaded model runs. transcribe_cpp
+    (MCC-231) reports a device; the parakeet engine is CPU-only."""
+    on_gpu = getattr(transcriber, "device", None) == "vulkan"
     return "GPU" if on_gpu else "CPU"
 
 
@@ -654,8 +595,8 @@ def log_memory(event: str, selection: tuple[str, str], transcriber: object) -> N
 
     engine, model = selection
     device = getattr(transcriber, "device", None)
-    if device not in ("cuda", "vulkan", "cpu"):
-        device = "cpu"  # Whisper and transcribe_cpp report a device
+    if device != "vulkan":
+        device = "cpu"  # only transcribe_cpp reports a device
     logger.info(
         "Memory %s: engine=%s model=%s device=%s daemon %s | %s",
         event, engine, model, device, memstats.snapshot().describe(),
@@ -889,7 +830,7 @@ class VerbalCode:
         # Typing isn't possible until the release (this dictation).
         self._live_blocked = False
         # Live injection needs stream text the engine will never revise;
-        # engines with revisable partials (Whisper) keep streaming log-only
+        # engines with revisable partials would keep streaming log-only
         # and rely on batch transcription at release.
         self._live_injection: bool = (
             self._streaming_enabled and self.transcriber.supports_live_streaming
@@ -1300,7 +1241,7 @@ class VerbalCode:
         self.transcriber.reset()
         self.capture.start()
         # Streaming only runs when its text can be injected live. For
-        # engines with revisable partials (Whisper) it would re-transcribe
+        # engines with revisable partials it would re-transcribe
         # the whole session every interval — O(n²) CPU — to produce
         # nothing but debug logs, so the batch pass on release covers
         # them instead (MCC-42).
@@ -1800,17 +1741,15 @@ class VerbalCode:
         self.tray.set_device(device_label(self.transcriber))
 
     def _report_gpu_fallback(self) -> None:
-        """One tray notification, with the cause, each time Whisper moves
-        off a GPU it should have been able to use: under ``device: auto``
-        too (MCC-206), and when the GPU is an AMD one Whisper can't use
-        (MCC-257). A machine without a GPU never notifies; the log has the
+        """One tray notification, with the cause, each time the model moves
+        off a GPU it should have been able to use (MCC-206). The log has the
         details every time."""
         transcriber = self.transcriber
         if not getattr(transcriber, "fallback_notify", False):
             return
         transcriber.fallback_notify = False  # type: ignore[attr-defined]
         reason = getattr(transcriber, "fallback_reason", None) or "unknown cause"
-        name = getattr(transcriber, "display_name", "Whisper")
+        name = getattr(transcriber, "display_name", "Parakeet")
         self.tray.notify(
             APP_NAME,
             f"{name} is running on the CPU: {reason} (run verbal-code --doctor)",
@@ -1861,7 +1800,7 @@ class VerbalCode:
             self._refresh_device()
             log_memory("after GPU retry", current_selection(self.config),
                        transcriber)
-            name = getattr(transcriber, "display_name", "Whisper")
+            name = getattr(transcriber, "display_name", "Parakeet")
             self.tray.notify(APP_NAME, f"{name} is back on the GPU")
         except Exception as exc:  # noqa: BLE001 — a retry must never break the app
             logger.warning("GPU retry failed: %s", exc)
@@ -2130,7 +2069,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--migrate-engine",
         action="store_true",
-        help="Offer again to move from Whisper or Parakeet on the CPU "
+        help="Offer again to move from Parakeet on the CPU "
         "to Parakeet on the GPU, and exit",
     )
     parser.add_argument(
@@ -2163,6 +2102,7 @@ def main() -> None:
         # when the config or the engine is what is broken.
         from verbal_code.doctor import run_doctor
 
+        replace_engine(config)  # report on what the app would run
         sys.exit(run_doctor(config))
     if args.migrate_engine:
         # Before validate_config: the current engine may be what is broken.

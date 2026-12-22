@@ -23,12 +23,12 @@ stt:
   #     engine: "transcribe_cpp"
   #     streaming_enabled: true
   #
-  # Engines: "parakeet", "whisper", "transcribe_cpp" (Parakeet on a
-  # Vulkan GPU). The installer writes its
+  # Engines: "transcribe_cpp" (Parakeet on a Vulkan GPU) and "parakeet"
+  # (the same model on the CPU). The installer writes its
   # choice here. With no engine set, the app uses "transcribe_cpp" when the
   # install recorded a Vulkan GPU, else "parakeet".
   engine: "parakeet"
-  # Inference threads for parakeet and whisper. Unset = one per
+  # Inference threads on the CPU. Unset = one per
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
   # SMT/hyper-threads add contention rather than speed.
   # cpu_threads: 6
@@ -51,39 +51,6 @@ stt:
   # On Wayland this needs hotkey.mode: "toggle".
   # It transcribes for as long as you record.
   streaming_enabled: false
-  whisper:
-    # English-only distil model: near-small accuracy at a lower CPU cost.
-    # Other good picks: "small.en" (more accurate, slower), "base.en" (faster).
-    model: "distil-small.en"
-    # auto: an NVIDIA GPU when there is a usable one, else CPU. "cuda" insists
-    # on it; "cpu" never touches it. Whisper can't use an AMD GPU: there it
-    # runs on the CPU and says so once per start ("cpu" silences that), and
-    # the transcribe_cpp engine is the one that uses the GPU. Any GPU problem
-    # falls back to CPU, logs why and shows one tray notification naming the
-    # cause; the tray's status line always says "on GPU" or "on CPU". When
-    # the cause was too little free VRAM (another app such as Ollama holds
-    # it), Whisper tries the GPU again
-    # after each dictation. `verbal-code --doctor` explains any fallback.
-    device: "auto"
-    # true: never fall back to the CPU. A GPU problem leaves no model loaded,
-    # puts the tray in the error state with the reason, and the next
-    # dictation tries the GPU again. Needs device "auto" or "cuda".
-    gpu_required: false
-    # auto: float16 on GPU (fast), int8 on CPU. An explicit value (int8,
-    # int8_float16, float16, float32, ...) is always used as given; int8 on a
-    # GPU works but is slower than float16.
-    compute_type: "auto"
-    # Which GPU, when there are several (0 = the first CTranslate2 sees).
-    device_index: 0
-    language: "en"
-    # 2 is ~2x faster than 5 on CPU with negligible accuracy loss on short
-    # dictations; raise to 5 if you notice misrecognitions on long sentences.
-    beam_size: 2
-    # Parallel-decode batch size for BatchedInferencePipeline.
-    batch_size: 8
-    # Optional vocabulary hint to bias spelling of names/jargon, e.g.
-    # "Kaeden, numpy, ctranslate2, async, kwargs".
-    initial_prompt: ""
   # onnxruntime memory options for Parakeet. Both on is the measured
   # default: turning the arena off saves ~29% RAM but makes Parakeet ~15%
   # slower on short dictations; mem_pattern off saves only ~9%.

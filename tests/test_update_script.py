@@ -23,8 +23,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Where CTranslate2 keeps its library, under site-packages.
-CT2_LIB = "ctranslate2.libs/libctranslate2-x.so"
 
 FAKE_PYTHON = r"""#!/usr/bin/env bash
 venv="$(cd "$(dirname "$0")/.." && pwd)"
@@ -61,13 +59,6 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
                     "into account all the packages that are installed. This" \
                     "behaviour is the source of the following dependency conflicts." >&2
                 echo "$FAKE_RESOLVER_NOTE" >&2
-            fi
-            # PyPI's CTranslate2 put back over the ROCm build (MCC-257).
-            if [[ " $* " == *" --force-reinstall "* ]]; then
-                echo "force-reinstall ${*: -1}" >> "$FAKE_LOG"
-                [ "${FAKE_FAIL:-}" = ct2 ] && { echo "no network" >&2; exit 1; }
-                echo "pypi build" > "$venv/lib/python3.14/site-packages/$CT2_LIB"
-                exit 0
             fi
             [ "${FAKE_FAIL:-}" = deploy ] && exit 1
             exit 0 ;;
@@ -317,22 +308,14 @@ class Sandbox:
         self.stamp.write_text("version=0.0.9\ncommit=0ldc0de\ngpu_backend=rocm\n"
                               "ct2_wheel=ctranslate2-x.whl\nrocm_ld_path=1\n")
         self.launcher.write_text("export LD_LIBRARY_PATH=/opt/rocm/lib\n")
-        self.ct2_lib.parent.mkdir(parents=True)
-        self.ct2_lib.write_bytes(b"\x7fELF\x00libamdhip64.so.7\x00")
         for name in ("rocm-sdk/7.13.0/lib/librocblas.so", "wheels/ctranslate2-x.whl"):
             file = self.venv.parent / name
             file.parent.mkdir(parents=True)
             file.write_bytes(b"\x00" * 2_000_000)
 
-    @property
-    def ct2_lib(self) -> Path:
-        return self.venv / "lib/python3.14/site-packages" / CT2_LIB
-
     def rocm_left(self) -> list[str]:
         """What is still there of the ROCm path."""
         left = [n for n in ("rocm-sdk", "wheels") if (self.venv.parent / n).exists()]
-        if b"libamdhip64" in self.ct2_lib.read_bytes():
-            left.append("ct2")
         if "LD_LIBRARY_PATH" in self.launcher.read_text():
             left.append("launcher")
         stamp = self.stamp.read_text()
@@ -374,7 +357,6 @@ class Sandbox:
             "OS_RELEASE": str(self.os_release),
             "PATH": f"{self.fakebin}:{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
-            "CT2_LIB": CT2_LIB,
             "FAKE_REAL_PYTHON": sys.executable,
             "FAKE_REAL_PYTHON3": REAL_PYTHON3,
             # create_venv must use the fake, never the real /usr/bin/python3.
@@ -708,18 +690,6 @@ def test_update_removes_the_rocm_path_once(sandbox):
     again = sandbox.run()
     assert again.returncode == 0, _output(again)
     assert "ROCm" not in _output(again)
-    assert len([c for c in sandbox.calls() if c.startswith("force-reinstall")]) == 1
-
-
-def test_failed_ct2_replacement_rolls_back_and_deletes_nothing(sandbox):
-    sandbox.install_rocm()
-    before = (sandbox.user_data(), sandbox.stamp.read_text(), sandbox.rocm_left())
-    result = sandbox.run(FAKE_FAIL="ct2")
-    out = _output(result)
-    assert result.returncode != 0
-    assert "Could not replace the ROCm build" in out and "rolling back" in out
-    assert (sandbox.user_data(), sandbox.stamp.read_text(),
-            sandbox.rocm_left()) == before
 
 
 def test_dry_run_names_what_it_would_delete(sandbox):
@@ -728,16 +698,6 @@ def test_dry_run_names_what_it_would_delete(sandbox):
     out = _output(sandbox.run("--dry-run"))
     assert "ROCm files no longer used, to delete: 4 MB" in out
     assert sandbox.rocm_left() == left
-
-
-def test_a_rebuilt_venv_needs_no_ct2_replacement(sandbox):
-    """MCC-217: the new venv gets PyPI's build; the files go all the same."""
-    sandbox.install_rocm()
-    sandbox.make_stale(built="3.1.5", dangling=True)
-    result = sandbox.run()
-    assert result.returncode == 0, _output(result)
-    assert not [c for c in sandbox.calls() if c.startswith("force-reinstall")]
-    assert not (sandbox.venv.parent / "rocm-sdk").exists()
 
 
 def test_reinstalling_removes_the_rocm_path_too(sandbox):
@@ -760,8 +720,8 @@ MINT_CONFLICT = ("proto-plus 1.27.1 has requirement protobuf<7.0.0,>=3.19.0, but
                  "have protobuf 7.37.1.")
 MINT_RESOLVER_LINE = ("proto-plus 1.27.1 requires protobuf<7.0.0,>=3.19.0, but you "
                       "have protobuf 7.37.1 which is incompatible.")
-OWN_CONFLICT = ("faster-whisper 1.2.1 has requirement ctranslate2<5,>=4.0, but "
-                "you have ctranslate2 5.0.0.")
+OWN_CONFLICT = ("ruamel.yaml 0.18.1 has requirement ruamel.yaml.clib>=0.2.7, but "
+                "you have ruamel.yaml.clib 0.1.0.")
 
 
 def test_unrelated_system_conflict_passes_with_one_note(sandbox):
@@ -783,8 +743,8 @@ def test_own_dependency_conflict_fails_and_rolls_back(sandbox):
                          FAKE_PIP_CHECK_AFTER_DEPLOY=f"{MINT_CONFLICT}\n{OWN_CONFLICT}")
     out = result.stdout + result.stderr
     assert result.returncode != 0
-    assert ("Verbal Code's dependencies conflict: faster-whisper 1.2.1 has "
-            "requirement ctranslate2<5,>=4.0") in out
+    assert ("Verbal Code's dependencies conflict: ruamel.yaml 0.18.1 has "
+            "requirement ruamel.yaml.clib>=0.2.7") in out
     assert "proto-plus" not in out.split("dependencies conflict:", 1)[1].splitlines()[0]
     assert "Rolled back" in out or "rolled back" in out
     assert sandbox.launcher.read_text() == old_launcher

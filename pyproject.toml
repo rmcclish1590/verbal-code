@@ -8,9 +8,6 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "PyYAML>=6.0,<7",
-    # Whisper. Brings its own ctranslate2, which runs on the CPU and on
-    # NVIDIA GPUs.
-    "faster-whisper>=1.0.0,<2",
     # Parakeet TDT (INT8, batch) via onnxruntime; "hub" pulls models from
     # Hugging Face on first use.
     "onnx-asr[cpu,hub]>=0.12,<0.13",

@@ -15,7 +15,6 @@ from typing import TextIO
 from verbal_code import (
     __version__,
     gguf_models,
-    gpu,
     memstats,
     vulkan,
     vulkan_workarounds,
@@ -29,42 +28,11 @@ MEMORY_ENV_VARS = (
 )
 
 
-def effective_whisper_device(
-    device: str, compute_type: str, nvidia_ok: bool
-) -> tuple[str, str]:
-    """The (device, compute_type) Whisper runs with for a config's
-    ``stt.whisper.device`` / ``compute_type``, with or without a usable
-    NVIDIA GPU.
-    ``auto`` compute picks float16 on GPU, int8 on CPU; an explicit compute
-    type is always respected."""
-    on_gpu = device != "cpu" and nvidia_ok
-    resolved = "cuda" if on_gpu else "cpu"
-    if compute_type in ("auto", "", None):
-        compute_type = "float16" if on_gpu else "int8"
-    return resolved, compute_type
-
-
 @dataclass
 class Verdict:
     gpu_ok: bool
     text: str
     exit_code: int
-
-
-def whisper_verdict(whisper_cfg: dict, report: gpu.GpuReport) -> Verdict:
-    """The final line for Whisper: on an NVIDIA GPU when it can use one,
-    else on the CPU, which is a problem only when the config insists on
-    the GPU (``device: cuda`` or ``gpu_required``)."""
-    device = whisper_cfg.get("device", "auto")
-    if device == "cpu":
-        return Verdict(False, "CPU (stt.whisper.device is cpu)", 0)
-    if report.recommended_backend == "cuda":
-        return Verdict(True, "GPU OK", 0)
-    reason = report.runtime_detail
-    if device == "cuda" or whisper_cfg.get("gpu_required"):
-        return Verdict(False, f"CPU (GPU problem: {reason}; Whisper needs an "
-                       "NVIDIA GPU, see README → GPU acceleration)", 1)
-    return Verdict(False, f"CPU ({reason}; Whisper needs one to use the GPU)", 0)
 
 
 def vulkan_verdict(report: vulkan.VulkanReport, missing: list[str]) -> Verdict:
@@ -88,7 +56,7 @@ def vulkan_verdict(report: vulkan.VulkanReport, missing: list[str]) -> Verdict:
 
 def _stamp_value(key: str) -> str | None:
     try:
-        with open(gpu.STAMP_FILE) as f:
+        with open(vulkan.STAMP_FILE) as f:
             for line in f:
                 if line.startswith(f"{key}="):
                     return line.partition("=")[2].strip()
@@ -100,7 +68,6 @@ def _stamp_value(key: str) -> str | None:
 def run_doctor(
     config: dict,
     out: TextIO | None = None,
-    report: gpu.GpuReport | None = None,
     env: dict[str, str] | None = None,
     find_app: Callable[[], list[int]] = memstats.find_app_pids,
     measure: Callable[[int], memstats.MemorySnapshot] = memstats.snapshot,
@@ -109,11 +76,9 @@ def run_doctor(
     vulkan_run: vulkan.Runner | None = None,
     workarounds: list | None = None,
 ) -> int:
-    """Print the report and return the exit code (R9.5). ``report`` is what
-    Whisper can use (:func:`gpu.detect`)."""
+    """Print the report and return the exit code (R9.5)."""
     out = out or sys.stdout
     env = dict(os.environ) if env is None else env
-    report = report or gpu.detect()
 
     def line(label: str, value: object) -> None:
         print(f"  {label:<26}{value}", file=out)
@@ -127,32 +92,19 @@ def run_doctor(
     _print_vulkan(line, out, vulkan_report, vulkan_run, env, workarounds)
     _print_gguf_models(line, out)
     _print_app_memory(line, out, find_app, measure,
-                      show_vram=bool(vulkan_report.devices or report.devices),
+                      show_vram=bool(vulkan_report.devices),
                       find_workers=find_workers)
 
     print("\nEnvironment", file=out)
     for name, default in MEMORY_ENV_VARS:
         line(name, env.get(name, f"({default})"))
 
-    whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
-    device = whisper_cfg.get("device", "auto")
-    compute = whisper_cfg.get("compute_type", "auto")
-    eff_device, eff_compute = effective_whisper_device(
-        device, compute, report.recommended_backend == "cuda")
     engine, model = current_selection(config)
     print("\nSpeech engine", file=out)
     line("Selected", f"{engine} ({model})")
-    print("\nWhisper", file=out)
-    line("Configured", f"device={device} compute_type={compute}"
-         + ("" if engine == "whisper" else f" (not in use: the engine is "
-            f"{engine})"))
-    line("Effective", f"device={eff_device} compute_type={eff_compute}")
-
     missing = vulkan.missing_packages(vulkan_run)
     if engine == "transcribe_cpp":
         result = vulkan_verdict(vulkan_report, missing)
-    elif engine == "whisper":
-        result = whisper_verdict(whisper_cfg, report)
     else:
         result = Verdict(False, f"CPU (the {engine} engine runs on the CPU only)", 0)
     print(f"\nVerdict: {result.text}", file=out)

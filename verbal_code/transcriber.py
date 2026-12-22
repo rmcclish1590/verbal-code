@@ -1,4 +1,3 @@
-import contextlib
 import gc
 import glob
 import logging
@@ -14,7 +13,6 @@ import numpy as np
 logger = logging.getLogger("verbal_code")
 
 _DEFAULT_SAMPLE_RATE = 16000
-_STREAM_INTERVAL_SECONDS = 1.5
 # Parakeet's FastConformer attention is tuned for segments up to ~25-30s;
 # longer recordings are cut at quiet points into windows of at most this.
 _PARAKEET_CHUNK_SECONDS = 25
@@ -63,8 +61,6 @@ def parakeet_files(quantization: str | None) -> list[str]:
     models = [f"encoder-model{suffix}.onnx", f"decoder_joint-model{suffix}.onnx"]
     return ["config.json", "vocab.txt", *models, *(f"{m}?data" for m in models)]
 
-_PCM_MAX_AMPLITUDE = 32767
-_PCM_MIN_AMPLITUDE = -32768
 _SYSFS_CPU_ROOT = "/sys/devices/system/cpu"
 
 
@@ -96,8 +92,7 @@ class TranscriberBase(ABC):
 
     #: True when :meth:`transcribe_stream` yields only *final* text that the
     #: engine will never revise, making it safe to inject as it arrives.
-    #: Engines whose partials are revisable (Whisper re-decodes the whole
-    #: buffer each interval) must leave this False.
+    #: Engines whose partials are revisable must leave this False.
     supports_live_streaming: bool = False
 
     @abstractmethod
@@ -154,49 +149,7 @@ class TranscriberBase(ABC):
         self.unload_model()
 
 
-# CTranslate2 compute types that run on CPU. A GPU fallback keeps an
-# explicit one of these and otherwise uses int8.
-_CPU_COMPUTE_TYPES = frozenset({"int8", "int8_float32", "int16", "float32"})
-WHISPER_DEVICES = ("auto", "cpu", "cuda")
-WHISPER_COMPUTE_TYPES = (
-    "auto", "default", "int8", "int8_float32", "int8_float16", "int8_bfloat16",
-    "int16", "float16", "bfloat16", "float32",
-)
 _DOCTOR_HINT = "Run 'verbal-code --doctor' for details."
-
-
-# Approximate float16 weight size of each Whisper model in MiB (parameter
-# count x 2 bytes), plus what decoding needs on top: the CUDA context,
-# activations and the batched beams. Rough on purpose; the pre-check only
-# has to catch a GPU that is clearly full (MCC-198). int8 halves the
-# weights, float32 doubles them.
-#
-# The overhead is measured (MCC-207, RX 9060 XT, batch_size 8,
-# scripts/benchmark_cpu.py --device cuda). Peak process VRAM: distil-small.en
-# 1326 MiB, distil-large-v3.5 2675, large-v3-turbo 2845. The runtime context
-# alone is ~620 MiB (idle VRAM minus weights) and decoding adds 390-560 MiB,
-# so with the old 400 MiB allowance every estimate was 29-45% below the
-# measured peak. 1250 MiB puts all three at or up to 20% above it.
-_WHISPER_FP16_WEIGHTS_MIB: dict[str, int] = {
-    "base.en": 150,
-    "distil-small.en": 330,
-    "small.en": 490,
-    "distil-medium.en": 790,
-    "distil-large-v3.5": 1510,
-    "large-v3-turbo": 1620,
-}
-_WHISPER_WORKING_MIB = 1250
-_UNKNOWN_MODEL_FP16_MIB = 1620
-
-
-def whisper_vram_estimate(model: str, compute_type: str) -> int:
-    """Bytes of free VRAM a Whisper model should have to load and decode."""
-    weights = _WHISPER_FP16_WEIGHTS_MIB.get(model, _UNKNOWN_MODEL_FP16_MIB)
-    if compute_type.startswith("int8"):
-        weights //= 2
-    elif compute_type == "float32":
-        weights *= 2
-    return (weights + _WHISPER_WORKING_MIB) * 1024 * 1024
 
 
 # Peak host RAM a model needs while it loads and first runs, in MiB, beyond
@@ -228,30 +181,17 @@ def tcpp_vram_need(model: str) -> int:
     """Bytes of free VRAM a transcribe_cpp model needs before it loads:
     its measured peak plus a margin."""
     return (_TCPP_VRAM_PEAK_MIB.get(model, 1024) + _TCPP_VRAM_MARGIN_MIB) * 1024 * 1024
-# The CUDA runtime's own host allocation on the first GPU decode
-# (MCC-207: ~650 MiB) plus slack.
-_GPU_RUNTIME_HOST_MIB = 700
 
 
 def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
     """(peak host RAM, VRAM) in bytes a model needs to load and run
-    (MCC-209). Whisper on the GPU holds its weights in VRAM but still reads
-    them into RAM while loading; on the CPU its int8 copy is built from the
-    float16 file."""
+    (MCC-209)."""
     mib = 1024 * 1024
     if engine == "transcribe_cpp":
         if on_gpu:
             return (_TCPP_HOST_PEAK_MIB.get(model, 300) * mib,
                     tcpp_vram_need(model))
         return _TCPP_CPU_HOST_PEAK_MIB * mib, 0
-    if engine == "whisper":
-        weights = _WHISPER_FP16_WEIGHTS_MIB.get(model, _UNKNOWN_MODEL_FP16_MIB)
-        if on_gpu:
-            return ((weights + _GPU_RUNTIME_HOST_MIB) * mib,
-                    whisper_vram_estimate(model, "float16"))
-        # measured: distil-small.en int8 peaks at 564 MiB (430 over a bare
-        # process) from 330 MiB of float16 weights
-        return int(weights * 1.3) * mib, 0
     return _HOST_PEAK_MIB.get((engine, model), _UNKNOWN_HOST_PEAK_MIB) * mib, 0
 
 
@@ -270,16 +210,8 @@ def _size(nbytes: int) -> str:
     return f"{mb / 1000:.1f} GB"
 
 
-# CPU threads for Whisper's non-GPU work (VAD, feature extraction) when the
-# model runs on the GPU and stt.cpu_threads is unset (MCC-211). Measured on
-# a 6-core Ryzen 5 5600G with large-v3-turbo: 2 and 6 threads gave the same
-# latency (366/490 vs 364/485 ms) and PSS (1017 vs 1018 MiB), so the cap
-# only leaves the other cores free.
-WHISPER_GPU_CPU_THREADS = 2
-
-
 class _Fallback:
-    """Why Whisper is on CPU; ``warn`` when that's worth a WARNING and a
+    """Why the model is on the CPU; ``warn`` when that's worth a WARNING and a
     tray notification (a GPU that should have worked) rather than INFO (no
     GPU at all); ``retry`` when the cause can clear by itself (low free
     VRAM), so the GPU is tried again after later dictations (MCC-206)."""
@@ -291,502 +223,13 @@ class _Fallback:
 
 
 class GpuRequiredError(RuntimeError):
-    """``stt.whisper.gpu_required`` is on and the GPU can't be used: no CPU
+    """``stt.transcribe_cpp.gpu_required`` is on and the GPU can't be used: no CPU
     model is loaded, and the next load or dictation tries the GPU again."""
-
-
-def cuda_device_count() -> tuple[int, str]:
-    """(NVIDIA GPUs CTranslate2 can see, why none). Never raises: a broken
-    CTranslate2 reads as zero devices."""
-    try:
-        import ctranslate2
-
-        return ctranslate2.get_cuda_device_count(), ""
-    except Exception as exc:  # noqa: BLE001 — any failure means "no GPU"
-        return 0, f"{type(exc).__name__}: {_first_line(exc)}"
-
-
-def _no_gpu_reason(error: str) -> _Fallback:
-    """Why CTranslate2 sees no GPU. An AMD card is one Whisper can never use
-    (MCC-257), so that notifies and names the engine that can."""
-    from verbal_code import gpu
-
-    if gpu.amd_gpu_present() and gpu.detect().vendor == "none":
-        return _Fallback(gpu.AMD_WHISPER_REASON, warn=True)
-    return _Fallback(f"no usable GPU ({error})" if error else "no usable GPU")
 
 
 def _first_line(exc: BaseException) -> str:
     text = str(exc).strip()
     return text.splitlines()[0] if text else type(exc).__name__
-
-
-class WhisperTranscriber(TranscriberBase):
-    """faster-whisper backed transcriber for push-to-talk dictation.
-
-    Each dictation is transcribed in a single pass on release via
-    :class:`~faster_whisper.BatchedInferencePipeline`, which segments the audio
-    with Silero VAD and decodes the segments in parallel batches.  This is
-    several times faster than a plain sequential ``transcribe`` on multi-segment
-    audio and removes the need for a separate live-streaming pass.
-
-    GPU use (MCC-197): ``device`` ``auto`` runs on a GPU CTranslate2 can see
-    (NVIDIA only, MCC-257) and on CPU otherwise; ``cuda`` insists on the GPU
-    but still falls back so dictation keeps working. Any GPU failure — while
-    loading, warming up, or in the middle of a session — drops to CPU with
-    one log line saying why;
-    ``device``/``compute_type`` then report what is actually in use and
-    ``fallback_reason`` the cause. A fallback for low free VRAM is retried
-    (:meth:`retry_gpu`); any other cause stays on CPU for the session.
-    ``gpu_required`` turns every fallback into :class:`GpuRequiredError`
-    instead (MCC-206).
-    """
-
-    def __init__(
-        self,
-        model_size: str = "distil-small.en",
-        device: str = "auto",
-        compute_type: str = "auto",
-        language: str = "en",
-        beam_size: int = 2,
-        batch_size: int = 8,
-        initial_prompt: str = "",
-        sample_rate: int = _DEFAULT_SAMPLE_RATE,
-        cpu_threads: int | None = None,
-        device_index: int = 0,
-        gpu_required: bool = False,
-    ):
-        self.model_size = model_size
-        # What the config asked for; device/compute_type below are what runs.
-        self.requested_device = device
-        self.requested_compute_type = compute_type
-        self.device = device
-        self.compute_type = compute_type
-        self.device_index = device_index
-        # CTranslate2 defaults to 4 threads; one per physical core is faster
-        # on anything bigger (6 on a Ryzen 5 5600G).
-        self.cpu_threads = cpu_threads or physical_core_count()
-        # On the GPU the CPU only runs the VAD and feature extraction, so
-        # an unset stt.cpu_threads is capped there (MCC-211); an explicit
-        # value is always used as given.
-        self._threads_explicit = cpu_threads is not None
-        self.language = language
-        self.beam_size = beam_size
-        self.batch_size = batch_size
-        # faster-whisper expects None (not "") when there is no prompt.
-        self.initial_prompt = initial_prompt or None
-        self.sample_rate = sample_rate
-        #: Never load a CPU model: a GPU failure raises GpuRequiredError.
-        self.gpu_required = gpu_required
-        #: Why a GPU-capable config is running on CPU, or None.
-        self.fallback_reason: str | None = None
-        #: Set when a fallback from the GPU deserves a tray notification and
-        #: the app hasn't shown it yet; the app clears it (MCC-206). Any
-        #: fallback on a machine with a usable GPU counts, under ``auto``
-        #: too; a machine without a GPU under ``auto`` is not an error.
-        self.fallback_notify = False
-        #: The fallback was for low free VRAM: retry_gpu() may move back.
-        self.gpu_retry_pending = False
-        self._gpu_device: Any = None  # the GpuDevice in use, for the log line
-        self._model: Any = None
-        self._batched: Any = None
-        self._lock = threading.Lock()
-        # Held while the model is being replaced outside load_model (the GPU
-        # retry) and around "is a model loaded?" checks, so a dictation or an
-        # unload waits for the swap instead of racing it. Always taken
-        # before _lock.
-        self._load_lock = threading.RLock()
-        self._stream_buffer: list[np.ndarray] = []
-        self._stream_samples: int = 0
-        self._last_transcribed_samples: int = 0
-        self._last_stream_text: str = ""
-        self._stream_interval_samples = int(_STREAM_INTERVAL_SECONDS * sample_rate)
-
-    # ── Device selection ──
-
-    def _compute_type_for(self, device: str) -> str:
-        requested = self.requested_compute_type or "auto"
-        if requested == "auto":
-            return "float16" if device == "cuda" else "int8"
-        if device == "cpu" and self.requested_device != "cpu" \
-                and requested not in _CPU_COMPUTE_TYPES:
-            return "int8"  # a GPU-only type on the CPU fallback
-        return requested
-
-    def _plan_device(self) -> tuple[str, _Fallback | None]:
-        """("cuda", None) to try the GPU, else ("cpu", why the GPU is out —
-        None when the config asked for CPU)."""
-        self._gpu_device = None
-        if self.requested_device == "cpu":
-            return "cpu", None
-        count, error = cuda_device_count()
-        if count > self.device_index:
-            shortfall = self._vram_shortfall()
-            if shortfall:
-                return "cpu", _Fallback(shortfall, warn=True, retry=True)
-            return "cuda", None
-        if count:
-            return "cpu", _Fallback(
-                f"stt.whisper.device_index is {self.device_index} but only "
-                f"{count} GPU(s) are visible", warn=True)
-        return "cpu", _no_gpu_reason(error)
-
-    def _vram_shortfall(self) -> str | None:
-        """MCC-198: the reason to skip the GPU when it lacks the free memory
-        this model needs (another app, typically Ollama, holds it); None
-        when it fits or free VRAM can't be read. A failed load would also
-        fall back, but a load that *nearly* fits tends to fail later, in a
-        dictation, instead."""
-        from verbal_code import gpu
-
-        report = gpu.detect()
-        self._gpu_device = next(
-            (d for d in report.devices
-             if d.index == self.device_index and d.supported), None)
-        free = self._gpu_device.vram_free if self._gpu_device else None
-        return self._shortfall_message(free)
-
-    def _shortfall_message(self, free: int | None) -> str | None:
-        if free is None:
-            return None
-        need = whisper_vram_estimate(self.model_size,
-                                     self._compute_type_for("cuda"))
-        if free >= need:
-            return None
-        mib = 1024 * 1024
-        return (
-            f"not enough free GPU memory for Whisper {self.model_size} "
-            f"({free // mib} MiB free, ~{need // mib} MiB needed): another GPU "
-            "app (for example Ollama) is using VRAM. Free it with "
-            "`ollama stop <model>`, or set OLLAMA_KEEP_ALIVE shorter"
-        )
-
-    def _gpu_label(self) -> str:
-        """``cuda, 8.9, idx 0`` for the startup line; best effort."""
-        device = getattr(self, "_gpu_device", None)
-        if device is None:
-            return f"idx {self.device_index}"
-        return f"cuda, {device.target}, idx {self.device_index}"
-
-    # ── Loading ──
-
-    def _build(self, device: str, compute_type: str) -> tuple[Any, Any]:
-        from faster_whisper import BatchedInferencePipeline, WhisperModel
-
-        t0 = time.monotonic()
-        model = WhisperModel(
-            self.model_size,
-            device=device,
-            device_index=self.device_index if device == "cuda" else 0,
-            compute_type=compute_type,
-            cpu_threads=self.threads_for(device),
-        )
-        batched = BatchedInferencePipeline(model=model)
-        logger.info("Whisper model loaded in %.2fs", time.monotonic() - t0)
-        return model, batched
-
-    def threads_for(self, device: str) -> int:
-        """CPU threads for a model on ``device``: the full count on the CPU
-        (and for a CPU fallback), at most WHISPER_GPU_CPU_THREADS on the GPU
-        unless stt.cpu_threads was set."""
-        if device == "cuda" and not self._threads_explicit:
-            return min(self.cpu_threads, WHISPER_GPU_CPU_THREADS)
-        return self.cpu_threads
-
-    def _construct(self, device: str, compute_type: str) -> None:
-        self._model, self._batched = self._build(device, compute_type)
-
-    def _release(self) -> None:
-        """Free a (possibly half-built) model, GPU memory included."""
-        with self._lock:
-            self._batched = None
-            self._model = None
-        gc.collect()
-
-    def load_model(self) -> None:
-        """Download (if needed) and load the Whisper model, then warm it up.
-
-        A GPU load or warmup failure falls back to CPU instead of raising.
-        """
-        logger.info(
-            "Loading Whisper model '%s' (device=%s, compute_type=%s, threads=%d)...",
-            self.model_size,
-            self.requested_device,
-            self.requested_compute_type,
-            self.cpu_threads,
-        )
-        device, reason = self._plan_device()
-        if device == "cuda":
-            compute_type = self._compute_type_for("cuda")
-            try:
-                # Construction and warmup in one try: a bad CUDA setup
-                # often loads fine and only fails on the first inference.
-                self._construct("cuda", compute_type)
-                self._warmup(strict=True)
-            except Exception as exc:  # noqa: BLE001 — any GPU failure → CPU
-                self._release()
-                reason = _Fallback(
-                    f"GPU load failed ({type(exc).__name__}: {_first_line(exc)})",
-                    warn=True)
-            else:
-                self._on_gpu(compute_type)
-                return
-        self._fall_back_to_cpu(reason)
-
-    def _on_gpu(self, compute_type: str) -> None:
-        self.device, self.compute_type = "cuda", compute_type
-        self.fallback_reason = None
-        self.fallback_notify = False
-        self.gpu_retry_pending = False
-        self._log_setup(f"cuda({self._gpu_label()})")
-
-    def _require_gpu(self, fallback: _Fallback) -> None:
-        """gpu_required: report the failure instead of loading a CPU model.
-        Nothing stays loaded, so the next load_model() retries the GPU."""
-        self._release()
-        self.fallback_reason = fallback.reason
-        self.gpu_retry_pending = False
-        logger.error("GPU required (stt.whisper.gpu_required) but unavailable: "
-                     "%s. Not loading a CPU model; the next dictation tries the "
-                     "GPU again. %s", fallback.reason, _DOCTOR_HINT)
-        raise GpuRequiredError(fallback.reason)
-
-    def _fall_back_to_cpu(
-        self, fallback: _Fallback | None, mid_session: bool = False
-    ) -> None:
-        if fallback is not None and self.gpu_required:
-            self._require_gpu(fallback)
-        compute_type = self._compute_type_for("cpu")
-        if fallback is not None:
-            reason = fallback.reason
-            # One notification per move off the GPU: a retry that fails, or
-            # a reload for the same cause, doesn't notify again.
-            fresh = self.fallback_reason is None
-            self.fallback_reason = reason
-            self.gpu_retry_pending = fallback.retry
-            explicit = self.requested_device == "cuda"
-            if fresh and (explicit or mid_session or fallback.warn):
-                self.fallback_notify = True
-            message = "%s; falling back to CPU %s. %s"
-            if mid_session:
-                message = ("%s; retrying this dictation on CPU %s and staying "
-                           "on CPU for this session. %s")
-            elif fallback.retry:
-                message = ("%s; falling back to CPU %s and trying the GPU "
-                           "again after each dictation. %s")
-            if explicit:
-                logger.error(message, reason, compute_type, _DOCTOR_HINT)
-            elif fallback.warn or mid_session:
-                logger.warning(message, reason, compute_type, _DOCTOR_HINT)
-            else:
-                logger.info("Whisper on CPU: %s", reason)
-        self._construct("cpu", compute_type)
-        self.device, self.compute_type = "cpu", compute_type
-        self._warmup()
-        self._log_setup("cpu")
-
-    def _log_setup(self, device_label: str) -> None:
-        logger.info(
-            "Whisper: model=%s device=%s compute_type=%s",
-            self.model_size, device_label, self.compute_type,
-        )
-
-    def _warmup(self, strict: bool = False, batched: Any = None) -> None:
-        """Run one throwaway inference so the first dictation isn't penalised by
-        lazy init. ``strict`` re-raises a failure (the GPU path treats it as
-        a broken GPU); otherwise warmup is best-effort. ``batched`` warms a
-        pipeline that isn't installed yet (retry_gpu) without the lock."""
-        try:
-            silence = np.zeros(self.sample_rate, dtype=np.float32)
-            with self._lock if batched is None else contextlib.nullcontext():
-                segments, _ = (batched or self._batched).transcribe(
-                    silence,
-                    language=self.language,
-                    beam_size=1,
-                    batch_size=self.batch_size,
-                    vad_filter=True,
-                )
-                for _ in segments:  # segments are lazy; drain to force the work
-                    pass
-            logger.info("Whisper warmup complete")
-        except Exception as exc:  # noqa: BLE001 — warmup is best-effort
-            if strict:
-                raise
-            logger.debug("Warmup skipped: %s", exc)
-
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Run full-utterance transcription and return the joined text.
-
-        A GPU failure mid-session (out of memory, a driver fault) retries this
-        same audio once on CPU and stays on CPU for the session, so the
-        dictation isn't lost. The swap is safe here: Whisper never streams
-        live, so this transcriber is only used from the one dictation
-        thread, and while it runs the app's ``_processing`` flag keeps a tray
-        model switch from committing (MCC-44, MCC-125).
-        """
-        # Held for the whole call (an RLock, so load_model may re-enter it):
-        # a GPU retry or an unload must not swap the model out between the
-        # "loaded?" check and the inference.
-        with self._load_lock:
-            if self._model is None:
-                self.load_model()
-            try:
-                return self._transcribe_batch(audio)
-            except Exception as exc:
-                if self.device != "cuda":
-                    raise
-                reason = _Fallback(f"GPU transcription failed ({type(exc).__name__}: "
-                                   f"{_first_line(exc)})", warn=True)
-                self._release()
-                self._fall_back_to_cpu(reason, mid_session=True)
-                return self._transcribe_batch(audio)
-
-    def retry_gpu(self) -> bool:
-        """After a low-VRAM fallback, move back to the GPU once enough VRAM
-        is free again (MCC-206). Cheap when it can't: one sysfs re-read of
-        free VRAM. Returns True when it moved to the GPU.
-
-        The CPU model is released *before* the GPU one is built, and glibc's
-        mmap threshold is pinned first: otherwise the GPU load's buffers
-        stay in the heap after a CPU model was freed (measured with
-        large-v3-turbo: 1890 instead of 315 MiB PSS). The
-        swap holds ``_load_lock``, so a dictation that arrives meanwhile
-        waits for it (one or two seconds) and an unload (a committed model
-        switch) happens after it. A GPU failure here reloads the CPU model
-        and ends the retries until the next model load.
-        """
-        from verbal_code import gpu
-        from verbal_code.memstats import pin_mmap_threshold, trim_heap
-
-        if not self.gpu_retry_pending or self.device == "cuda":
-            return False
-        device = self._gpu_device
-        free = gpu.free_vram(device) if device is not None else None
-        shortfall = self._shortfall_message(free)
-        if free is None or shortfall:
-            logger.debug("GPU retry: still short of VRAM (%s)", shortfall)
-            return False
-        with self._load_lock:
-            if self._model is None or self.device == "cuda":
-                return False  # unloaded, or moved, meanwhile
-            logger.info("Enough GPU memory is free again; moving Whisper back "
-                        "to the GPU")
-            with self._lock:  # waits for a transcription still running
-                self._model = self._batched = None
-            gc.collect()
-            trim_heap()
-            # Freeing the CPU model raised glibc's mmap threshold; without
-            # this the GPU load's buffers stay in the heap (~1.6 GB).
-            pin_mmap_threshold()
-            compute_type = self._compute_type_for("cuda")
-            try:
-                model, batched = self._build("cuda", compute_type)
-                self._warmup(strict=True, batched=batched)
-            except Exception as exc:  # noqa: BLE001 — back to a working CPU model
-                model = batched = None
-                gc.collect()
-                # Stop retrying: enough VRAM was free, so the GPU itself is
-                # failing, and each retry costs a CPU rebuild. The next model
-                # load (a model switch, or a restart) checks
-                # again from scratch.
-                self.gpu_retry_pending = False
-                self.fallback_reason = (f"GPU retry failed ({type(exc).__name__}: "
-                                        f"{_first_line(exc)})")
-                logger.warning("%s; reloading on CPU and staying there until the "
-                               "model reloads. %s", self.fallback_reason,
-                               _DOCTOR_HINT)
-                self._construct("cpu", self._compute_type_for("cpu"))
-                self._warmup()
-                return False
-            with self._lock:
-                self._model, self._batched = model, batched
-            self._on_gpu(compute_type)
-        return True
-
-    def _transcribe_batch(self, audio: np.ndarray) -> str:
-        duration = len(audio) / self.sample_rate
-        logger.info("Transcribing %.2fs of audio...", duration)
-
-        t0 = time.monotonic()
-        with self._lock:
-            segments, info = self._batched.transcribe(
-                audio,
-                language=self.language,
-                beam_size=self.beam_size,
-                batch_size=self.batch_size,
-                # Short dictations have no coherent prior context; conditioning on
-                # it is the main cause of Whisper repetition/hallucination loops.
-                condition_on_previous_text=False,
-                initial_prompt=self.initial_prompt,
-                vad_filter=True,
-            )
-            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
-
-        logger.info(
-            "Transcription done in %.2fs (language=%s, prob=%.2f)",
-            time.monotonic() - t0,
-            info.language,
-            info.language_probability,
-        )
-        return text
-
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
-        """Accumulate ``chunk`` and yield a text delta when the buffer is large
-        enough."""
-        if self._model is None:
-            self.load_model()
-
-        self._stream_buffer.append(chunk)
-        self._stream_samples += len(chunk)
-
-        # Run inference at most once per interval of *new* audio; otherwise every
-        # chunk after the first interval would re-transcribe the whole session.
-        new_samples = self._stream_samples - self._last_transcribed_samples
-        if new_samples < self._stream_interval_samples:
-            return
-        self._last_transcribed_samples = self._stream_samples
-
-        audio = np.concatenate(self._stream_buffer)
-        stream_beam = max(1, self.beam_size // 2)
-
-        with self._lock:
-            segments, _ = self._model.transcribe(
-                audio,
-                language=self.language,
-                beam_size=stream_beam,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 300},
-            )
-            full_text = " ".join(
-                seg.text.strip() for seg in segments if seg.text.strip()
-            )
-
-        if full_text and full_text != self._last_stream_text:
-            delta = self._extract_delta(full_text)
-            self._last_stream_text = full_text
-            if delta:
-                yield delta
-
-    def _extract_delta(self, full_text: str) -> str:
-        """Return the portion of ``full_text`` that follows the last emitted text."""
-        if full_text.startswith(self._last_stream_text):
-            return full_text[len(self._last_stream_text) :].strip()
-        return full_text
-
-    def reset(self) -> None:
-        """Clear the streaming buffer for the next dictation session."""
-        self._stream_buffer = []
-        self._stream_samples = 0
-        self._last_transcribed_samples = 0
-        self._last_stream_text = ""
-
-    def unload_model(self) -> None:
-        """Drop the CTranslate2 model so its memory can be reclaimed."""
-        with self._load_lock, self._lock:
-            self._batched = None
-            self._model = None
-        self.reset()
-        gc.collect()
 
 
 # onnxruntime session memory options for Parakeet (stt.onnx, MCC-211). An
@@ -803,7 +246,7 @@ class ParakeetTranscriber(TranscriberBase):
 
     Parakeet decodes a whole utterance in one pass (well under a second for a
     typical dictation on a desktop CPU) and emits punctuated, capitalised text.
-    It has no incremental output, so like Whisper it transcribes once on
+    It has no incremental output, so it transcribes once on
     hotkey release.  Recordings longer than ``_PARAKEET_CHUNK_SECONDS`` are cut
     at quiet points and the pieces rejoined.
     """
@@ -994,7 +437,7 @@ class TranscribeCppTranscriber(TranscriberBase):
     Measured in the MCC-227 spike on an RX 9060 XT: 54 / 116 ms on 3.8 /
     15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
 
-    CPU fallback (MCC-233), Whisper's pattern (MCC-206): no usable Vulkan
+    CPU fallback (MCC-233): no usable Vulkan
     device, a failed load, or a failure during a dictation moves to the same
     model file on the CPU, in a worker of its own (MCC-260), and a
     dictation in progress is retried
@@ -1456,16 +899,6 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
         # Featherweight English model (~140 MB INT8) for low-end CPUs.
         "nemo-parakeet-tdt_ctc-110m",
     ],
-    "whisper": [
-        "distil-small.en",
-        # Between distil-small.en and distil-large-v3.5 in size and accuracy.
-        "distil-medium.en",
-        # Faster than large-v3-turbo on short clips, with similar accuracy.
-        "distil-large-v3.5",
-        "base.en",
-        "small.en",
-        "large-v3-turbo",
-    ],
     # Parakeet TDT 0.6B v2 Q8_0 on a Vulkan GPU (MCC-231); the names are
     # gguf_models.GGUF_MODELS keys.
     "transcribe_cpp": ["parakeet-tdt-0.6b-v2"],
@@ -1473,14 +906,12 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
 
 _ENGINE_PACKAGES: dict[str, str] = {
     "parakeet": "onnx_asr",
-    "whisper": "faster_whisper",
     "transcribe_cpp": "transcribe_cpp",
 }
 
 # Where each engine's model name lives in the config: stt.<section>.<key>.
 _MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "parakeet": ("parakeet", "model"),
-    "whisper": ("whisper", "model"),
     "transcribe_cpp": ("transcribe_cpp", "model"),
 }
 
@@ -1498,9 +929,9 @@ def installed_engines() -> list[str]:
 
 def _model_key(engine: str) -> tuple[str, str, str]:
     """Return (section, key, default model) for ``engine``; unknown engines
-    resolve like whisper, matching :func:`create_transcriber`."""
+    resolve like the default one."""
     if engine not in _MODEL_CONFIG_KEYS:
-        engine = "whisper"
+        engine = default_engine()
     section, key = _MODEL_CONFIG_KEYS[engine]
     return section, key, AVAILABLE_MODELS[engine][0]
 
@@ -1575,8 +1006,7 @@ def apply_selection(config: dict, engine: str, model: str) -> None:
 def create_transcriber(config: dict) -> TranscriberBase:
     """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
 
-    Supported engines: ``"whisper"``, ``"parakeet"`` and
-    ``"transcribe_cpp"``.
+    Supported engines: ``"parakeet"`` and ``"transcribe_cpp"``.
     """
     stt_cfg = config.get("stt", {})
     engine = selected_engine(config)
@@ -1611,18 +1041,4 @@ def create_transcriber(config: dict) -> TranscriberBase:
             cpu_threads=cpu_threads,
         )
 
-    whisper_cfg = stt_cfg.get("whisper", {})
-    return WhisperTranscriber(
-        model_size=model,
-        device=whisper_cfg.get("device", "auto"),
-        # auto: float16 on GPU, int8 on CPU (what the old default was).
-        compute_type=whisper_cfg.get("compute_type", "auto"),
-        device_index=whisper_cfg.get("device_index", 0),
-        language=whisper_cfg.get("language", "en"),
-        beam_size=whisper_cfg.get("beam_size", 2),
-        batch_size=whisper_cfg.get("batch_size", 8),
-        initial_prompt=whisper_cfg.get("initial_prompt", ""),
-        sample_rate=sample_rate,
-        cpu_threads=cpu_threads,
-        gpu_required=whisper_cfg.get("gpu_required", False),
-    )
+    raise ValueError(f"unknown stt.engine {engine!r}")

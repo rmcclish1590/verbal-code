@@ -271,9 +271,6 @@ fi
 # ── Deploy ──
 info "Deploying verbal-code..."
 deploy_package "$SCRIPT_DIR"
-# Before the health check, so a failure rolls back (MCC-257).
-replace_rocm_ct2 \
-    || fail "Could not replace the ROCm build of CTranslate2 with PyPI's (see above)."
 install_app_files "$SCRIPT_DIR"
 # Kept through the stamp rewrite below; re-detected after the deploy.
 VULKAN_DEVICE=$(read_stamp vulkan_device)

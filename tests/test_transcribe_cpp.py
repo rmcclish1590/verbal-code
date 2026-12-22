@@ -457,7 +457,7 @@ class TestAppIntegration:
 
 
 class TestCpuFallback:
-    """MCC-233: Whisper's fallback pattern, to the same model on the CPU."""
+    """MCC-233: the fallback, to the same model on the CPU."""
 
     def test_a_failed_load_falls_back_and_asks_for_one_notice(
             self, fake_tc, model_file, fake_cpu):

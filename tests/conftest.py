@@ -4,21 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from verbal_code import gguf_models, gpu, vulkan
-
-
-@pytest.fixture(autouse=True)
-def _no_host_gpu(monkeypatch, tmp_path_factory):
-    """gpu.detect and amd_gpu_present see a machine without a card, unless
-    a test passes its own sysfs tree."""
-    monkeypatch.setattr(gpu, "SYSFS_ROOT", str(tmp_path_factory.mktemp("gpu-sysfs")))
+from verbal_code import gguf_models, vulkan
 
 
 @pytest.fixture(autouse=True)
 def _no_host_vulkan(monkeypatch):
     """Whether a Vulkan driver is installed (MCC-231) is read from no
     directory, so tests see none unless they say otherwise."""
-    monkeypatch.setattr(gpu, "VULKAN_ICD_DIRS", ())
+    monkeypatch.setattr(vulkan, "VULKAN_ICD_DIRS", ())
 
 
 @pytest.fixture(autouse=True)
