@@ -252,7 +252,7 @@ def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> boo
 
 
 def machine_field(report: VulkanReport) -> str:
-    """``vulkan_device=<uuid>`` (or ``none``) for --gpu-detect's line."""
+    """``vulkan_device=<uuid>`` (or ``none``) for :func:`main`'s line."""
     chosen = report.chosen
     return f"{STAMP_KEY}={(chosen.device_uuid if chosen else None) or 'none'}"
 

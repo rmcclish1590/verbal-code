@@ -43,7 +43,7 @@ if [ "$VENV_STATE" = missing ]; then
     fail "No Verbal Code installation found at ${VENV_DIR/#$HOME/\~}. Run ./install.sh to install it first."
 fi
 # A venv left on the Python an OS upgrade removed is rebuilt, not reused
-# (MCC-217): extras and the GPU backend carry over from what it records.
+# (MCC-217): extras carry over from what it records.
 REBUILD=false
 if [ "$VENV_STATE" = stale ]; then
     REBUILD=true
@@ -96,8 +96,6 @@ if [ "$DRY_RUN" = true ]; then
         info "Extras to reinstall: ${EXTRAS:-none}"
         info "System packages to install: ${MISSING[*]:-none}"
         info "Python packages: a new venv on Python $SYSTEM_PYTHON, with every dependency"
-        GPU_MARKER=$(read_stamp gpu_backend)
-        info "GPU backend: ${GPU_MARKER:-none} (set up again in the new venv)"
     else
         EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
         info "Extras kept: ${EXTRAS:-none}"
@@ -110,15 +108,11 @@ if [ "$DRY_RUN" = true ]; then
         else
             warn "Dependencies do not resolve for this checkout; a real run would stop here."
         fi
-        info "GPU backend: $(ct2_backend_plan)"
-        if [ "$(read_stamp gpu_backend)" = rocm ]; then
-            info "AMD's ROCm libraries: $(rocm_sdk_plan)"
-        fi
         info "transcribe.cpp: $(transcribe_cpp_plan)"
     fi
-    # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
-    if [ "$(read_stamp gpu_backend)" = rocm ]; then
-        ROCM_LD_PATH=$(read_stamp rocm_ld_path)
+    ROCM_MB=$(rocm_files_mb)
+    if [ -n "$ROCM_MB" ]; then
+        info "ROCm files no longer used, to delete: $ROCM_MB MB"
     fi
     install_app_files "$SCRIPT_DIR" check
     info "Files to replace: ${APP_FILES_CHANGED[*]:-none}"
@@ -281,34 +275,20 @@ fi
 # ── Deploy ──
 info "Deploying verbal-code${EXTRAS:+ with extras $EXTRAS}..."
 deploy_package "$SCRIPT_DIR" "$EXTRAS"
-# Before the health check: a GPU backend that can't be put back fails the
-# update, and the rollback restores the working install (MCC-196).
-CT2_MODE=""
-if [ "$REBUILD" = true ]; then
-    CT2_MODE=lenient
-fi
-ensure_ct2_backend ${CT2_MODE:+"$CT2_MODE"} \
-    || fail "Could not keep the ROCm build of CTranslate2 (see above). If the ROCm runtime is gone, switch to CPU with verbal-code --doctor --fix, then update again."
+# Before the health check, so a failure rolls back (MCC-257).
+replace_rocm_ct2 \
+    || fail "Could not replace the ROCm build of CTranslate2 with PyPI's (see above)."
 install_app_files "$SCRIPT_DIR"
 # Kept through the stamp rewrite below; re-detected after the deploy.
 VULKAN_DEVICE=$(read_stamp vulkan_device)
 MESA_VERSION=$(read_stamp mesa_version)
 health_check || fail "The updated Verbal Code failed its health check: it must start, list its models, and have consistent dependencies (see above)."
-if [ -n "$CT2_BACKEND" ]; then
-    write_stamp "$NEW_VERSION" "$NEW_COMMIT" "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
-else
-    write_stamp "$NEW_VERSION" "$NEW_COMMIT"
-fi
+write_stamp "$NEW_VERSION" "$NEW_COMMIT"
 DEPLOYED=true
 rm -rf "$UPDATE_BACKUP_DIR"
 ok "Deployed"
-# After the deploy, not before: a slow or failed 1.4 GB download must never
-# roll back a working update (MCC-223). Only for an install on the ROCm
-# backend: Parakeet on Vulkan needs none of it (MCC-252).
-if [ "$CT2_BACKEND" = rocm ]; then
-    ensure_rocm_sdk
-fi
-# The same for the transcribe.cpp wheels (MCC-231): a refused download
+remove_rocm_files
+# After the deploy, not before (MCC-231): a refused transcribe.cpp download
 # leaves the updated app working without that engine.
 ensure_transcribe_cpp
 record_vulkan_device
@@ -361,13 +341,6 @@ if [ -n "$NEW_OPTIONS" ]; then
     info "Options your config doesn't set (their defaults apply; see config.yaml in the repo): $NEW_OPTIONS"
 fi
 
-# A GPU added since the install is offered, never switched to (MCC-196).
-detect_gpu_backend
-# Not to an install on Parakeet's Vulkan engine, which already uses the GPU.
-if [ "$GPU_BACKEND" != cpu ] && [ "${CT2_BACKEND:-cpu}" = cpu ] \
-    && [ "$(selected_engine)" != transcribe_cpp ]; then
-    info "A $GPU_BACKEND-capable GPU is now detected; to use it: ./install.sh or verbal-code --doctor --fix"
-fi
 VERDICT=$(doctor_verdict)
 if [ -n "$VERDICT" ]; then
     info "GPU: $VERDICT"

@@ -560,11 +560,9 @@ class TestWhisperThreads:
         module.WhisperModel = WhisperModel
         module.BatchedInferencePipeline = BatchedInferencePipeline
         monkeypatch.setitem(sys.modules, "faster_whisper", module)
-        # No GPU, no install marker: the CPU path, independent of the host.
+        # No GPU: the CPU path, independent of the host.
         monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
                             lambda: (0, ""))
-        monkeypatch.setattr("verbal_code.transcriber._replaced_rocm_reason",
-                            lambda: None)
         return module
 
     def test_load_model_passes_cpu_threads(self, fake_faster_whisper):
@@ -661,27 +659,25 @@ def gpu_whisper(monkeypatch):
     fake = _GpuFakeWhisper()
     monkeypatch.setitem(sys.modules, "faster_whisper", fake.module)
     monkeypatch.setattr("verbal_code.transcriber.cuda_device_count", lambda: (1, ""))
-    monkeypatch.setattr("verbal_code.transcriber._replaced_rocm_reason",
-                        lambda: None)
     monkeypatch.setattr(WhisperTranscriber, "_gpu_label",
-                        lambda self: f"rocm, gfx1200, idx {self.device_index}")
+                        lambda self: f"cuda, 8.9, idx {self.device_index}")
     fake.vram = {"total": 16 * 1024**3, "used": 1024**3}
     _fake_detect(monkeypatch, fake.vram)
     return fake
 
 
 def _fake_detect(monkeypatch, vram):
-    """gpu.detect() answering with one RX 9060 XT at index 0 (and 1)."""
+    """gpu.detect() answering with an RTX 4070 at index 0 (and 1)."""
     from verbal_code import gpu
 
     def detect(**kwargs):
         devices = [
-            gpu.GpuDevice(vendor="amd", name="RX 9060 XT", pci_id="1002:7590",
-                          target="gfx1200", vram_total=vram["total"],
+            gpu.GpuDevice(vendor="nvidia", name="RTX 4070", pci_id="10de:2786",
+                          target="8.9", vram_total=vram["total"],
                           vram_used=vram["used"], index=i, supported=True)
             for i in (0, 1)
         ]
-        return gpu.GpuReport("amd", devices, True, "ok", "rocm", chosen=devices[0])
+        return gpu.GpuReport("nvidia", devices, True, "ok", "cuda", chosen=devices[0])
     monkeypatch.setattr(gpu, "detect", detect)
     # The cheap re-read retry_gpu() uses sees the same numbers (MCC-206).
     monkeypatch.setattr(gpu, "free_vram",
@@ -700,7 +696,7 @@ class TestWhisperGpu:
         assert (t.device, t.compute_type) == ("cuda", "float16")
         assert gpu_whisper.constructed[0][1]["compute_type"] == "float16"
         assert t.fallback_reason is None
-        assert ("Whisper: model=distil-small.en device=cuda(rocm, gfx1200, idx 0) "
+        assert ("Whisper: model=distil-small.en device=cuda(cuda, 8.9, idx 0) "
                 "compute_type=float16") in caplog.text
 
     def test_gpu_construct_failure_falls_back_to_cpu_int8(self, gpu_whisper, caplog):
@@ -820,24 +816,56 @@ class TestWhisperGpu:
         )
 
 
-def test_pip_replaced_rocm_wheel_warns_once(monkeypatch, caplog):
-    """R4.17: marker rocm, PyPI build installed, no device: CPU and one
-    WARNING pointing at --doctor --fix. Uses the real check."""
-    from verbal_code import gpu
+class TestWhisperOnAnAmdMachine:
+    """MCC-257: Whisper runs on the CPU there, and says once which engine
+    uses the GPU."""
 
-    fake = _GpuFakeWhisper()
-    monkeypatch.setitem(sys.modules, "faster_whisper", fake.module)
-    monkeypatch.setattr("verbal_code.transcriber.cuda_device_count", lambda: (0, ""))
-    monkeypatch.setattr(gpu, "read_marker", lambda: "rocm")
-    monkeypatch.setattr(gpu, "installed_ct2_flavor", lambda: ("pypi", "4.9.1"))
-    t = WhisperTranscriber()
-    with caplog.at_level("INFO"):
+    @pytest.fixture
+    def amd(self, monkeypatch):
+        from verbal_code import gpu
+
+        fake = _GpuFakeWhisper()
+        monkeypatch.setitem(sys.modules, "faster_whisper", fake.module)
+        monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
+                            lambda: (0, ""))
+        monkeypatch.setattr(gpu, "amd_gpu_present", lambda: True)
+        return fake
+
+    def test_auto_uses_the_cpu_with_one_notice(self, amd, caplog):
+        t = WhisperTranscriber()
+        with caplog.at_level("INFO"):
+            t.load_model()
+        assert amd.devices() == ["cpu"]
+        assert t.fallback_notify
+        assert "Parakeet on Vulkan (the transcribe_cpp engine)" in t.fallback_reason
+        assert len(_warnings(caplog)) == 1
+        # A reload after an idle release does not notify again.
+        t.fallback_notify = False
+        t.unload_model()
         t.load_model()
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1
-    assert "replaced by a pip upgrade" in warnings[0].getMessage()
-    assert "--doctor --fix" in warnings[0].getMessage()
-    assert t.device == "cpu"
+        assert not t.fallback_notify and not t.gpu_retry_pending
+
+    def test_gpu_required_stops_with_the_same_message(self, amd):
+        from verbal_code.transcriber import GpuRequiredError
+
+        t = WhisperTranscriber(gpu_required=True)
+        with pytest.raises(GpuRequiredError, match="transcribe_cpp engine"):
+            t.load_model()
+        assert amd.devices() == []
+
+    def test_device_cpu_says_nothing(self, amd, caplog):
+        t = WhisperTranscriber(device="cpu")
+        t.load_model()
+        assert not t.fallback_notify and _warnings(caplog) == []
+
+    def test_a_broken_nvidia_setup_is_not_blamed_on_the_amd_gpu(self, amd,
+                                                                monkeypatch):
+        from verbal_code import gpu
+
+        monkeypatch.setattr(gpu, "detect", lambda: gpu.GpuReport("nvidia"))
+        t = WhisperTranscriber()
+        t.load_model()
+        assert t.fallback_reason == "no usable GPU"
 
 
 class TestVramPrecheck:

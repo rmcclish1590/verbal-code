@@ -344,29 +344,6 @@ def _assert_numeric_values(config: dict) -> None:
             sys.exit(1)
 
 
-CT2_ALLOCATORS = ("cub_caching", "cuda_malloc_async")
-
-
-def apply_ct2_environment(config: dict, env: dict | None = None) -> None:
-    """Export ``stt.whisper.ct2_allocator`` as ``CT2_CUDA_ALLOCATOR``
-    (MCC-198). CTranslate2 reads it once, when first imported, and
-    validate_config imports faster_whisper (and so ctranslate2), so main()
-    calls this straight after loading the config. A value the user already
-    exported wins; an invalid config value is left for validate_config to
-    reject."""
-    env = os.environ if env is None else env
-    whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
-    allocator = whisper_cfg.get("ct2_allocator")
-    if allocator in CT2_ALLOCATORS and "CT2_CUDA_ALLOCATOR" not in env:
-        env["CT2_CUDA_ALLOCATOR"] = allocator
-    # MCC-211: rocBLAS without hipBLASLt keeps ~580 MB less host RAM (and
-    # 200 MiB less VRAM) on the GPU but doubles Whisper's latency, so it is
-    # opt-in. rocBLAS reads the variable when it initialises.
-    if (whisper_cfg.get("rocm_hipblaslt") is False
-            and "ROCBLAS_USE_HIPBLASLT" not in env):
-        env["ROCBLAS_USE_HIPBLASLT"] = "0"
-
-
 def _assert_tcpp_device(config: dict) -> None:
     """``stt.transcribe_cpp.device`` is auto or cpu, ``gpu_required`` a
     boolean that needs auto (MCC-233)."""
@@ -391,7 +368,7 @@ def _assert_tcpp_device(config: dict) -> None:
 
 def _assert_whisper_device(config: dict) -> None:
     """Exit on a ``stt.whisper.device`` / ``compute_type`` CTranslate2
-    doesn't know. ``cuda`` covers AMD ROCm too (MCC-197)."""
+    doesn't know. ``cuda`` means an NVIDIA GPU (MCC-197, MCC-257)."""
     from verbal_code.transcriber import WHISPER_COMPUTE_TYPES, WHISPER_DEVICES
 
     whisper_cfg = (config.get("stt") or {}).get("whisper") or {}
@@ -403,7 +380,7 @@ def _assert_whisper_device(config: dict) -> None:
                 key,
                 ", ".join(f"'{v}'" for v in allowed),
                 whisper_cfg[key],
-                " (use 'cuda' for AMD ROCm GPUs too)" if key == "device" else "",
+                " ('cuda' is an NVIDIA GPU)" if key == "device" else "",
             )
             sys.exit(1)
     if "gpu_required" in whisper_cfg:
@@ -416,19 +393,6 @@ def _assert_whisper_device(config: dict) -> None:
             logger.error("stt.whisper.gpu_required is true but stt.whisper.device "
                          "is 'cpu'; use 'auto' or 'cuda'")
             sys.exit(1)
-    if "rocm_hipblaslt" in whisper_cfg and not isinstance(
-            whisper_cfg["rocm_hipblaslt"], bool):
-        logger.error("stt.whisper.rocm_hipblaslt must be true or false, got %r",
-                     whisper_cfg["rocm_hipblaslt"])
-        sys.exit(1)
-    allocator = whisper_cfg.get("ct2_allocator")
-    if allocator is not None and allocator not in CT2_ALLOCATORS:
-        logger.error(
-            "stt.whisper.ct2_allocator must be null, %s, got %r",
-            " or ".join(f"'{a}'" for a in CT2_ALLOCATORS),
-            allocator,
-        )
-        sys.exit(1)
 
 
 def _assert_sample_rate_supported(engine: str, config: dict) -> None:
@@ -466,12 +430,6 @@ def _assert_stt_engine_available(engine: str) -> None:
     import importlib
 
     module, pip_name = _STT_ENGINE_PACKAGES[engine]
-    if engine == "whisper":
-        # faster_whisper imports ctranslate2: AMD's own ROCm libraries, when
-        # installed, must be loaded first (MCC-223).
-        from verbal_code import rocm_sdk
-
-        rocm_sdk.preload()
     if engine == "transcribe_cpp":
         # Importing it starts the native runtime and probes Vulkan; finding
         # it is enough here, and the model load reports a broken install.
@@ -570,9 +528,9 @@ def setup_logging(config: dict) -> None:
 def _gpu_engines(config: dict) -> frozenset[str]:
     """Engines whose models run on the GPU here, for the tray's "(GPU)" /
     "(CPU)" labels: each GPU-capable engine (``gpu.GPU_CAPABLE_ENGINES``)
-    whose ``device`` setting allows the GPU, when the install recorded a GPU
-    backend that is still in place. A label only (MCC-197, MCC-210); reads
-    files, imports no GPU library."""
+    whose ``device`` setting allows the GPU, when this machine has the GPU it
+    needs: a Vulkan one, or for Whisper an NVIDIA one. A label only (MCC-197,
+    MCC-210); imports no GPU library."""
     from verbal_code import gpu, vulkan
 
     stt = config.get("stt") or {}
@@ -580,10 +538,10 @@ def _gpu_engines(config: dict) -> frozenset[str]:
     # predates that counts any hardware Vulkan driver.
     available = {"vulkan": vulkan.stamp_device() is not None
                  or gpu.vulkan_driver_present(),
-                 "ct2": gpu.installed_gpu_backend() is not None}
+                 "cuda": gpu.detect().recommended_backend == "cuda"}
     return frozenset(
         engine for engine in gpu.GPU_CAPABLE_ENGINES
-        if available[gpu.GPU_RUNTIME.get(engine, "ct2")]
+        if available[gpu.GPU_RUNTIME[engine]]
         and (stt.get(engine) or {}).get("device", "auto") != "cpu"
     )
 
@@ -1740,8 +1698,9 @@ class VerbalCode:
     def _report_gpu_fallback(self) -> None:
         """One tray notification, with the cause, each time Whisper moves
         off a GPU it should have been able to use: under ``device: auto``
-        too (MCC-206). A machine without a GPU never notifies; the log has
-        the details every time."""
+        too (MCC-206), and when the GPU is an AMD one Whisper can't use
+        (MCC-257). A machine without a GPU never notifies; the log has the
+        details every time."""
         transcriber = self.transcriber
         if not getattr(transcriber, "fallback_notify", False):
             return
@@ -1953,7 +1912,6 @@ def _run_set_model(
     config_path: str | None,
     engine: str,
     model: str,
-    whisper_gpu: bool = False,
 ) -> None:
     """Select ``engine``/``model`` in the config file, as the tray's Model menu
     does, and in ``config`` so a following ``--download-model`` fetches it."""
@@ -1973,18 +1931,10 @@ def _run_set_model(
         sys.exit(1)
     def mutate(cfg: dict) -> None:
         apply_selection(cfg, engine, model)
-        if whisper_gpu:
-            # Let Whisper use the GPU: device auto finds it, compute_type
-            # auto picks float16 there (an older config's int8 would be
-            # respected and slower).
-            whisper_cfg = cfg["stt"].setdefault("whisper", {})
-            whisper_cfg["device"] = "auto"
-            whisper_cfg["compute_type"] = "auto"
 
     update_config(config_path, mutate)
     mutate(config)
-    print(f"Selected the {engine} model '{model}' in {config_path}"
-          + (" for the GPU." if whisper_gpu else "."))
+    print(f"Selected the {engine} model '{model}' in {config_path}.")
 
 
 def _run_download_model(config: dict) -> None:
@@ -2022,12 +1972,7 @@ def _run_model_commands(args: argparse.Namespace, config: dict) -> None:
     install.sh selects a model and downloads it in one call."""
     if args.set_model:
         engine, model = args.set_model
-        if args.whisper_gpu and engine != "whisper":
-            print("--whisper-gpu applies to the whisper engine only.",
-                  file=sys.stderr)
-            sys.exit(2)
-        _run_set_model(config, resolve_config_path(args.config), engine, model,
-                       whisper_gpu=args.whisper_gpu)
+        _run_set_model(config, resolve_config_path(args.config), engine, model)
     if args.download_model:
         _run_download_model(config)
 
@@ -2080,28 +2025,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "to Parakeet on the GPU, and exit",
     )
     parser.add_argument(
-        "--whisper-gpu",
-        action="store_true",
-        help="With --set-model whisper MODEL: also set stt.whisper.device and "
-        "compute_type to auto so Whisper runs on the GPU",
-    )
-    parser.add_argument(
         "--doctor",
         action="store_true",
         help="Report whether GPU transcription works, and why not; exits 1 "
-        "when the installed GPU backend is not working",
-    )
-    parser.add_argument(
-        "--fix",
-        action="store_true",
-        help="With --doctor: install the CTranslate2 build matching the "
-        "detected GPU (asks before downloading), then report again",
-    )
-    parser.add_argument(
-        "--gpu-detect",
-        action="store_true",
-        help="Print one machine-readable line with the detected GPU backend "
-        "(used by install.sh) and exit",
+        "when the selected engine should use the GPU and can't",
     )
     parser.add_argument(
         "--version", action="version", version=f"{APP_NAME} {__version__}"
@@ -2112,16 +2039,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
 def main() -> None:
     """Entry point: parse arguments, dispatch diagnostic modes, or run the app."""
     args = _build_argument_parser().parse_args()
-    if args.gpu_detect:
-        # No config, no logging setup: install.sh parses this one line.
-        from verbal_code import vulkan
-        from verbal_code.gpu import detect
-
-        print(detect().machine_line(), vulkan.machine_field(vulkan.detect()))
-        sys.exit(0)
     config = load_config(args.config)
-    # Before anything imports ctranslate2 (validate_config does).
-    apply_ct2_environment(config)
     # Before any model loads: keep glibc from moving large buffers into the
     # heap, where freed model memory gets stuck (MCC-206, MCC-211: Parakeet
     # uses ~30% less RAM). An exported MALLOC_MMAP_THRESHOLD_ wins.
@@ -2133,9 +2051,9 @@ def main() -> None:
     if args.doctor:
         # Like --list-devices, skips validate_config: the doctor must work
         # when the config or the engine is what is broken.
-        from verbal_code.doctor import run_doctor, run_fix
+        from verbal_code.doctor import run_doctor
 
-        sys.exit(run_fix(config) if args.fix else run_doctor(config))
+        sys.exit(run_doctor(config))
     if args.migrate_engine:
         # Before validate_config: the current engine may be what is broken.
         from verbal_code.engine_move import offer

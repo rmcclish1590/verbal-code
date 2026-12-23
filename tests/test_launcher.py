@@ -79,9 +79,9 @@ def launcher(tmp_path):
 
 def test_healthy_venv_starts_the_app_with_the_arguments(launcher):
     launcher.python("3.14")
-    result = launcher.run("--doctor", "--fix")
+    result = launcher.run("--doctor", "-c", "x")
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "started -m verbal_code --doctor --fix\n"
+    assert result.stdout == "started -m verbal_code --doctor -c x\n"
     assert result.stderr == ""
     assert launcher.notifications() == []
 
@@ -139,9 +139,3 @@ def test_repo_path_with_spaces_is_quoted(tmp_path):
     launcher = Launcher(tmp_path, repo=tmp_path / "my code")
     result = launcher.run()
     assert "cd " + str(tmp_path / "my code").replace(" ", "\\ ") in result.stderr
-
-
-def test_rocm_lib_path_line_comes_before_the_exec(launcher):
-    launcher.render(ROCM_LD_PATH="1")
-    text = launcher.path.read_text()
-    assert text.index("LD_LIBRARY_PATH") < text.index('exec "$VENV/bin/python"')

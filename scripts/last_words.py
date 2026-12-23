@@ -558,12 +558,9 @@ _JOBS = {"score": score_engine, "wer": transcribe_set}
 
 def _child(queue, job, *args) -> None:
     logging.getLogger("verbal_code").setLevel(logging.WARNING)
-    from verbal_code.app import apply_ct2_environment
     from verbal_code.memstats import pin_mmap_threshold
 
     pin_mmap_threshold()
-    engine, model, device, *_rest, overrides = args
-    apply_ct2_environment(benchmark_config(engine, model, device, None, overrides))
     queue.put(_JOBS[job](*args))
 
 

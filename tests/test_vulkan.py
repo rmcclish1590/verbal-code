@@ -127,7 +127,7 @@ class TestPackagesAndMesa:
 class TestStamp:
     def test_reads_the_recorded_uuid(self, tmp_path):
         stamp = tmp_path / "installed-version"
-        stamp.write_text("version=0.1.0\ngpu_backend=rocm\n"
+        stamp.write_text("version=0.1.0\nrepo=/x\n"
                          "vulkan_device=00000000-1200-0000-0000-000000000000\n")
         assert vulkan.stamp_device(str(stamp)) == RX.device_uuid
         stamp.write_text("version=0.1.0\nvulkan_device=none\n")

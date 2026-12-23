@@ -177,12 +177,12 @@ _DOCTOR_HINT = "Run 'verbal-code --doctor' for details."
 
 
 # Approximate float16 weight size of each Whisper model in MiB (parameter
-# count x 2 bytes), plus what decoding needs on top: the HIP/CUDA context,
+# count x 2 bytes), plus what decoding needs on top: the CUDA context,
 # activations and the batched beams. Rough on purpose; the pre-check only
 # has to catch a GPU that is clearly full (MCC-198). int8 halves the
 # weights, float32 doubles them.
 #
-# The overhead is measured (MCC-207, RX 9060 XT, ROCm 7.2, batch_size 8,
+# The overhead is measured (MCC-207, RX 9060 XT, batch_size 8,
 # scripts/benchmark_cpu.py --device cuda). Peak process VRAM: distil-small.en
 # 1326 MiB, distil-large-v3.5 2675, large-v3-turbo 2845. The runtime context
 # alone is ~620 MiB (idle VRAM minus weights) and decoding adds 390-560 MiB,
@@ -242,7 +242,7 @@ def tcpp_vram_need(model: str) -> int:
     """Bytes of free VRAM a transcribe_cpp model needs before it loads:
     its measured peak plus a margin."""
     return (_TCPP_VRAM_PEAK_MIB.get(model, 1024) + _TCPP_VRAM_MARGIN_MIB) * 1024 * 1024
-# The ROCm/CUDA runtime's own host allocation on the first GPU decode
+# The CUDA runtime's own host allocation on the first GPU decode
 # (MCC-207: ~650 MiB) plus slack.
 _GPU_RUNTIME_HOST_MIB = 700
 
@@ -312,12 +312,9 @@ class GpuRequiredError(RuntimeError):
 
 
 def cuda_device_count() -> tuple[int, str]:
-    """(GPUs CTranslate2 can see, why none) — CUDA or ROCm alike. Never
-    raises: a broken GPU build reads as zero devices."""
+    """(NVIDIA GPUs CTranslate2 can see, why none). Never raises: a broken
+    CTranslate2 reads as zero devices."""
     try:
-        from verbal_code import rocm_sdk
-
-        rocm_sdk.preload()  # AMD's own ROCm when installed (MCC-223)
         import ctranslate2
 
         return ctranslate2.get_cuda_device_count(), ""
@@ -325,17 +322,14 @@ def cuda_device_count() -> tuple[int, str]:
         return 0, f"{type(exc).__name__}: {_first_line(exc)}"
 
 
-def _replaced_rocm_reason() -> str | None:
-    """R4.17: the install chose ROCm but the venv's CTranslate2 is PyPI's
-    again (a manual ``pip install -U faster-whisper``). Reads two files."""
+def _no_gpu_reason(error: str) -> _Fallback:
+    """Why CTranslate2 sees no GPU. An AMD card is one Whisper can never use
+    (MCC-257), so that notifies and names the engine that can."""
     from verbal_code import gpu
 
-    if gpu.read_marker() != "rocm":
-        return None
-    if gpu.installed_ct2_flavor()[0] == "rocm":
-        return None
-    return ("GPU backend was replaced by a pip upgrade; "
-            "run `verbal-code --doctor --fix`")
+    if gpu.amd_gpu_present() and gpu.detect().vendor == "none":
+        return _Fallback(gpu.AMD_WHISPER_REASON, warn=True)
+    return _Fallback(f"no usable GPU ({error})" if error else "no usable GPU")
 
 
 def _first_line(exc: BaseException) -> str:
@@ -353,10 +347,10 @@ class WhisperTranscriber(TranscriberBase):
     audio and removes the need for a separate live-streaming pass.
 
     GPU use (MCC-197): ``device`` ``auto`` runs on a GPU CTranslate2 can see
-    (NVIDIA CUDA or AMD ROCm, both called ``cuda`` here) and on CPU
-    otherwise; ``cuda`` insists on the GPU but still falls back so dictation
-    keeps working. Any GPU failure — while loading, warming up, or in the
-    middle of a session — drops to CPU with one log line saying why;
+    (NVIDIA only, MCC-257) and on CPU otherwise; ``cuda`` insists on the GPU
+    but still falls back so dictation keeps working. Any GPU failure — while
+    loading, warming up, or in the middle of a session — drops to CPU with
+    one log line saying why;
     ``device``/``compute_type`` then report what is actually in use and
     ``fallback_reason`` the cause. A fallback for low free VRAM is retried
     (:meth:`retry_gpu`); any other cause stays on CPU for the session.
@@ -451,11 +445,7 @@ class WhisperTranscriber(TranscriberBase):
             return "cpu", _Fallback(
                 f"stt.whisper.device_index is {self.device_index} but only "
                 f"{count} GPU(s) are visible", warn=True)
-        replaced = _replaced_rocm_reason()
-        if replaced:
-            return "cpu", _Fallback(replaced, warn=True)
-        return "cpu", _Fallback(
-            f"no usable GPU ({error})" if error else "no usable GPU")
+        return "cpu", _no_gpu_reason(error)
 
     def _vram_shortfall(self) -> str | None:
         """MCC-198: the reason to skip the GPU when it lacks the free memory
@@ -488,19 +478,15 @@ class WhisperTranscriber(TranscriberBase):
         )
 
     def _gpu_label(self) -> str:
-        """``rocm, gfx1200, idx 0`` for the startup line; best effort."""
+        """``cuda, 8.9, idx 0`` for the startup line; best effort."""
         device = getattr(self, "_gpu_device", None)
         if device is None:
             return f"idx {self.device_index}"
-        backend = "rocm" if device.vendor == "amd" else "cuda"
-        return f"{backend}, {device.target}, idx {self.device_index}"
+        return f"cuda, {device.target}, idx {self.device_index}"
 
     # ── Loading ──
 
     def _build(self, device: str, compute_type: str) -> tuple[Any, Any]:
-        from verbal_code import rocm_sdk
-
-        rocm_sdk.preload()  # before faster_whisper imports ctranslate2
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
         t0 = time.monotonic()
@@ -549,7 +535,7 @@ class WhisperTranscriber(TranscriberBase):
         if device == "cuda":
             compute_type = self._compute_type_for("cuda")
             try:
-                # Construction and warmup in one try: a bad ROCm/CUDA setup
+                # Construction and warmup in one try: a bad CUDA setup
                 # often loads fine and only fails on the first inference.
                 self._construct("cuda", compute_type)
                 self._warmup(strict=True)
@@ -647,7 +633,7 @@ class WhisperTranscriber(TranscriberBase):
     def transcribe_batch(self, audio: np.ndarray) -> str:
         """Run full-utterance transcription and return the joined text.
 
-        A GPU failure mid-session (out of memory, a HIP fault) retries this
+        A GPU failure mid-session (out of memory, a driver fault) retries this
         same audio once on CPU and stays on CPU for the session, so the
         dictation isn't lost. The swap is safe here: Whisper never streams
         live, so this transcriber is only used from the one dictation

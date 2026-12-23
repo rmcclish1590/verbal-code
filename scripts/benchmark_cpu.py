@@ -9,9 +9,8 @@ to load, or crashes is reported and skipped instead of aborting the run.
 Memory (MCC-207): peak RSS, peak host PSS and peak process VRAM are sampled
 through the whole run. Idle PSS/VRAM are read twice: once the model has
 loaded and warmed up, and again after the timed runs ("after use"), which is
-what a running app sits at between dictations: the first real GPU decode
-makes the ROCm/CUDA stack allocate ~650 MB of host memory it keeps.
-``--device cuda`` (or ``cpu,cuda``) also runs Whisper on the GPU; the other
+what a running app sits at between dictations.
+``--device cuda`` (or ``cpu,cuda``) also runs Whisper on an NVIDIA GPU; the other
 engines are CPU-only and run only when ``cpu`` is among the devices, except
 transcribe_cpp, which always runs once, on its Vulkan GPU (MCC-231). A GPU
 row whose model fell back to the CPU is reported as skipped, never as a GPU
@@ -20,10 +19,8 @@ result.
 CPU and GPU time (MCC-224): every timed run also records the CPU seconds the
 child used (``/proc/self/stat``, all threads) and the GPU busy time. GPU time
 comes from the process's own DRM fdinfo engine counters (Vulkan; 0 for a
-CPU-only engine). ROCm work bypasses those counters, so for a ROCm process it
-is amdgpu's device-wide ``gpu_busy_percent`` integrated over the run above
-its idle level, marked ``*`` in the table. ``--app-idle-cpu`` measures a
-running app's idle CPU use instead of benchmarking.
+CPU-only engine). ``--app-idle-cpu`` measures a running app's idle CPU use
+instead of benchmarking.
 
 Idle gap (MCC-225): in real use the GPU idles while you speak, then gets one
 short job, so every timed run waits ``--idle-gap`` seconds (default 5) first,
@@ -104,8 +101,6 @@ GPU_ENGINES = frozenset({"whisper"})  # engines that can run on "cuda"
 FIXED_DEVICE_ENGINES = {"transcribe_cpp": "vulkan"}
 SAMPLE_INTERVAL_S = 0.05  # memory sampler period
 SETTLE_S = 0.5  # pause before the idle-memory reading
-DEVICE_SAMPLE_S = 0.005  # gpu_busy_percent sampler period (ROCm rows)
-DEVICE_BASELINE_READS = 5  # idle gpu_busy_percent reads before each run
 APP_IDLE_SECONDS = 60
 IDLE_GAP_S = 5.0  # default --idle-gap: the pause before every timed run
 PROMPTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -175,9 +170,6 @@ class ModelResult:
     soak_before_vram_mb: float | None = None
     soak_after_vram_mb: float | None = None
     peak_vram_mb: float | None = None
-    # Where gpu_ms comes from: "process" (own fdinfo counters), "device"
-    # (ROCm: the whole GPU's gpu_busy_percent) or None (unreadable).
-    gpu_busy_source: str | None = None
     clips: list[ClipResult] = field(default_factory=list)
     error: str | None = None
 
@@ -377,109 +369,29 @@ class UsageMeter:
     """CPU seconds and GPU busy time of this process over one timed run
     (MCC-224). Every probe is injectable, so tests need no /proc or GPU.
 
-    :meth:`select_source` runs once the model has loaded and picks where
-    GPU time comes from:
-
-    * ``"process"``: the process's own fdinfo engine counters. Vulkan
-      work shows there, and a CPU-only engine reads 0.
-    * ``"device"``: a ROCm process, whose work the counters never see.
-      amdgpu's ``gpu_busy_percent`` for its GPU is sampled through the run
-      and integrated above the idle level read just before it. It covers
-      every process on that GPU, so keep the GPU otherwise idle.
-    * ``None``: neither can be read; the run still completes.
+    GPU time is the process's own fdinfo engine counters: Vulkan work shows
+    there, and a CPU-only engine reads 0. When they can't be read it is
+    None, and the run still completes.
     """
 
-    def __init__(self, cpu=None, engine_ns=None, devices=None, busy=None,
-                 interval: float | None = None):
+    def __init__(self, cpu=None, engine_ns=None):
         from verbal_code import memstats
 
         # Counted over this process and its children (the worker, MCC-235).
         self._cpu = cpu or memstats.tree_cpu_seconds
         self._engine_ns = engine_ns or memstats.tree_gpu_engine_ns
-        self._devices = devices or memstats.tree_gpu_devices
-        self._busy = busy or memstats.device_busy_percent
-        self._interval = DEVICE_SAMPLE_S if interval is None else interval
-        self.source: str | None = None
-        self._pdev: str | None = None
-
-    def select_source(self) -> str | None:
-        if self._engine_ns() is not None:
-            self.source = "process"
-        else:
-            readable = [d for d in self._devices() if self._busy(d) is not None]
-            self._pdev = readable[0] if readable else None
-            self.source = "device" if self._pdev else None
-        return self.source
-
-    def _device_baseline(self) -> float:
-        reads = []
-        for _ in range(DEVICE_BASELINE_READS):
-            value = self._busy(self._pdev)
-            if value is not None:
-                reads.append(value)
-            time.sleep(self._interval)
-        return statistics.median(reads) if reads else 0.0
 
     def measure(self, fn):
         """``(fn(), cpu seconds, GPU busy ms)`` for one call; a value that
         can't be read is None. Only ``fn`` itself is inside the window."""
-        sampler = None
-        if self.source == "device":
-            sampler = _BusyIntegrator(self._busy, self._pdev, self._interval,
-                                      self._device_baseline())
-        ns0 = self._engine_ns() if self.source == "process" else None
+        ns0 = self._engine_ns()
         cpu0 = self._cpu()
-        if sampler:
-            sampler.start()
         value = fn()
-        if sampler:
-            sampler.stop()
         cpu1 = self._cpu()
-        ns1 = self._engine_ns() if self.source == "process" else None
+        ns1 = self._engine_ns()
         cpu_s = None if cpu0 is None or cpu1 is None else cpu1 - cpu0
-        if self.source == "process":
-            gpu_ms = None if ns0 is None or ns1 is None else (ns1 - ns0) / 1e6
-        else:
-            gpu_ms = sampler.busy_ms if sampler else None
+        gpu_ms = None if ns0 is None or ns1 is None else (ns1 - ns0) / 1e6
         return value, cpu_s, gpu_ms
-
-
-class _BusyIntegrator:
-    """Integrates a 0-100 busy reading above ``baseline`` over time, on a
-    thread, into milliseconds of fully busy GPU."""
-
-    def __init__(self, busy, pdev, interval, baseline):
-        self._busy, self._pdev, self._interval = busy, pdev, interval
-        self._baseline = baseline
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._last = 0.0
-        self.busy_ms: float | None = 0.0
-
-    def _sample(self) -> None:
-        value = self._busy(self._pdev)
-        now = time.perf_counter()
-        if value is None:
-            self.busy_ms = None
-        elif self.busy_ms is not None:
-            above = max(value - self._baseline, 0) / 100
-            self.busy_ms += above * (now - self._last) * 1000
-        self._last = now
-
-    def _run(self) -> None:
-        while not self._stop.wait(self._interval):
-            self._sample()
-
-    def start(self) -> None:
-        self._last = time.perf_counter()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join()
-        self._sample()
 
 
 def _median(values: list) -> float | None:
@@ -727,7 +639,6 @@ def benchmark_model(
             idle = _settle_snapshot(sampler)
             result.idle_pss_mb, result.idle_vram_mb = _mb(idle.pss), _mb(idle.vram)
             meter = meter or UsageMeter()
-            result.gpu_busy_source = meter.select_source()
 
             for clip in clips:
                 first: list[float] = []
@@ -760,16 +671,11 @@ def benchmark_model(
 
 def _child(queue, *args) -> None:
     logging.getLogger("verbal_code").setLevel(logging.WARNING)
-    # Measure what the app runs with: its allocator setting (MCC-211) and
-    # its GPU environment for this row's config.
-    from verbal_code.app import apply_ct2_environment
+    # Measure what the app runs with: its allocator setting (MCC-211).
     from verbal_code.memstats import pin_mmap_threshold
 
     pin_mmap_threshold()
-    (engine, model, _clips, _runs, cpu_threads, device, _snap, _soak, overrides,
-     idle_gap, soak_gap, from_released) = args
-    apply_ct2_environment(benchmark_config(engine, model, device, cpu_threads,
-                                           overrides))
+    *_, idle_gap, soak_gap, from_released = args
     queue.put(benchmark_model(*args[:9], idle_gap=idle_gap, soak_gap=soak_gap,
                               from_released=from_released))
 
@@ -821,19 +727,14 @@ def _num(value: float | None) -> str:
     return "-" if value is None else f"{value:.0f}"
 
 
-DEVICE_BUSY_NOTE = (
-    "* GPU ms of a ROCm row: the whole GPU's gpu_busy_percent integrated over "
-    "the run, above its idle level.\n  ROCm work has no per-process counters.")
-
-
 def _cpu_cell(c: ClipResult) -> str:
     return "unread" if c.cpu_s is None else f"{c.cpu_s:.2f}"
 
 
-def _gpu_cell(r: ModelResult, c: ClipResult) -> str:
+def _gpu_cell(c: ClipResult) -> str:
     if c.gpu_ms is None:
         return "unread"
-    return f"{c.gpu_ms:.0f}" + ("*" if r.gpu_busy_source == "device" else "")
+    return f"{c.gpu_ms:.0f}"
 
 
 def _device_label(r: ModelResult) -> str:
@@ -863,7 +764,7 @@ def format_table(results: list[ModelResult]) -> str:
                 f"{c.latency_ms:.0f}",
                 f"{c.rtf:.3f}",
                 _cpu_cell(c),
-                _gpu_cell(r, c),
+                _gpu_cell(c),
                 _num(r.peak_rss_mb) if first else "",
                 _num(r.peak_pss_mb) if first else "",
                 _num(r.idle_pss_mb) if first else "",
@@ -878,8 +779,6 @@ def format_table(results: list[ModelResult]) -> str:
     out = [line(h.ljust(w) for h, w in zip(HEADER, widths, strict=True))]
     out.append(line("-" * w for w in widths))
     out += [line(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
-    if any(r.gpu_busy_source == "device" and not r.error for r in results):
-        out += ["", DEVICE_BUSY_NOTE]
     return "\n".join(out)
 
 
@@ -906,7 +805,7 @@ def format_markdown(results: list[ModelResult]) -> str:
             "-" if r.load_s is None else f"{r.load_s:.1f}",
             _pair([f"{c.latency_ms:.0f}" for c in r.clips]),
             _pair([_cpu_cell(c) for c in r.clips]),
-            _pair([_gpu_cell(r, c) for c in r.clips]),
+            _pair([_gpu_cell(c) for c in r.clips]),
             _num(r.peak_pss_mb), _num(r.idle_pss_mb), _num(r.used_pss_mb),
             _num(r.used_vram_mb), _num(r.peak_vram_mb),
             _pair(["-" if c.wer is None else f"{c.wer:.0%}" for c in r.clips]),
@@ -1315,21 +1214,14 @@ def app_idle_cpu(seconds: float, find=None, cpu=None, sleep=time.sleep):
 
 
 def gpu_status() -> tuple[bool, str]:
-    """(usable, why not) for ``--device cuda`` rows. Detection only reads
-    sysfs and runs short probes; it imports no GPU library."""
+    """(usable, why not) for ``--device cuda`` rows, which need an NVIDIA
+    GPU. Detection only reads sysfs and runs short probes; it imports no
+    GPU library."""
     from verbal_code import gpu
 
     report = gpu.detect()
-    if report.recommended_backend == "cpu":
+    if report.recommended_backend != "cuda":
         return False, f"no usable GPU ({report.runtime_detail})"
-    if report.recommended_backend == "rocm" and gpu.installed_ct2_flavor()[0] != "rocm":
-        return False, "the ROCm build of CTranslate2 is not installed"
-    if report.needs_ld_library_path and gpu.ROCM_LIB_DIR not in os.environ.get(
-            "LD_LIBRARY_PATH", ""):
-        # Children are spawned fresh, so they pick this up (like the launcher).
-        os.environ["LD_LIBRARY_PATH"] = gpu.ROCM_LIB_DIR + (
-            ":" + os.environ["LD_LIBRARY_PATH"]
-            if os.environ.get("LD_LIBRARY_PATH") else "")
     return True, ""
 
 
@@ -1443,7 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--device", type=_devices, default=("cpu",),
         help="cpu, cuda, or cpu,cuda (default cpu). cuda runs Whisper on the "
-             "GPU (NVIDIA or ROCm); other engines are CPU-only",
+             "GPU (NVIDIA only); other engines are CPU-only",
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument(

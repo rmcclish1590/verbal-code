@@ -317,7 +317,6 @@ class TestTemplatePresets:
 
     @staticmethod
     def _template():
-        import os
 
         path = os.path.join(os.path.dirname(__file__), "..", "config.yaml")
         return load_config(path)
@@ -356,7 +355,7 @@ class TestWhisperDeviceConfig:
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(self._config(device=device))
         assert "stt.whisper.device" in caplog.text
-        assert "'cuda' for AMD ROCm" in caplog.text
+        assert "'cuda' is an NVIDIA GPU" in caplog.text
 
     def test_unknown_compute_type_is_rejected(self, caplog):
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
@@ -376,68 +375,11 @@ class TestWhisperDeviceConfig:
         validate_config(self._config(device_index=1))
 
 
-class TestCt2Allocator:
-    """MCC-198: stt.whisper.ct2_allocator reaches CTranslate2."""
-
-    def _write(self, tmp_path, allocator):
-        path = tmp_path / "config.yaml"
-        path.write_text(
-            "hotkey: {}\naudio: {}\nstt:\n  engine: whisper\n  whisper:\n"
-            f"    ct2_allocator: {allocator}\n"
-        )
-        return path
-
-    def test_set_before_faster_whisper_is_imported(self, tmp_path, monkeypatch):
-        import importlib
-
-        from verbal_code import app
-
-        # setenv first so the undo restores "unset" after main() exports it.
-        monkeypatch.setenv("CT2_CUDA_ALLOCATOR", "placeholder")
-        monkeypatch.delenv("CT2_CUDA_ALLOCATOR")
-        path = self._write(tmp_path, "cuda_malloc_async")
-        seen: dict[str, object] = {}
-        real_import = importlib.import_module
-
-        def spy(name, *args, **kwargs):
-            if name in ("faster_whisper", "ctranslate2") and name not in seen:
-                seen[name] = os.environ.get("CT2_CUDA_ALLOCATOR")
-            return real_import(name, *args, **kwargs)
-
-        monkeypatch.setattr(importlib, "import_module", spy)
-        monkeypatch.setattr(app, "_run_test_inject", lambda config: None)
-        monkeypatch.setattr("sys.argv", ["verbal-code", "-c", str(path),
-                                         "--test-inject"])
-        with pytest.raises(SystemExit) as exit_info:
-            main()
-        assert exit_info.value.code == 0
-        assert seen["faster_whisper"] == "cuda_malloc_async"
-
-    def test_exported_variable_wins(self, monkeypatch):
-        from verbal_code.app import apply_ct2_environment
-
-        env = {"CT2_CUDA_ALLOCATOR": "cub_caching"}
-        apply_ct2_environment(
-            {"stt": {"whisper": {"ct2_allocator": "cuda_malloc_async"}}}, env)
-        assert env["CT2_CUDA_ALLOCATOR"] == "cub_caching"
-
-    def test_null_leaves_the_environment_alone(self):
-        from verbal_code.app import apply_ct2_environment
-
-        env: dict[str, str] = {}
-        apply_ct2_environment({"stt": {"whisper": {"ct2_allocator": None}}}, env)
-        assert env == {}
-
-    def test_unknown_allocator_is_rejected(self, caplog):
-        config = {"hotkey": {}, "audio": {},
-                  "stt": {"engine": "whisper", "whisper": {"ct2_allocator": "x"}}}
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(config)
-        assert "ct2_allocator" in caplog.text
-
-
-def test_allocator_does_not_leak_between_tests():
-    assert os.environ.get("CT2_CUDA_ALLOCATOR") != "cuda_malloc_async"
+def test_options_of_the_removed_gpu_path_are_ignored():
+    """MCC-257: a config written before it still loads."""
+    validate_config({"hotkey": {}, "audio": {}, "stt": {
+        "engine": "whisper",
+        "whisper": {"ct2_allocator": "cub_caching", "rocm_hipblaslt": False}}})
 
 
 class TestGpuRequired:
@@ -480,35 +422,3 @@ class TestOnnxOptions:
         if onnx is not None:
             cfg["stt"]["onnx"] = onnx
         validate_config(cfg)
-
-
-class TestRocmHipblaslt:
-    """stt.whisper.rocm_hipblaslt (MCC-211): opt-in rocBLAS without hipBLASLt."""
-
-    def test_false_exports_the_variable(self):
-        from verbal_code.app import apply_ct2_environment
-
-        env: dict = {}
-        apply_ct2_environment({"stt": {"whisper": {"rocm_hipblaslt": False}}}, env)
-        assert env == {"ROCBLAS_USE_HIPBLASLT": "0"}
-
-    @pytest.mark.parametrize("whisper", [{}, {"rocm_hipblaslt": True}])
-    def test_default_and_true_leave_it_alone(self, whisper):
-        from verbal_code.app import apply_ct2_environment
-
-        env: dict = {}
-        apply_ct2_environment({"stt": {"whisper": whisper}}, env)
-        assert "ROCBLAS_USE_HIPBLASLT" not in env
-
-    def test_exported_value_wins(self):
-        from verbal_code.app import apply_ct2_environment
-
-        env = {"ROCBLAS_USE_HIPBLASLT": "1"}
-        apply_ct2_environment({"stt": {"whisper": {"rocm_hipblaslt": False}}}, env)
-        assert env == {"ROCBLAS_USE_HIPBLASLT": "1"}
-
-    def test_non_boolean_exits(self, caplog):
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config({"stt": {"engine": "whisper",
-                                     "whisper": {"rocm_hipblaslt": "no"}}})
-        assert "rocm_hipblaslt" in caplog.text

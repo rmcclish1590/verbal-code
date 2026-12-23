@@ -441,6 +441,22 @@ below as MCC-NN).
   and multi-GPU settings. The repo now runs CI (pytest, ruff, `bash -n`,
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
 
+### Removed
+
+- Whisper on AMD GPUs through ROCm
+  ([MCC-257](https://linear.app/mcclish-products/issue/MCC-257)): the ROCm
+  build of CTranslate2, the 1.4 GB download of AMD's libraries, and the code
+  that detected and repaired them. Parakeet on Vulkan replaced it: it is
+  faster, uses a sixth of the RAM, and doesn't break with a ROCm or OS change.
+  Whisper stays, on the CPU or an NVIDIA GPU. On an AMD GPU it says so once per
+  start and names the engine that uses the GPU. `./update.sh` removes the
+  leftovers from an existing install and prints the space freed (4.6 GB on the
+  reference machine). Gone with it: `verbal-code --doctor --fix`,
+  `--whisper-gpu` and `--gpu-detect`, the installer's "Whisper on your GPU"
+  option (Parakeet on Vulkan is now option 7), the settings
+  `stt.whisper.ct2_allocator` and `rocm_hipblaslt` (ignored if still set), and
+  `VERBAL_CODE_GPU_BACKEND` / `VERBAL_CODE_ROCM_SDK`.
+
 ### Changed
 
 - A fresh install on a machine with a Vulkan GPU now defaults to Parakeet TDT

@@ -155,7 +155,7 @@ def _int(value):
 
 def make_app(engine: str, model: str, scratch: str, tap: LogTap):
     from verbal_code import gpu, vulkan
-    from verbal_code.app import VerbalCode, apply_ct2_environment, load_config
+    from verbal_code.app import VerbalCode, load_config
     from verbal_code.memstats import pin_mmap_threshold
     from verbal_code.transcriber import apply_selection
 
@@ -177,7 +177,6 @@ def make_app(engine: str, model: str, scratch: str, tap: LogTap):
         stamp = os.path.join(scratch, "installed-version")
         shutil.copy(gpu.STAMP_FILE, stamp)
         vulkan.STAMP_FILE = stamp
-    apply_ct2_environment(config)
     pin_mmap_threshold()
 
     logger = logging.getLogger("verbal_code")
