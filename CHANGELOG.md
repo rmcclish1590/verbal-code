@@ -459,6 +459,12 @@ below as MCC-NN).
 
 ### Changed
 
+- `./install.sh` and `./update.sh` list the system packages that are missing,
+  with the reason for each, and ask for `sudo` once, for that list only
+  ([MCC-258](https://linear.app/mcclish-products/issue/MCC-258)). With nothing
+  missing they never ask. No GPU package or repository is on the list.
+  `portaudio19-dev` is no longer installed: nothing used it. README has the
+  full list, and which packages Linux Mint 27 ships.
 - A fresh install on a machine with a Vulkan GPU now defaults to Parakeet TDT
   0.6B v2 on the GPU
   ([MCC-252](https://linear.app/mcclish-products/issue/MCC-252)): faster than
@@ -504,6 +510,10 @@ below as MCC-NN).
 
 ### Fixed
 
+- The installer works on a new system whose package lists were never
+  refreshed: it no longer picks the old indicator package there, and it runs
+  `apt-get update` before installing. A package that was removed but not purged
+  counts as missing (MCC-258).
 - Switching to an engine your config had no section for no longer moves the
   comments of the next section below the new one (MCC-255).
 - "hello new line" lost its line break in GTK editors and LibreOffice on Mint

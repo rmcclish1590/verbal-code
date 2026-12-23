@@ -57,27 +57,35 @@ USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 # distribution that marks each one as installed.
 declare -A EXTRA_PACKAGES=([moonshine]=useful-moonshine-onnx [vosk]=vosk)
 
-# ── System packages ──
+# ── System packages (MCC-258) ──
+# Everything the app needs from the system. The GPU needs nothing here:
+# Mesa's Vulkan driver and the loader come with the desktop. README →
+# "System packages" says which of these Linux Mint 27 ships; keep it in step.
 APT_PACKAGES=(
     xdotool
     xclip
     libportaudio2
-    portaudio19-dev
     python3-gi
+    gir1.2-ayatanaappindicator3-0.1
     libnotify-bin
     python3-venv
     python3-dev
+    gcc
 )
 
-# Prefer the maintained Ayatana indicator library; older releases only ship
-# the legacy AppIndicator3. The tray code accepts either at runtime.
-add_indicator_package() {
-    if apt-cache show gir1.2-ayatanaappindicator3-0.1 &>/dev/null; then
-        APT_PACKAGES+=(gir1.2-ayatanaappindicator3-0.1)
-    else
-        APT_PACKAGES+=(gir1.2-appindicator3-0.1)
-    fi
-}
+# Why each one is needed, for the list shown before sudo asks.
+declare -A PACKAGE_REASONS=(
+    [xdotool]="types the text into the focused window"
+    [xclip]="pastes long dictations through the clipboard"
+    [libportaudio2]="records from the microphone"
+    [python3-gi]="draws the tray icon"
+    [gir1.2-ayatanaappindicator3-0.1]="shows the tray icon in the panel"
+    [libnotify-bin]="shows notifications"
+    [python3-venv]="creates the app's own Python environment"
+    [python3-dev]="compiles evdev, which reads the hotkey"
+    [gcc]="compiles evdev, which reads the hotkey"
+    [ydotool]="types the text on Wayland"
+)
 
 # ── Wayland (MCC-219) ──
 # Same test as hotkeys.is_wayland_session().
@@ -111,24 +119,36 @@ wayland_hints() {
     fi
 }
 
-# Prints the APT_PACKAGES that aren't installed, one per line.
+# Prints the APT_PACKAGES that aren't installed, one per line. A package
+# removed but not purged still has a dpkg entry, so its status is checked.
 missing_apt_packages() {
     local pkg
     for pkg in "${APT_PACKAGES[@]}"; do
-        dpkg -s "$pkg" &>/dev/null || echo "$pkg"
+        [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" = installed ] \
+            || echo "$pkg"
     done
 }
 
+# Lists what is missing and why, then runs sudo once, for that list only.
+# With nothing missing, sudo never runs. The package lists are refreshed in
+# the same call: a new system has none, or stale ones that point at files
+# the archive no longer has.
 install_missing_apt_packages() {
-    local missing
+    local missing pkg
     mapfile -t missing < <(missing_apt_packages)
-    if [ ${#missing[@]} -gt 0 ]; then
-        info "Installing system packages: ${missing[*]}"
-        sudo apt install -y "${missing[@]}"
-        ok "System packages installed"
-    else
+    if [ ${#missing[@]} -eq 0 ]; then
         ok "All system packages already installed"
+        return 0
     fi
+    info "Verbal Code needs these system packages, which are not installed:"
+    for pkg in "${missing[@]}"; do
+        printf '  %-33s %s\n' "$pkg" "${PACKAGE_REASONS[$pkg]:-}"
+    done
+    info "Installing them needs sudo, once, for this list only."
+    # shellcheck disable=SC2016  # $@ belongs to the inner shell
+    sudo sh -c 'apt-get update -q || true; exec apt-get install -y "$@"' sh "${missing[@]}" \
+        || fail "The system packages were not installed. Run: sudo apt install ${missing[*]}, then run this script again."
+    ok "System packages installed"
 }
 
 # ── The running app ──

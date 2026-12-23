@@ -43,7 +43,6 @@ case "$DICT_STATE" in
 esac
 
 # ── System dependencies (APT_PACKAGES in scripts/install-lib.sh) ──
-add_indicator_package
 add_wayland_packages
 install_missing_apt_packages
 

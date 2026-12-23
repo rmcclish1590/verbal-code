@@ -19,6 +19,7 @@ The final text is injected directly into the focused input field using `xdotool`
 ## Quick Start
 
 ```bash
+sudo apt install git      # Linux Mint doesn't ship it
 git clone <this-repo> verbal-code
 cd verbal-code
 chmod +x install.sh
@@ -1116,7 +1117,7 @@ The method, the baseline and each fix's numbers are in
   another Ubuntu-based desktop; Wayland needs the setup below
 - Python 3.10–3.14
 - A working microphone
-- `xdotool` (installed automatically by `install.sh`)
+- The [system packages](#system-packages) below (`install.sh` installs them)
 - Optional GPU acceleration: a GPU with a Vulkan driver, or for Whisper an
   NVIDIA GPU with the CUDA 12 libraries (see [GPU acceleration](#gpu-acceleration))
 
@@ -1146,6 +1147,31 @@ command; it types again as soon as the daemon runs, without restarting
 Verbal Code. If the hotkey can't read the keyboard, the tray shows the
 error state and a notification gives the `usermod` command.
 
+### System packages
+
+This is everything the app needs from the system. The installer lists what is
+missing, with the reason, and asks for `sudo` once, for that list only. With
+nothing missing it never asks, and neither does `./update.sh`. It adds no
+repository and installs no GPU package.
+
+| Package | Used for | On Linux Mint 27 |
+|---|---|---|
+| `xdotool` | typing the text into the focused window | added |
+| `xclip` | pasting long dictations through the clipboard | added |
+| `gir1.2-ayatanaappindicator3-0.1` | the tray icon in the panel | added |
+| `python3-venv` | the app's own Python environment | added |
+| `python3-dev` | compiling `evdev`, which reads the hotkey | added |
+| `ydotool` | typing on Wayland | added, on a Wayland session only |
+| `gcc` | compiling `evdev` | shipped |
+| `libportaudio2` | recording from the microphone | shipped |
+| `python3-gi` | the tray icon | shipped |
+| `libnotify-bin` | notifications | shipped |
+| `libvulkan1`, `mesa-vulkan-drivers` | the GPU | shipped; only checked |
+
+"Shipped" is from the package manifest on the Linux Mint 27 Cinnamon ISO. If
+one of the two GPU packages is missing, the installer says so and prints the
+command; it doesn't install it.
+
 ## Troubleshooting
 
 **`verbal-code` doesn't start after an OS upgrade (`No module named verbal_code`, or "Verbal Code can't start"):**
@@ -1173,7 +1199,7 @@ Run `verbal-code --list-devices` to see available inputs. Set `audio.device` in 
 If the app says an engine's package isn't installed, run the installer again (it upgrades the existing venv). Parakeet, sherpa and whisper are always installed; moonshine and vosk are optional extras — choose them in the installer, or install manually from the repo: `~/.local/share/verbal-code/venv/bin/pip install -e '.[moonshine,vosk]'`
 
 **`Python.h: No such file or directory` / "Failed building wheel for evdev" during install:**
-`pynput` pulls in `evdev`, which compiles from source on Python versions without a prebuilt wheel and needs the Python development headers. Install them and re-run the installer: `sudo apt install -y python3-dev` (current `install.sh` does this automatically).
+`pynput` pulls in `evdev`, which compiles from source on Python versions without a prebuilt wheel and needs the Python development headers. Install them and re-run the installer: `sudo apt install python3-dev gcc` (`install.sh` does this automatically).
 
 ## License
 
