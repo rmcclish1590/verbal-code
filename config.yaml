@@ -133,7 +133,7 @@ stt:
     n_threads: 2
     # auto: the Vulkan GPU. When it can't be used (no device, a failed load,
     # a failure mid-dictation) Verbal Code switches to the same Parakeet
-    # model on the CPU (the parakeet engine), retries the dictation there,
+    # model file on the CPU, retries the dictation there,
     # shows one notification with the reason, and tries the GPU again after
     # later dictations. "cpu" uses the CPU model from the start.
     device: "auto"

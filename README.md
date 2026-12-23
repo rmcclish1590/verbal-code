@@ -182,7 +182,7 @@ stt:
   transcribe_cpp:
     model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
     n_threads: 2             # CPU threads per transcription (1-64)
-    device: "auto"           # auto|cpu: cpu = the same model on the CPU (onnx)
+    device: "auto"           # auto|cpu: cpu = the same model on the CPU
     gpu_required: false      # true = an error instead of the CPU fallback
 ```
 
@@ -252,8 +252,8 @@ app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
   seventh of the RAM (see [GPU acceleration](#gpu-acceleration)). Batch on
   release, or [live typing](#live-typing). Needs a Vulkan GPU driver (Mesa's RADV on AMD). When the GPU
   can't be used (no device, a failed load, a failure in the middle of a
-  dictation), it switches to the same Parakeet model on the CPU (the
-  parakeet engine), retries the dictation there so no text is lost, shows
+  dictation), it runs the same model file on the CPU (165 / 617 ms for a
+  3.8 / 15 s dictation, 1.1 GB of RAM, the same accuracy), retries the dictation there so no text is lost, shows
   one notification with the reason, and tries the GPU again after later
   dictations. The tray then says "on CPU". `gpu_required: true` turns the
   fallback into an error instead, as for Whisper. With a Vulkan GPU it is the default

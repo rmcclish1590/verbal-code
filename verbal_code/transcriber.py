@@ -231,14 +231,14 @@ _UNKNOWN_HOST_PEAK_MIB = 1500
 # use, peaks at 905 MiB on a TCPP_CHUNK_SECONDS (30 s) piece (MCC-243; 770
 # on the 21 s clip MCC-239 measured), and the whole process peaks at
 # 138-143 MB of PSS (the weights are memory-mapped, MCC-239). The load requires the peak
-# plus a margin to be free; the CPU fallback is the onnx Parakeet model.
+# plus a margin to be free. On the CPU the worker holds the weights in RAM
+# (1,100 MiB of PSS with 6 threads, MCC-260).
 _TCPP_VRAM_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 910,
                                        "parakeet-unified-en-0.6b": 910}
 _TCPP_HOST_PEAK_MIB: dict[str, int] = {"parakeet-tdt-0.6b-v2": 150,
                                        "parakeet-unified-en-0.6b": 150}
 _TCPP_VRAM_MARGIN_MIB = 128
-_TCPP_CPU_MODEL = {"parakeet-tdt-0.6b-v2": "nemo-parakeet-tdt-0.6b-v2",
-                   "parakeet-unified-en-0.6b": "nemo-parakeet-tdt-0.6b-v2"}
+_TCPP_CPU_HOST_PEAK_MIB = 1250
 
 
 def tcpp_vram_need(model: str) -> int:
@@ -260,9 +260,7 @@ def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
         if on_gpu:
             return (_TCPP_HOST_PEAK_MIB.get(model, 300) * mib,
                     tcpp_vram_need(model))
-        cpu_model = _TCPP_CPU_MODEL.get(model, model)
-        return _HOST_PEAK_MIB.get(("parakeet", cpu_model),
-                                  _UNKNOWN_HOST_PEAK_MIB) * mib, 0
+        return _TCPP_CPU_HOST_PEAK_MIB * mib, 0
     if engine == "whisper":
         weights = _WHISPER_FP16_WEIGHTS_MIB.get(model, _UNKNOWN_MODEL_FP16_MIB)
         if on_gpu:
@@ -1358,9 +1356,6 @@ class SherpaOnnxTranscriber(TranscriberBase):
 
 
 TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
-#: The onnx Parakeet model transcribe_cpp falls back to on the CPU (MCC-233):
-#: the same model, so results stay comparable.
-TCPP_CPU_FALLBACK_MODEL = "nemo-parakeet-tdt-0.6b-v2"
 TCPP_DEVICES = ("auto", "cpu")
 #: The model that types while the user speaks (MCC-254): what transcribe_cpp
 #: loads when stt.streaming_enabled is on, whatever its ``model`` says,
@@ -1384,13 +1379,14 @@ class TranscribeCppTranscriber(TranscriberBase):
     15 s clips, 136 MB host RAM and 707 MiB VRAM in use.
 
     CPU fallback (MCC-233), Whisper's pattern (MCC-206): no usable Vulkan
-    device, a failed load, or a failure during a dictation moves to the onnx
-    Parakeet engine on the CPU, and a dictation in progress is retried
+    device, a failed load, or a failure during a dictation moves to the same
+    model file on the CPU, in a worker of its own (MCC-260), and a
+    dictation in progress is retried
     there with the same audio. ``fallback_notify`` asks the app for one
     notification per move off the GPU. ``gpu_retry_pending`` makes the app
     call :meth:`retry_gpu` after dictations. ``gpu_required`` raises
     :class:`GpuRequiredError` instead of falling back. ``device: cpu`` runs
-    the onnx engine from the start, without a fallback notice.
+    on the CPU from the start, without a fallback notice.
 
     Live typing: :meth:`transcribe_stream` yields committed text, which can
     end inside a word (``stream_yields_fragments``). There is no streaming on
@@ -1406,7 +1402,8 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     #: How the app names this engine in fallback notifications.
     display_name = "Parakeet"
-    #: Builds the Vulkan engine. None: tcpp_worker.WorkerEngine, the model
+    #: Builds an engine, on Vulkan or with ``backend="cpu"``. None:
+    #: tcpp_worker.WorkerEngine, the model
     #: in a worker process (MCC-235). Tests put tcpp_engine.Engine here to
     #: run it in-process against a fake library.
     engine_factory: Any = None
@@ -1444,11 +1441,12 @@ class TranscribeCppTranscriber(TranscriberBase):
         self._stream_closed = threading.Event()
         self._stream_closed.set()
         self._abandoned = False  # a stream reset() found open
-        #: Threads for the CPU fallback model (stt.cpu_threads).
-        self.cpu_threads = cpu_threads
+        #: Threads when the model runs on the CPU (stt.cpu_threads). One per
+        #: physical core was the fastest; twice that took 3-4 times as long.
+        self.cpu_threads = cpu_threads or physical_core_count()
         #: Where the model runs: "vulkan" (the tray shows "on GPU") or "cpu".
         self.device = "cpu" if requested_device == "cpu" else "vulkan"
-        self.compute_type = "Q8_0" if self.device == "vulkan" else "int8"
+        self.compute_type = "Q8_0"
         #: Why it runs on the CPU although the GPU was wanted, or None.
         self.fallback_reason: str | None = None
         #: A move off the GPU the app hasn't notified yet; the app clears it.
@@ -1462,7 +1460,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         # stay on the CPU until the model reloads instead of flapping.
         self._retried = False
         self._engine: Any = None  # tcpp_worker.WorkerEngine on Vulkan
-        self._cpu: Any = None  # ParakeetTranscriber on the CPU fallback
+        self._cpu: Any = None  # the same, on the CPU
         self._lock = threading.Lock()
         # Held across "is a model loaded?" and the use of it, and while the
         # model is replaced (fallback, retry); taken before _lock.
@@ -1470,8 +1468,8 @@ class TranscribeCppTranscriber(TranscriberBase):
 
     # ── Loading ──
 
-    def _build_engine(self) -> Any:
-        """A loaded, warmed-up Vulkan engine; raises on any failure."""
+    def _build_engine(self, backend: str = "vulkan") -> Any:
+        """A loaded, warmed-up engine; raises on any failure."""
         from verbal_code import gguf_models
 
         path = gguf_models.ensure_downloaded(self.model_name)
@@ -1484,9 +1482,12 @@ class TranscribeCppTranscriber(TranscriberBase):
                 raise RuntimeError("transcribe.cpp is not installed; run "
                                    "./update.sh")
             from verbal_code.tcpp_worker import WorkerEngine as factory
-        engine = factory(path, n_threads=self.n_threads,
-                         device_uuid=self.device_uuid,
-                         vram_need=tcpp_vram_need(self.model_name))
+        if backend == "cpu":
+            engine = factory(path, n_threads=self.cpu_threads, backend="cpu")
+        else:
+            engine = factory(path, n_threads=self.n_threads,
+                             device_uuid=self.device_uuid,
+                             vram_need=tcpp_vram_need(self.model_name))
         try:
             engine.load()
         except BaseException:
@@ -1537,20 +1538,21 @@ class TranscribeCppTranscriber(TranscriberBase):
                 logger.debug("Memory report failed: %s", exc)
 
     def _on_gpu(self) -> None:
-        self.device, self.compute_type = "vulkan", "Q8_0"
+        self.device = "vulkan"
         self.fallback_reason = None
         self.fallback_notify = False
         self.gpu_retry_pending = False
 
     def _load_cpu(self) -> None:
-        """The onnx Parakeet engine on the CPU, loaded and warmed up."""
-        cpu = ParakeetTranscriber(
-            model_name=TCPP_CPU_FALLBACK_MODEL, cpu_threads=self.cpu_threads,
-            sample_rate=self.sample_rate)
-        cpu.load_model()
+        """The same model on the CPU, loaded and warmed up."""
+        t0 = time.monotonic()
+        cpu = self._build_engine("cpu")
         with self._lock:
             self._cpu = cpu
-        self.device, self.compute_type = "cpu", "int8"
+        self.device = "cpu"
+        logger.info("transcribe.cpp model loaded on the CPU in %.2fs "
+                    "(threads=%d)", time.monotonic() - t0, self.cpu_threads)
+        self._memory_event("after worker start")
 
     def _require_gpu(self, fallback: _Fallback) -> None:
         """gpu_required: nothing stays loaded, and the next load or
@@ -1589,10 +1591,9 @@ class TranscribeCppTranscriber(TranscriberBase):
             engine, self._engine = self._engine, None
             cpu, self._cpu = self._cpu, None
         self._stream_closed.set()
-        if engine is not None:
-            engine.close()
-        if cpu is not None:
-            cpu.unload_model()
+        for loaded in (engine, cpu):
+            if loaded is not None:
+                loaded.close()
         gc.collect()
 
     @property
@@ -1634,7 +1635,7 @@ class TranscribeCppTranscriber(TranscriberBase):
                 self._drop_stream()
             if self._engine is not None:
                 try:
-                    return self._transcribe_vulkan(audio)
+                    return self._transcribe_with(self._engine, audio)
                 except Exception as exc:  # noqa: BLE001 — retried on the CPU
                     self._release()
                     if getattr(exc, "crashed", False):
@@ -1642,11 +1643,18 @@ class TranscribeCppTranscriber(TranscriberBase):
                     self._fall_back_to_cpu(
                         self._gpu_failure(exc, "GPU transcription failed"),
                         mid_session=True)
-            return self._cpu.transcribe_batch(audio)
+            try:
+                return self._transcribe_with(self._cpu, audio)
+            except Exception as exc:
+                if getattr(exc, "crashed", False):
+                    self._release()  # the next dictation loads a model again
+                    self._memory_event("after worker crash")
+                raise
 
     def _ensure_loaded(self) -> None:
         """Under _load_lock: a model is loaded, and its worker is alive."""
-        if self._engine is not None and not getattr(self._engine, "alive", True):
+        loaded = self._engine or self._cpu
+        if loaded is not None and not getattr(loaded, "alive", True):
             # It died between dictations (MCC-242): not a failure of
             # this dictation, so start a new one rather than fall back.
             logger.warning("The transcribe.cpp worker exited while idle; "
@@ -1725,9 +1733,9 @@ class TranscribeCppTranscriber(TranscriberBase):
             logger.debug("Dropping a stream failed: %s", type(exc).__name__)
         self._stream_closed.set()
 
-    def _transcribe_vulkan(self, audio: np.ndarray) -> str:
+    def _transcribe_with(self, engine: Any, audio: np.ndarray) -> str:
         """Cut at quiet points into windows of at most
-        ``TCPP_CHUNK_SECONDS``, as the onnx engine does at 25 s."""
+        ``TCPP_CHUNK_SECONDS``."""
         from verbal_code.audio import split_at_quiet_points
 
         audio = np.asarray(audio, dtype=np.float32)
@@ -1743,7 +1751,7 @@ class TranscribeCppTranscriber(TranscriberBase):
             ):
                 if len(segment) / self.sample_rate < _PARAKEET_MIN_SECONDS:
                     continue
-                text = self._engine.transcribe(segment)
+                text = engine.transcribe(segment)
                 if text:
                     parts.append(text)
         logger.info("transcribe.cpp transcription done in %.2fs",
@@ -1753,7 +1761,8 @@ class TranscribeCppTranscriber(TranscriberBase):
     def retry_gpu(self) -> bool:
         """After a fallback, try the GPU again (the app calls this after a
         dictation, on its own thread). The Vulkan model is built beside the
-        CPU one (~140 MB of RAM) and swapped in only if the CPU model is
+        CPU one (a second worker, ~140 MB of RAM) and swapped in only if the
+        CPU model is
         still the one loaded. A failure ends the retries until the next
         model load. Returns True when it moved to the GPU."""
         if not self.gpu_retry_pending or self.device != "cpu":
@@ -1781,7 +1790,7 @@ class TranscribeCppTranscriber(TranscriberBase):
                 self._engine, self._cpu = engine, None
             self._on_gpu()
             self._retried = True
-        cpu_before.unload_model()
+        cpu_before.close()
         gc.collect()
         logger.info("transcribe.cpp is back on the GPU")
         self._memory_event("after worker start")

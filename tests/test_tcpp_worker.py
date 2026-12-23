@@ -43,6 +43,9 @@ def backends():
 
 
 class _Session:
+    def __init__(self, where):
+        self.where = where
+
     def run(self, pcm):
         if pcm.any():
             if os.environ.get("FAKE_TC_SLOW"):
@@ -51,7 +54,8 @@ class _Session:
                 raise RuntimeError("vk::DeviceLostError")
         if _handler:
             _handler(2, "fake: ran %d samples" % len(pcm))
-        return types.SimpleNamespace(text=" heard %d samples " % len(pcm))
+        return types.SimpleNamespace(
+            text=" heard %d samples%s " % (len(pcm), self.where))
 
     def close(self):
         pass
@@ -61,10 +65,12 @@ class Model:
     def __init__(self, path, *, backend, device, no_mmap=False):
         if os.environ.get("FAKE_TC_FAIL_LOAD"):
             raise RuntimeError("fake load failure")
-        self.device = device
+        self.device = device or types.SimpleNamespace(
+            kind="cpu", description="CPU", device_uuid=None, device_id=None)
+        self.where = " on the CPU" if backend == "cpu" else ""
 
     def session(self, n_threads):
-        return _Session()
+        return _Session(self.where)
 
     def close(self):
         pass
@@ -222,6 +228,23 @@ def _dies_during_the_call(t, monkeypatch) -> None:
                                   and self._proc.poll() is None)))
 
 
+def test_a_cpu_worker_never_starts_the_vulkan_driver(worker_env, monkeypatch):
+    """MCC-260: the library starts Vulkan when it is imported, so a driver
+    that crashes there would take the CPU fallback down too."""
+    from verbal_code import tcpp_worker
+
+    seen = []
+    real = subprocess.Popen
+    monkeypatch.setattr(tcpp_worker.subprocess, "Popen",
+                        lambda *a, **k: seen.append(k["env"]) or real(*a, **k))
+    for backend in ("cpu", "vulkan"):
+        engine = WorkerEngine(__file__, env=worker_env, backend=backend)
+        engine.load()
+        engine.close()
+    assert seen[0]["VK_DRIVER_FILES"] == seen[0]["VK_ICD_FILENAMES"] == os.devnull
+    assert "VK_DRIVER_FILES" not in seen[1]
+
+
 class TestCrashIsAGpuFailure:
     """A crashed worker goes through the MCC-233 fallback."""
 
@@ -241,26 +264,13 @@ class TestCrashIsAGpuFailure:
             self, transcriber, monkeypatch):
         import verbal_code.transcriber as transcriber_module
 
-        class Cpu:
-            def __init__(self, **kwargs):
-                pass
-
-            def load_model(self):
-                pass
-
-            def transcribe_batch(self, audio):
-                return "from the CPU"
-
-            def unload_model(self):
-                pass
-
-        monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", Cpu)
         t = transcriber_module.create_transcriber(
             {"stt": {"engine": "transcribe_cpp"}})
         t.load_model()
         first = t._engine.pid
         _dies_during_the_call(t, monkeypatch)
-        assert t.transcribe_batch(np.ones(16000, np.float32)) == "from the CPU"
+        assert t.transcribe_batch(np.ones(16000, np.float32)) == \
+            "heard 16000 samples on the CPU"
         assert t.device == "cpu" and "worker stopped" in t.fallback_reason
         assert t.fallback_notify and t.gpu_retry_pending
         assert t.retry_gpu()
