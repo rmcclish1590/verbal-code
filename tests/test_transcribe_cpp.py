@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import tomllib
 import types
 
 import numpy as np
@@ -351,7 +352,6 @@ class TestDownload:
 
 class TestWheels:
     def test_pyproject_pins_match(self):
-        tomllib = pytest.importorskip("tomllib")  # Python 3.11+
         with open(os.path.join(REPO, "pyproject.toml"), "rb") as f:
             project = tomllib.load(f)["project"]
         extra = project["optional-dependencies"]["transcribe-cpp"]

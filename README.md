@@ -28,15 +28,13 @@ chmod +x install.sh
 
 ### Supported platforms
 
-| Linux Mint | Ubuntu base | Python | Sessions tested |
-|---|---|---|---|
-| 22 | 24.04 (noble) | 3.12 | X11 |
-| 27 | 26.04 (resolute) | 3.14 | X11; Wayland set up as in [Wayland](#wayland), not yet checked end to end |
+Linux Mint 27 (Cinnamon, Python 3.14), on X11. Wayland is set up as in
+[Wayland](#wayland), but not yet checked end to end. On any other release the
+installer says it isn't supported and asks before it continues
+(`VERBAL_CODE_ANY_RELEASE=1` answers yes); it needs Python 3.14 either way.
+CI runs the test suite on Ubuntu 26.04, which Mint 27 is built on.
 
-Other Ubuntu-based desktops with Python 3.10–3.14 should work too; CI runs
-the test suite on 3.10, 3.12 and 3.14. Moving from one Mint release to the
-next breaks the install until you run one command: see
-[After upgrading Linux Mint](#after-upgrading-linux-mint).
+The last version for Mint 22 is commit `5938b90`.
 
 The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus any optional extras (moonshine, vosk), config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
@@ -106,27 +104,11 @@ GPU engine can't type live yet.
 
 ### After upgrading Linux Mint
 
-A major upgrade (Mint 22 → 27) replaces the system Python (3.12 → 3.14).
-The app's venv was built for the old one, so it stops working:
-
-- `verbal-code` in a terminal prints `verbal-code: Verbal Code can't
-  start: it was installed for Python 3.12, and this system now runs Python
-  3.14 …` along with the command that fixes it. Started from the menu or at
-  login, the same text appears as a desktop notification. (A launcher from
-  before this release just fails with `No module named verbal_code`.)
-- `./update.sh --dry-run` says `The existing install was built for Python
-  3.12, which this system no longer has`.
-
-The repair is one command in the checkout you installed from:
-
-```bash
-cd ~/path/to/verbal-code && ./update.sh
-```
-
-It rebuilds the venv on the new Python with the optional engines you had
-(moonshine, vosk) and checks that the app starts. Your config, saved hotkey and model, dictionary, logs and
-downloaded models are kept as they are; the script checksums them before
-and after. If the rebuild fails, the old venv is put back.
+A major upgrade (such as Mint 22 → 27) replaces the system Python, and the app
+stops with "Verbal Code can't start: it was installed for Python …". Run
+`./update.sh` in the checkout you installed from. It rebuilds the app for the
+new Python and keeps your config, dictionary, optional engines and downloaded
+models.
 
 To uninstall:
 
@@ -1113,9 +1095,9 @@ The method, the baseline and each fix's numbers are in
 
 ## Requirements
 
-- Linux Mint 22 or 27 (see [Supported platforms](#supported-platforms)), or
-  another Ubuntu-based desktop; Wayland needs the setup below
-- Python 3.10–3.14
+- Linux Mint 27 (see [Supported platforms](#supported-platforms)); Wayland needs
+  the setup below
+- Python 3.14
 - A working microphone
 - The [system packages](#system-packages) below (`install.sh` installs them)
 - Optional GPU acceleration: a GPU with a Vulkan driver, or for Whisper an

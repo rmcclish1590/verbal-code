@@ -51,7 +51,7 @@ class TestTable:
 
     def test_parse_mesa(self):
         assert vulkan_workarounds.parse_mesa("26.2.4-1ubuntu1~26.04.1") == (26, 2, 4)
-        assert vulkan_workarounds.parse_mesa("1:25.0.7-0ubuntu0.24.04.2") == (25, 0, 7)
+        assert vulkan_workarounds.parse_mesa("1:25.0.7-0ubuntu0.2") == (25, 0, 7)
         assert vulkan_workarounds.parse_mesa(None) is None
         assert vulkan_workarounds.parse_mesa("unknown") is None
 

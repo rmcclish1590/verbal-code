@@ -100,7 +100,7 @@ def test_dangling_interpreter_names_the_repair(launcher):
 
 
 def test_interpreter_now_a_newer_python_names_both_versions(launcher):
-    # Mint 22 -> 27: venv/bin/python -> /usr/bin/python3 now starts 3.14,
+    # An OS upgrade: venv/bin/python -> /usr/bin/python3 now starts 3.14,
     # but the venv's packages are under lib/python3.12.
     launcher.python("3.14", venv_lib="3.12")
     result = launcher.run()

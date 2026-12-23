@@ -176,7 +176,7 @@ class _CpuParakeet:
     until the test opens it."""
 
     supports_live_streaming = False
-    made: list["_CpuParakeet"] = []
+    made: list[_CpuParakeet] = []
     load_gate: threading.Event | None = None
 
     def __init__(self, model_name=CPU_MODEL, **kwargs):

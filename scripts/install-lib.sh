@@ -57,6 +57,31 @@ USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 # distribution that marks each one as installed.
 declare -A EXTRA_PACKAGES=([moonshine]=useful-moonshine-onnx [vosk]=vosk)
 
+# ── The one supported release (MCC-259) ──
+SUPPORTED_RELEASE="Linux Mint 27"
+
+# Asks before installing on anything else. OS_RELEASE is for the tests.
+# Without a terminal the answer is no, unless VERBAL_CODE_ANY_RELEASE=1.
+check_release() {
+    local name answer=""
+    # shellcheck disable=SC1090  # the system's own file
+    name=$(. "${OS_RELEASE:-/etc/os-release}" 2>/dev/null \
+        && echo "${NAME:-} ${VERSION_ID:-}") || true
+    case "$name" in
+        "$SUPPORTED_RELEASE" | "$SUPPORTED_RELEASE".*) return 0 ;;  # 27, 27.1, ...
+    esac
+    warn "${name:-This system} is not supported: Verbal Code is built and tested for $SUPPORTED_RELEASE only."
+    if [ "${VERBAL_CODE_ANY_RELEASE:-}" = 1 ]; then
+        info "Continuing, because VERBAL_CODE_ANY_RELEASE=1 is set."
+        return 0
+    fi
+    read -rp "Continue anyway? [y/N]: " answer || true
+    case "$answer" in
+        [yY] | [yY][eE][sS]) ;;
+        *) fail "Nothing was installed. To skip this question: VERBAL_CODE_ANY_RELEASE=1 ./install.sh" ;;
+    esac
+}
+
 # ── System packages (MCC-258) ──
 # Everything the app needs from the system. The GPU needs nothing here:
 # Mesa's Vulkan driver and the loader come with the desktop. README →
@@ -239,8 +264,8 @@ read_stamp() {  # key
 }
 
 # ── The venv's Python (MCC-217) ──
-# An OS upgrade replaces the system Python (3.12 on Linux Mint 22, 3.14 on
-# Mint 27), and the venv stays bound to the old one: its interpreter
+# An OS upgrade replaces the system Python (Linux Mint 27 has 3.14), and
+# the venv stays bound to the old one: its interpreter
 # symlink dangles, or it now starts the new python3, which can't see the
 # packages under the venv's old lib/python3.X. Either way nothing in it
 # imports, and the venv can only be rebuilt.
@@ -398,11 +423,10 @@ deploy_package() {  # repo extras
 # ── Dependency conflicts (MCC-202) ──
 # The venv uses --system-site-packages (the tray needs the system's GTK
 # bindings), so pip also sees every distro Python package, and those can
-# conflict among themselves: Linux Mint 22's yt-dlp 2024.4.9 wants
-# websockets>=12 next to its websockets 10.4. pip then prints
-# "ERROR: pip's dependency resolver does not currently take into account
-# ..." after any install that touches one of yt-dlp's dependencies (brotli,
-# on a fresh venv). That is not Verbal Code's problem and must not fail a
+# have unmet requirements: Linux Mint 27's proto-plus wants protobuf<7, and
+# the venv holds a newer one. pip then prints "ERROR: pip's dependency
+# resolver does not currently take into account ..." after an install that
+# touches protobuf. That is not Verbal Code's problem and must not fail a
 # step. verbal_code.depcheck counts only conflicts inside Verbal Code's own dependency tree.
 
 # Removes pip's resolver-conflict block from pip's stderr on stdin;

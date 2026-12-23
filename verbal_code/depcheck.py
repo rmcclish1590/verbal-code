@@ -3,13 +3,13 @@
 
 The venv is created with ``--system-site-packages`` (the tray needs the
 system's GTK bindings), so ``pip check`` and pip's post-install resolver
-check also see every distro Python package. Those can conflict among
-themselves: Linux Mint 22 ships yt-dlp 2024.4.9, which wants
-websockets>=12, next to websockets 10.4; Linux Mint 27 ships
-google-api-core and proto-plus, which want protobuf<6/<7, next to
-protobuf 7.37 (MCC-221). Such a conflict exists before
-Verbal Code is installed, isn't Verbal Code's to fix, and must not fail an
-install, an update or the GPU backend step.
+check also see every distro Python package. Those can have unmet
+requirements of their own: Linux Mint 27's icalendar wants tzdata, which
+Mint leaves out, and its google-api-core and proto-plus want
+protobuf<6/<7, while the venv holds the 7.37 onnxruntime brought
+(MCC-221). They run on the system's Python and its own protobuf, so none
+of this breaks them. It isn't Verbal Code's to fix and must not fail an
+install or an update.
 
 A conflict *belongs to* Verbal Code when the distribution whose
 requirement is unmet is in Verbal Code's dependency tree: verbal-code
@@ -111,8 +111,9 @@ class Conflict:
 
     @property
     def needs(self) -> str:
-        """What the owner wants, e.g. ``websockets>=12.0``."""
-        match = re.search(r"(?:has requirement|requires) (\S+?),", self.line)
+        """What the owner wants, e.g. ``protobuf<7``."""
+        match = re.search(r"(?:has requirement|requires) (\S+), (?:but|which) ",
+                          self.line)
         return match.group(1) if match else ""
 
 

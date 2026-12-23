@@ -42,6 +42,9 @@ check_venv
 if [ "$VENV_STATE" = missing ]; then
     fail "No Verbal Code installation found at ${VENV_DIR/#$HOME/\~}. Run ./install.sh to install it first."
 fi
+if [ -n "$SYSTEM_PYTHON" ] && [ "${SYSTEM_PYTHON#3.}" -lt 14 ]; then
+    fail "This version needs Python 3.14 ($SUPPORTED_RELEASE); this system has $SYSTEM_PYTHON. The installed version was not changed."
+fi
 # A venv left on the Python an OS upgrade removed is rebuilt, not reused
 # (MCC-217): extras carry over from what it records.
 REBUILD=false

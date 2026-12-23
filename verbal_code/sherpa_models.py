@@ -117,7 +117,7 @@ def ensure_sherpa_model_downloaded(
     return model_dir
 
 
-def _download(url: str, out: "object") -> str:
+def _download(url: str, out: object) -> str:
     """Stream ``url`` into the binary file ``out``; return its SHA-256 hex."""
     sha256 = hashlib.sha256()
     with urllib.request.urlopen(url) as response:  # noqa: S310 — fixed https URL
