@@ -2,36 +2,20 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
+import sys
+
 import pytest
 
-from verbal_code import gguf_models, gpu, rocm_sdk, vulkan
-
-
-@pytest.fixture(autouse=True)
-def _ubuntu_release_is_noble(monkeypatch):
-    """Which ROCm packages a message names depends on the host's Ubuntu
-    release (MCC-218). Tests see Ubuntu 24.04 (Linux Mint 22) unless they
-    say otherwise, whatever the machine running them."""
-    monkeypatch.setattr(gpu, "read_os_release",
-                        lambda path=gpu.OS_RELEASE: {"UBUNTU_CODENAME": "noble"})
-
-
-@pytest.fixture(autouse=True)
-def _no_host_rocm_sdk(monkeypatch, tmp_path_factory):
-    """AMD's ROCm libraries (MCC-223) are looked up in an empty scratch
-    directory, never the host's ~/.local/share/verbal-code/rocm-sdk, and
-    every test starts with nothing preloaded."""
-    monkeypatch.setattr(rocm_sdk, "SDK_ROOT",
-                        str(tmp_path_factory.mktemp("rocm-sdk") / "rocm-sdk"))
-    monkeypatch.setattr(rocm_sdk, "_preload_tried", False)
-    monkeypatch.setattr(rocm_sdk, "_preloaded", None)
+from verbal_code import gguf_models, vulkan
 
 
 @pytest.fixture(autouse=True)
 def _no_host_vulkan(monkeypatch):
     """Whether a Vulkan driver is installed (MCC-231) is read from no
     directory, so tests see none unless they say otherwise."""
-    monkeypatch.setattr(gpu, "VULKAN_ICD_DIRS", ())
+    monkeypatch.setattr(vulkan, "VULKAN_ICD_DIRS", ())
 
 
 @pytest.fixture(autouse=True)
@@ -55,3 +39,17 @@ def _no_host_vulkan_probes(monkeypatch, tmp_path_factory):
                         str(tmp_path_factory.mktemp("sysfs")))
     monkeypatch.setattr(vulkan, "STAMP_FILE",
                         str(tmp_path_factory.mktemp("stamp") / "installed-version"))
+
+
+@pytest.fixture(autouse=True)
+def _transcribe_cpp_can_be_found(monkeypatch):
+    """The app only looks for the package. Its wheels aren't on CI, so tests
+    behave as if they were installed unless they say otherwise."""
+    find_spec = importlib.util.find_spec
+
+    def find(name, package=None):
+        if name == "transcribe_cpp" and name not in sys.modules:
+            return importlib.machinery.ModuleSpec(name, None)
+        return find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find)

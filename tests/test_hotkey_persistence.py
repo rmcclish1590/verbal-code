@@ -28,7 +28,8 @@ def xdg_config(tmp_path, monkeypatch):
     cfg_dir.mkdir(parents=True)
     cfg_path = cfg_dir / "config.yaml"
     cfg_path.write_text(
-        "hotkey:\n  modifiers: [super, alt]\n  key: space\nstt:\n  engine: whisper\n"
+        "hotkey:\n  modifiers: [super, alt]\n  key: space\n"
+        "stt:\n  engine: transcribe_cpp\n"
     )
     return str(cfg_path)
 
@@ -48,7 +49,7 @@ class TestPersistenceRoundtrip:
     def test_save_preserves_unrelated_settings(self, xdg_config):
         save_hotkey_config(xdg_config, ["ctrl"], "d")
         config = load_config(None)
-        assert config["stt"]["engine"] == "whisper"
+        assert config["stt"]["engine"] == "transcribe_cpp"
 
     def test_save_creates_config_when_none_exists(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))

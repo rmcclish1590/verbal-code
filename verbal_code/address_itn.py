@@ -18,6 +18,7 @@ Pure Python with no dependencies. A WFST grammar (Pynini) is the scale-up
 path if the rule set outgrows readable code.
 """
 
+import copy
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -629,6 +630,20 @@ class AddressNormalizer:
         self._begin = _phrase_words(begin_phrases)
         self._end = _phrase_words(end_phrases)
         self._tlds = KNOWN_TLDS | {t.lower().lstrip(".") for t in extra_tlds}
+
+    @property
+    def trigger_phrases(self) -> list[str]:
+        """The configured begin and end phrases of an explicit address."""
+        if not self.explicit:
+            return []
+        return [" ".join(words) for words in (*self._begin, *self._end)]
+
+    def without_suggestions(self) -> AddressNormalizer:
+        """The same rules, reporting no spelled terms: for text that is
+        processed more than once (live typing, MCC-256)."""
+        quiet = copy.copy(self)
+        quiet._on_spelled = None
+        return quiet
 
     def normalize(self, text: str) -> str:
         if not text or not (self.explicit or self.inferred):

@@ -94,7 +94,7 @@ class _FakeLive:
 
     def stream_finalize(self):
         self.finalizes += 1
-        return "brown fox"
+        return " brown fox"
 
 
 def _clip(seconds=1.0, reference="the quick brown fox"):
@@ -129,7 +129,7 @@ def fake_engine(monkeypatch):
 class TestBenchmarkModel:
     def test_batch_engine_times_transcribe_batch(self, fake_engine):
         made = fake_engine(_FakeBatch)
-        result = bench.benchmark_model("parakeet", "m", [_clip()], 2, None)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 2, None)
 
         assert result.error is None and not result.live
         assert made[0].batch_calls == 3  # warm-up + 2 timed runs
@@ -140,7 +140,8 @@ class TestBenchmarkModel:
 
     def test_live_engine_streams_chunks_and_times_finalize(self, fake_engine):
         made = fake_engine(_FakeLive)
-        result = bench.benchmark_model("sherpa", "m", [_clip(seconds=0.5)], 2, None)
+        result = bench.benchmark_model(
+            "transcribe_cpp", "m", [_clip(seconds=0.5)], 2, None)
 
         assert result.live and result.error is None
         chunks_per_pass = -(-8000 // bench.CHUNK_SAMPLES)  # ceil
@@ -154,7 +155,7 @@ class TestBenchmarkModel:
                 raise RuntimeError("model download failed\nlong traceback")
 
         fake_engine(_Broken)
-        result = bench.benchmark_model("whisper", "m", [_clip()], 1, None)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 1, None)
         assert result.error == "RuntimeError: model download failed"
         assert result.clips == []
 
@@ -164,26 +165,23 @@ class TestPlanAndReport:
         import verbal_code.transcriber as transcriber_module
 
         monkeypatch.setattr(
-            transcriber_module, "installed_engines", lambda: ["parakeet"]
+            transcriber_module, "installed_engines", lambda: []
         )
-        plan, skipped = bench._model_plan("parakeet,vosk,bogus", None)
+        plan, skipped = bench._model_plan("transcribe_cpp,bogus", None)
 
-        assert plan == [
-            ("parakeet", m, "cpu")
-            for m in transcriber_module.AVAILABLE_MODELS["parakeet"]
-        ]
+        assert plan == []
         reasons = {(r.engine, r.error) for r in skipped}
-        assert ("vosk", "not installed") in reasons
+        assert ("transcribe_cpp", "not installed") in reasons
         assert ("bogus", "unknown engine") in reasons
 
     def test_table_shows_results_and_skips(self):
-        ok = bench.ModelResult("parakeet", "v2", load_s=1.5, peak_rss_mb=900)
+        ok = bench.ModelResult("transcribe_cpp", "v2", load_s=1.5, peak_rss_mb=900)
         ok.clips.append(bench.ClipResult("five.wav", 120.4, 0.024, "Hi.", 0.0))
-        skipped = bench.ModelResult("vosk", "small", error="not installed")
+        skipped = bench.ModelResult("transcribe_cpp", "small", error="not installed")
 
         table = bench.format_table([ok, skipped])
 
-        assert "parakeet" in table and "120" in table and "0.0%" in table
+        assert "transcribe_cpp" in table and "120" in table and "0.0%" in table
         assert "SKIPPED: not installed" in table
 
 
@@ -208,15 +206,14 @@ def _scripted(values):
     return snapshot
 
 
-class _FakeWhisper(_FakeBatch):
-    def __init__(self, device="cuda", reason=None):
+class _FakeGpu(_FakeBatch):
+    def __init__(self, device="vulkan", reason=None):
         super().__init__()
-        self.device, self.compute_type = "auto", "auto"
+        self.device = "auto"
         self._ran_on, self.fallback_reason = device, reason
 
     def load_model(self):
         self.device = self._ran_on
-        self.compute_type = "float16" if self._ran_on == "cuda" else "int8"
 
 
 class TestMemoryColumns:
@@ -240,14 +237,14 @@ class TestMemoryColumns:
         import verbal_code.transcriber as transcriber_module
 
         monkeypatch.setattr(transcriber_module, "create_transcriber",
-                            lambda config: _FakeWhisper())
+                            lambda config: _FakeGpu())
         # Sampler start, idle reading after load, then the timed runs and
         # the after-use reading (and the final sample) see the last value.
         snap = _scripted([(200, 0), (450, 2300), (700, 2600)])
-        result = bench.benchmark_model("whisper", "large-v3-turbo", [_clip()], 1,
-                                       None, device="cuda", snapshot=snap)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 1,
+                                       None, device="vulkan", snapshot=snap)
         assert result.error is None
-        assert (result.device, result.compute_type) == ("cuda", "float16")
+        assert result.device == "vulkan"
         assert result.idle_pss_mb == 450 and result.idle_vram_mb == 2300
         assert result.peak_pss_mb == 700 and result.peak_vram_mb == 2600
         assert result.used_pss_mb == 700 and result.used_vram_mb == 2600
@@ -257,101 +254,55 @@ class TestMemoryColumns:
 
         monkeypatch.setattr(
             transcriber_module, "create_transcriber",
-            lambda config: _FakeWhisper(device="cpu", reason="not enough free VRAM"))
-        result = bench.benchmark_model("whisper", "m", [_clip()], 1, None,
-                                       device="cuda",
+            lambda config: _FakeGpu(device="cpu", reason="not enough free VRAM"))
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 1, None,
+                                       device="vulkan",
                                        snapshot=lambda: _Snap(1, None))
         assert result.error == ("RuntimeError: fell back to the CPU "
                                 "(not enough free VRAM)")
         assert result.clips == []
 
-    def test_whisper_config_carries_the_device(self):
-        cfg = bench.benchmark_config("whisper", "distil-small.en", "cuda", 2)
-        assert cfg["stt"]["whisper"] == {"model": "distil-small.en",
-                                         "device": "cuda", "compute_type": "auto"}
+    def test_config_carries_the_device(self):
+        cfg = bench.benchmark_config("transcribe_cpp", "m", "cpu", 2)
+        assert cfg["stt"]["transcribe_cpp"] == {"model": "m", "device": "cpu"}
         assert cfg["stt"]["cpu_threads"] == 2
-        cfg = bench.benchmark_config("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu",
-                                     None)
-        assert "whisper" not in cfg["stt"]
+        cfg = bench.benchmark_config("transcribe_cpp", "m", "vulkan", None)
+        assert cfg["stt"]["transcribe_cpp"] == {"model": "m"}
 
-    def test_plan_runs_only_whisper_on_the_gpu(self, monkeypatch):
-        import verbal_code.transcriber as transcriber_module
-
-        monkeypatch.setattr(transcriber_module, "installed_engines",
-                            lambda: ["parakeet", "whisper"])
-        plan, skipped = bench._model_plan(
-            "parakeet,whisper", "nemo-parakeet-tdt-0.6b-v2,distil-small.en",
-            ("cpu", "cuda"), gpu_check=lambda: (True, ""))
-        assert plan == [
-            ("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu"),
-            ("whisper", "distil-small.en", "cpu"),
-            ("whisper", "distil-small.en", "cuda"),
-        ]
-        assert skipped == []
-
-        plan, _ = bench._model_plan(
-            "parakeet,whisper", "nemo-parakeet-tdt-0.6b-v2,distil-small.en",
-            ("cuda",), gpu_check=lambda: (True, ""))
-        assert plan == [("whisper", "distil-small.en", "cuda")]
-
-    def test_transcribe_cpp_is_one_vulkan_row_whatever_the_devices(
-            self, monkeypatch):
+    @pytest.mark.parametrize(("devices", "rows"), [
+        (None, ["vulkan"]), (("cpu",), ["cpu"]), (("cpu", "vulkan"), ["vulkan", "cpu"]),
+    ])
+    def test_the_plan_runs_the_devices_asked_for(self, monkeypatch, devices, rows):
         import verbal_code.transcriber as transcriber_module
 
         monkeypatch.setattr(transcriber_module, "installed_engines",
                             lambda: ["transcribe_cpp"])
-        for devices in (("cpu",), ("cpu", "cuda"), ("cuda",)):
-            plan, skipped = bench._model_plan(
-                "transcribe_cpp", None, devices, gpu_check=lambda: (True, ""))
-            assert plan == [("transcribe_cpp", "parakeet-tdt-0.6b-v2", "vulkan")]
-            assert skipped == []
-
-    def test_no_gpu_skips_gpu_rows_with_the_reason(self, monkeypatch):
-        import verbal_code.transcriber as transcriber_module
-
-        monkeypatch.setattr(transcriber_module, "installed_engines",
-                            lambda: ["whisper"])
-        plan, skipped = bench._model_plan(
-            "whisper", "distil-small.en", ("cpu", "cuda"),
-            gpu_check=lambda: (False, "no usable GPU (no GPU found)"))
-        assert plan == [("whisper", "distil-small.en", "cpu")]
-        assert [(r.device, r.error) for r in skipped] == [
-            ("cuda", "no usable GPU (no GPU found)")]
-
-    def test_cpu_only_run_never_probes_the_gpu(self, monkeypatch):
-        import verbal_code.transcriber as transcriber_module
-
-        monkeypatch.setattr(transcriber_module, "installed_engines",
-                            lambda: ["whisper"])
-
-        def boom():
-            raise AssertionError("GPU probed on a CPU-only run")
-
-        plan, _ = bench._model_plan("whisper", "distil-small.en", gpu_check=boom)
-        assert plan == [("whisper", "distil-small.en", "cpu")]
+        plan, skipped = bench._model_plan(None, None, devices)
+        assert plan == [("transcribe_cpp", "parakeet-tdt-0.6b-v2", d) for d in rows]
+        assert skipped == []
 
     def test_device_option_parsing(self):
         assert bench._devices("cpu") == ("cpu",)
-        assert bench._devices("cpu, cuda,cpu") == ("cpu", "cuda")
+        assert bench._devices("cpu, vulkan,cpu") == ("cpu", "vulkan")
         with pytest.raises(bench.argparse.ArgumentTypeError):
-            bench._devices("rocm")
+            bench._devices("cuda")
         with pytest.raises(bench.argparse.ArgumentTypeError):
             bench._devices(",")
 
     def test_table_and_json_carry_the_memory_columns(self):
-        r = bench.ModelResult("whisper", "large-v3-turbo", device="cuda",
-                              compute_type="float16", load_s=1.8, peak_rss_mb=340,
+        r = bench.ModelResult("transcribe_cpp", "m", device="vulkan",
+                              load_s=1.8, peak_rss_mb=340,
                               peak_pss_mb=320, idle_pss_mb=301, idle_vram_mb=2287,
                               used_pss_mb=1018, peak_vram_mb=2400)
         r.clips.append(bench.ClipResult("five.wav", 210, 0.04, "Hi.", None))
-        gpu_skip = bench.ModelResult("whisper", "distil-small.en", device="cuda",
+        gpu_skip = bench.ModelResult("transcribe_cpp", "other", device="vulkan",
                                      error="no usable GPU")
         table = bench.format_table([r, gpu_skip])
         header = table.splitlines()[0]
         for column in ("peak PSS MB", "idle PSS MB", "used PSS MB", "peak VRAM MB",
                        "device"):
             assert column in header
-        assert "cuda float16" in table and "2400" in table and "301" in table
+        assert "vulkan" in table and "2400" in table and "301" in table
         assert "1018" in table
         assert "SKIPPED: no usable GPU" in table
 
@@ -376,8 +327,8 @@ class TestSoak:
             done = made[0].batch_calls if made else 0
             return _Snap((306 if done >= 54 else 300) * bench.MiB, 0)
 
-        result = bench.benchmark_model("parakeet", "m", [_clip(), _clip()], 1, None,
-                                       snapshot=snap, soak=50)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip(), _clip()], 1,
+                                       None, snapshot=snap, soak=50)
         assert result.error is None and result.soak_runs == 50
         assert made[0].batch_calls == 2 * 2 + 50  # warm-up+run per clip, soak
         assert (result.soak_before_pss_mb, result.soak_after_pss_mb) == (300, 306)
@@ -385,15 +336,15 @@ class TestSoak:
 
     def test_live_soak_streams_every_dictation(self, fake_engine):
         made = fake_engine(_FakeLive)
-        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 1, None,
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 1, None,
                                        snapshot=lambda: _Snap(1, None), soak=5)
         assert result.error is None and result.soak_runs == 5
         assert made[0].finalizes == 2 + 5  # warm-up + 1 timed + 5 soak
 
     def test_soak_table_flags_growth_over_5_percent(self):
-        ok = bench.ModelResult("sherpa", "kroko", soak_runs=50,
+        ok = bench.ModelResult("transcribe_cpp", "kroko", soak_runs=50,
                                soak_before_pss_mb=180, soak_after_pss_mb=182)
-        leaky = bench.ModelResult("parakeet", "v2", soak_runs=50,
+        leaky = bench.ModelResult("transcribe_cpp", "v2", soak_runs=50,
                                   soak_before_pss_mb=1000, soak_after_pss_mb=1100)
         table = bench.format_soak_table([ok, leaky,
                                          bench.ModelResult("x", "y", error="no")])
@@ -423,48 +374,21 @@ class TestUsage:
 
     def test_process_counters_give_cpu_and_gpu_deltas(self):
         meter = bench.UsageMeter(cpu=_counter([10.0, 10.75]),
-                                 engine_ns=_counter([5_000_000, 5_000_000, 9_000_000]),
-                                 devices=lambda: [], busy=lambda pdev: None)
-        assert meter.select_source() == "process"
+                                 engine_ns=_counter([5_000_000, 9_000_000]))
         value, cpu_s, gpu_ms = meter.measure(lambda: "text")
         assert value == "text"
         assert cpu_s == pytest.approx(0.75) and gpu_ms == pytest.approx(4.0)
 
     def test_cpu_only_engine_reads_zero_gpu_time(self):
-        meter = bench.UsageMeter(cpu=_counter([1.0, 1.5]), engine_ns=lambda: 0,
-                                 devices=lambda: [], busy=lambda pdev: None)
-        meter.select_source()
+        meter = bench.UsageMeter(cpu=_counter([1.0, 1.5]), engine_ns=lambda: 0)
         assert meter.measure(lambda: None)[2] == 0
-
-    def test_rocm_process_integrates_device_busy_above_idle(self, monkeypatch):
-        clock = [0.0]
-        monkeypatch.setattr(bench.time, "perf_counter", lambda: clock[0])
-        monkeypatch.setattr(bench.time, "sleep", lambda s: None)
-        # select_source's own probe read, the idle reads, then 52% busy.
-        reads = iter([2] + [2] * bench.DEVICE_BASELINE_READS + [52])
-
-        def busy(pdev):
-            assert pdev == "0000:12:00.0"
-            return next(reads, 52)
-
-        meter = bench.UsageMeter(cpu=lambda: 1.0, engine_ns=lambda: None,
-                                 devices=lambda: ["0000:12:00.0"], busy=busy,
-                                 interval=3600)
-        assert meter.select_source() == "device"
-
-        def work():
-            clock[0] += 0.4  # 400 ms at 50% above the 2% idle level
-            return "ok"
-
-        assert meter.measure(work) == ("ok", 0.0, pytest.approx(200.0))
 
     def test_unreadable_gpu_is_unread_and_the_run_completes(self, fake_engine):
         fake_engine(_FakeBatch)
-        meter = bench.UsageMeter(cpu=lambda: None, engine_ns=lambda: None,
-                                 devices=lambda: [], busy=lambda pdev: None)
-        result = bench.benchmark_model("parakeet", "m", [_clip()], 2, None,
+        meter = bench.UsageMeter(cpu=lambda: None, engine_ns=lambda: None)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 2, None,
                                        snapshot=lambda: _Snap(1, None), meter=meter)
-        assert result.error is None and result.gpu_busy_source is None
+        assert result.error is None
         assert (result.clips[0].cpu_s, result.clips[0].gpu_ms) == (None, None)
         row = bench.format_table([result]).splitlines()[2]
         assert row.count("unread") == 2
@@ -487,9 +411,8 @@ class TestUsage:
             clock[0] += 1.0  # a meter read that takes a whole second
             return clock[0]
 
-        meter = bench.UsageMeter(cpu=slow_cpu_probe, engine_ns=lambda: 0,
-                                 devices=lambda: [], busy=lambda pdev: None)
-        result = bench.benchmark_model("parakeet", "m", [_clip()], 3, None,
+        meter = bench.UsageMeter(cpu=slow_cpu_probe, engine_ns=lambda: 0)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 3, None,
                                        snapshot=lambda: _Snap(1, None), meter=meter)
         assert result.error is None
         assert result.clips[0].latency_ms == pytest.approx(250)
@@ -504,29 +427,24 @@ class TestUsage:
                 windows.append(fn)
                 return fn(), 0.5, 0.0
 
-        meter = Meter(cpu=lambda: 0.0, engine_ns=lambda: 0, devices=lambda: [],
-                      busy=lambda pdev: None)
-        result = bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+        meter = Meter(cpu=lambda: 0.0, engine_ns=lambda: 0)
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 2, None,
                                        snapshot=lambda: _Snap(1, None), meter=meter)
         assert result.error is None and len(windows) == 3  # warm-up + 2 runs
         assert (result.clips[0].cpu_s, result.clips[0].gpu_ms) == (0.5, 0.0)
 
     def test_table_and_json_carry_cpu_and_gpu(self):
-        cpu = bench.ModelResult("parakeet", "v2", gpu_busy_source="process")
+        cpu = bench.ModelResult("transcribe_cpp", "v2")
         cpu.clips.append(bench.ClipResult("a.wav", 173, 0.05, "Hi.", None, 1.234, 0.0))
-        rocm = bench.ModelResult("whisper", "turbo", device="cuda",
-                                 gpu_busy_source="device")
-        rocm.clips.append(bench.ClipResult("a.wav", 395, 0.1, "Hi.", None, 1.33, 361))
-        table = bench.format_table([cpu, rocm])
-        header, _rule, cpu_row, rocm_row = table.splitlines()[:4]
+        gpu = bench.ModelResult("transcribe_cpp", "turbo", device="vulkan")
+        gpu.clips.append(bench.ClipResult("a.wav", 395, 0.1, "Hi.", None, 1.33, 361))
+        table = bench.format_table([cpu, gpu])
+        header, _rule, cpu_row, gpu_row = table.splitlines()[:4]
         assert "CPU s" in header and "GPU ms" in header
         assert "1.23" in cpu_row and " 0 " in cpu_row  # 0, not blank
-        assert "361*" in rocm_row
-        assert bench.DEVICE_BUSY_NOTE in table
-        assert bench.DEVICE_BUSY_NOTE not in bench.format_table([cpu])
+        assert " 361 " in gpu_row
 
-        row = bench.json.loads(bench.results_json([rocm], [_clip()]))["results"][0]
-        assert row["gpu_busy_source"] == "device"
+        row = bench.json.loads(bench.results_json([gpu], [_clip()]))["results"][0]
         assert (row["clips"][0]["cpu_s"], row["clips"][0]["gpu_ms"]) == (1.33, 361)
 
 
@@ -589,8 +507,7 @@ class TestIdleGap:
                 log.append("window")
                 return super().measure(fn)
 
-        return Meter(cpu=cpu, engine_ns=lambda: 0, devices=lambda: [],
-                     busy=lambda pdev: None)
+        return Meter(cpu=cpu, engine_ns=lambda: 0)
 
     def test_batch_gap_precedes_each_timed_run_outside_the_window(self, monkeypatch):
         import verbal_code.transcriber as transcriber_module
@@ -605,7 +522,7 @@ class TestIdleGap:
 
         monkeypatch.setattr(transcriber_module, "create_transcriber",
                             lambda config: Engine())
-        result = bench.benchmark_model("parakeet", "m", [_clip()], 2, None,
+        result = bench.benchmark_model("transcribe_cpp", "m", [_clip()], 2, None,
                                        snapshot=lambda: _Snap(1, None),
                                        meter=self._meter(log, clock), idle_gap=5)
         assert result.error is None
@@ -621,7 +538,7 @@ class TestIdleGap:
     def test_live_gap_skips_the_warm_up(self, monkeypatch, fake_engine):
         log, clock = self._events(monkeypatch)
         fake_engine(_FakeLive)
-        bench.benchmark_model("sherpa", "m", [_clip(0.25)], 2, None,
+        bench.benchmark_model("transcribe_cpp", "m", [_clip(0.25)], 2, None,
                               snapshot=lambda: _Snap(1, None),
                               meter=self._meter(log, clock), idle_gap=3)
         runs = [e for e in log if e != ("sleep", 0)]
@@ -630,11 +547,11 @@ class TestIdleGap:
     def test_soak_keeps_its_cadence_unless_asked(self, monkeypatch, fake_engine):
         log, _clock = self._events(monkeypatch)
         fake_engine(_FakeBatch)
-        bench.benchmark_model("parakeet", "m", [_clip()], 1, None,
+        bench.benchmark_model("transcribe_cpp", "m", [_clip()], 1, None,
                               snapshot=lambda: _Snap(1, None), soak=4, idle_gap=5)
         assert log.count(("sleep", 5)) == 1  # the one timed run
         log.clear()
-        bench.benchmark_model("parakeet", "m", [_clip()], 1, None,
+        bench.benchmark_model("transcribe_cpp", "m", [_clip()], 1, None,
                               snapshot=lambda: _Snap(1, None), soak=4, idle_gap=5,
                               soak_gap=5)
         assert log.count(("sleep", 5)) == 1 + 4
@@ -649,7 +566,7 @@ class TestIdleGap:
 
         monkeypatch.setattr(bench, "run_isolated", run)
         monkeypatch.setattr(bench, "_model_plan",
-                            lambda *a, **k: ([("parakeet", "v2", "cpu")], []))
+                            lambda *a, **k: ([("transcribe_cpp", "v2", "cpu")], []))
         wav = tmp_path / "a.wav"
         _write_wav(wav, np.zeros(1600, np.int16), 16000, 1)
         out = tmp_path / "r.json"
@@ -782,7 +699,7 @@ class TestDictationSet:
                  bench.Clip("02", np.zeros(16000, np.float32),
                             "jane dot doe at example dot com",
                             "jane.doe@example.com")]
-        result = bench.ModelResult("parakeet", "v2")
+        result = bench.ModelResult("transcribe_cpp", "v2")
         result.clips = [bench.ClipResult("01", 1, 0.1, "Send it.", None),
                         bench.ClipResult("02", 1, 0.1, "Jane doe at example.com",
                                          None)]
@@ -800,8 +717,8 @@ class TestDictationSet:
                                 "docs.python.org/3/library. Done.") == [
             "jane.doe@example.com", "docs.python.org/3/library"]
 
-        skipped = bench.score_set(bench.ModelResult("whisper", "t", error="boom"),
-                                  clips, pipeline)
+        skipped = bench.score_set(
+            bench.ModelResult("transcribe_cpp", "t", error="boom"), clips, pipeline)
         report = bench.format_set_report([score, skipped], missing=48)
         assert "30.0%" in report and "SKIPPED: boom" in report
         assert "48 prompts have no recording yet" in report
@@ -822,7 +739,7 @@ class TestDictationSet:
 
         monkeypatch.setattr(bench, "run_isolated", run)
         monkeypatch.setattr(bench, "_model_plan",
-                            lambda *a, **k: ([("parakeet", "v2", "cpu")], []))
+                            lambda *a, **k: ([("transcribe_cpp", "v2", "cpu")], []))
         cfg = tmp_path / "config.yaml"
         cfg.write_text(f"dictionary:\n  path: {tmp_path / 'none.json'}\n")
         bench.write_wav(str(tmp_path / "01.wav"), self._audio())
@@ -872,7 +789,7 @@ class TestSwitchSoak:
     def test_alternates_and_unloads_before_each_load(self):
         result, log = self._run(140)
         engines = [entry.split()[1] for entry in log if entry.startswith("load")]
-        assert engines == ["transcribe_cpp", "parakeet"] * 3  # warm + 4
+        assert engines == ["transcribe_cpp", "transcribe_cpp"] * 3  # warm + 4
         assert all(log[i].startswith("unload") for i in range(2, len(log), 3))
         assert result.switches == 4 and result.passed()
         assert "pass" in bench.format_switch_soak(result)
@@ -911,7 +828,7 @@ class TestFromReleased:
         monkeypatch.setattr(bench.time, "sleep",
                             lambda s: sleeps.append(s) or real_sleep(min(s, 0.01)))
         clip = _clip()
-        result = bench.benchmark_model("parakeet", "m", [clip], 2, None,
+        result = bench.benchmark_model("transcribe_cpp", "m", [clip], 2, None,
                                        snapshot=lambda: _Snap(1, None),
                                        from_released=True)
         assert result.error is None
@@ -933,10 +850,10 @@ class TestMarkdown:
         r = bench.ModelResult("transcribe_cpp", "parakeet-tdt-0.6b-v2",
                               device="vulkan", load_s=0.54, peak_pss_mb=203.4,
                               idle_pss_mb=180, used_pss_mb=202, used_vram_mb=707,
-                              peak_vram_mb=905, gpu_busy_source="process")
+                              peak_vram_mb=905)
         r.clips = [bench.ClipResult("a", 51.2, 0.01, "x", 0.0, 0.07, 18),
                    bench.ClipResult("b", 103.4, 0.01, "y", 0.0, 0.17, 32)]
-        skipped = bench.ModelResult("vosk", "m", error="not installed")
+        skipped = bench.ModelResult("transcribe_cpp", "m", error="not installed")
         lines = bench.format_markdown([r, skipped]).splitlines()
         assert lines[0].startswith("| Engine / model | Device | Load s")
         assert lines[2] == ("| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 "
@@ -945,7 +862,25 @@ class TestMarkdown:
         assert len(lines) == 3
 
     def test_set_table(self):
-        s = bench.SetScore("parakeet", "m", "cpu", utterances=50, raw_wer=0.066,
+        s = bench.SetScore("transcribe_cpp", "m", "cpu", utterances=50, raw_wer=0.066,
                            processed_wer=0.047, misses=[None] * 15)
         assert bench.format_set_markdown([s]).splitlines()[2] == \
-            "| parakeet `m` | cpu | 6.6% | 4.7% | 15 of 50 |"
+            "| transcribe_cpp `m` | cpu | 6.6% | 4.7% | 15 of 50 |"
+
+
+@pytest.mark.parametrize("script", ["gate1_app", "last_words", "benchmark_cpu"])
+def test_the_scripts_import_only_names_that_exist(script):
+    """They import inside functions, so nothing else notices a removed name."""
+    import ast
+    import importlib
+
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", f"{script}.py")
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "verbal_code"):
+            module = importlib.import_module(node.module)
+            for name in node.names:
+                if not hasattr(module, name.name):
+                    importlib.import_module(f"{node.module}.{name.name}")

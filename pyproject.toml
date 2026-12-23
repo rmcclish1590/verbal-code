@@ -5,31 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "verbal-code"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 dependencies = [
     "PyYAML>=6.0,<7",
-    # Pulls in PyPI's ctranslate2 (CUDA build). Don't add ctranslate2 here:
-    # AMD GPUs get the ROCm build, pinned and hash-verified in
-    # verbal_code/ct2_backend.py, which install.sh/update.sh swap in. PEP 508
-    # can't select a wheel by GPU (MCC-195).
-    "faster-whisper>=1.0.0,<2",
-    # Parakeet TDT (INT8, batch) via onnxruntime; "hub" pulls models from
-    # Hugging Face on first use.
-    "onnx-asr[cpu,hub]>=0.12,<0.13",
-    # huggingface_hub's HTTP client calls the Brotli 1.2 decoder API. The
-    # venv sees system site-packages (for python3-gi), and Mint 22's
-    # python3-brotli 1.1 would otherwise shadow it and crash every model
-    # download that arrives brotli-compressed. Mint 27 ships 1.2.0, which
-    # already satisfies this (MCC-216).
-    "brotli>=1.2,<2",
-    # Same shadowing (MCC-214): huggingface_hub first calls FileLock(...,
-    # fallback_to_soft=False), which filelock gained in 3.24. Mint 22's
-    # python3-filelock 3.13.1 raises TypeError there, and the half-built
-    # lock prints a BaseFileLock.__del__ traceback on every model download.
-    # Mint 27's 3.20.3 is still too old (MCC-216).
-    "filelock>=3.24,<5",
-    # True live-streaming transducers (Zipformer / Nemotron).
-    "sherpa-onnx>=2.0,<3",
     "numpy>=1.24,<3",
     "evdev>=1.6,<2",
     "pynput>=1.7.6,<2",
@@ -41,8 +19,6 @@ dependencies = [
 include = ["verbal_code*"]
 
 [project.optional-dependencies]
-vosk = ["vosk>=0.3.45,<0.4"]
-moonshine = ["useful-moonshine-onnx>=20251121"]
 # Parakeet on Vulkan (MCC-231). Not a core dependency: install.sh and
 # update.sh install these two wheels hash-checked
 # (python -m verbal_code.tcpp_wheels ensure), never through this extra.
@@ -53,13 +29,13 @@ verbal-code = "verbal_code.app:main"
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM"]
 ignore = ["B008"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"
 strict = true
 ignore_missing_imports = true

@@ -13,9 +13,9 @@ from verbal_code import depcheck
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Linux Mint 22's distro packages, seen through --system-site-packages.
-MINT = ("yt-dlp 2024.4.9 has requirement websockets>=12.0, but you have "
-        "websockets 10.4.")
+# Linux Mint 27's distro packages, seen through --system-site-packages.
+MINT = ("proto-plus 1.27.1 has requirement protobuf<7.0.0,>=3.19.0, but you have "
+        "protobuf 7.37.1.")
 OWN = ("faster-whisper 1.2.1 has requirement ctranslate2<5,>=4.0, but you "
        "have ctranslate2 5.0.0.")
 
@@ -35,7 +35,7 @@ METADATA = {
         "onnx-asr[cpu,hub]<0.13,>=0.12",
         "Ruamel.YAML<0.19,>=0.18",
         'vosk<0.4,>=0.3.45; extra == "vosk"',
-        'useful-moonshine-onnx>=20251121; extra == "moonshine"',  # not installed
+        'some-engine>=1; extra == "other"',  # not installed
         'tomli>=2; python_version < "3.0"',  # never applies
     ],
     "faster-whisper": ["ctranslate2<5,>=4.0", "tokenizers<1,>=0.13"],
@@ -58,8 +58,7 @@ METADATA = {
     "pytest": ["pluggy"], "pluggy": [], "inquirerpy": [], "onnx": [],
     "tomli": [],
     # Outside the tree.
-    "yt-dlp": ["websockets>=12.0", "brotli"],
-    "websockets": [], "brotli": [],
+    "proto-plus": ["protobuf<7.0.0,>=3.19.0"],
 }
 
 
@@ -85,14 +84,14 @@ class TestDependencyTree:
         assert {"vosk", "cffi", "pycparser"} <= tree
 
     def test_uninstalled_and_inapplicable_requirements_are_skipped(self, tree):
-        assert "useful-moonshine-onnx" not in tree
+        assert "some-engine" not in tree
         assert "tomli" not in tree
 
     def test_names_are_normalized(self, tree):
         assert {"ruamel-yaml", "ruamel-yaml-clib"} <= tree
 
     def test_distro_packages_are_outside(self, tree):
-        assert not {"yt-dlp", "websockets", "brotli"} & tree
+        assert "proto-plus" not in tree
 
     def test_not_installed_root_gives_an_empty_tree(self):
         assert depcheck.dependency_tree(requires=_requires({})) == set()
@@ -105,14 +104,14 @@ class TestDependencyTree:
     def test_real_environment_includes_core_dependencies(self):
         """This interpreter has verbal-code installed (editable)."""
         tree = depcheck.dependency_tree()
-        assert {"verbal-code", "faster-whisper", "numpy"} <= tree
+        assert {"verbal-code", "numpy"} <= tree
 
 
 class TestParse:
     @pytest.mark.parametrize("line, owner, needs", [
-        (MINT, "yt-dlp", "websockets>=12.0"),
-        ("yt-dlp 2024.4.9 requires websockets>=12.0, but you have websockets "
-         "10.4 which is incompatible.", "yt-dlp", "websockets>=12.0"),
+        (MINT, "proto-plus", "protobuf<7.0.0,>=3.19.0"),
+        ("proto-plus 1.27.1 requires protobuf<7.0.0,>=3.19.0, but you have protobuf "
+         "7.37.1 which is incompatible.", "proto-plus", "protobuf<7.0.0,>=3.19.0"),
         ("Faster_Whisper 1.2.1 requires av, which is not installed.",
          "faster-whisper", "av"),
         ("onnxruntime 1.23.0 is not supported on this platform", "onnxruntime", ""),
@@ -148,8 +147,8 @@ class TestCheck:
         assert report.ok
         assert report.note() == (
             "Other Python packages on this system have conflicting requirements "
-            "(yt-dlp wants websockets>=12.0). Verbal Code doesn't use them and "
-            "isn't affected.")
+            "(proto-plus wants protobuf<7.0.0,>=3.19.0). Verbal Code doesn't "
+            "use them and isn't affected.")
 
     def test_own_conflict_fails(self):
         report = depcheck.check(run=_pip_check(f"{MINT}\n{OWN}\n"), tree=TREE)
@@ -157,7 +156,7 @@ class TestCheck:
         assert report.failure() == (
             "Verbal Code's dependencies conflict: faster-whisper 1.2.1 has "
             "requirement ctranslate2<5,>=4.0, but you have ctranslate2 5.0.0")
-        assert [c.owner for c in report.unrelated] == ["yt-dlp"]
+        assert [c.owner for c in report.unrelated] == ["proto-plus"]
 
     def test_note_lists_at_most_three(self):
         lines = "\n".join(f"pkg{i} 1.0 requires dep{i}, which is not installed."
@@ -188,7 +187,7 @@ class TestMain:
 
     def test_unrelated_exits_0_with_note(self, monkeypatch, capsys):
         assert self._main(monkeypatch, MINT) == 0
-        assert "yt-dlp wants websockets>=12.0" in capsys.readouterr().out
+        assert "proto-plus wants protobuf<7.0.0,>=3.19.0" in capsys.readouterr().out
 
     def test_no_note(self, monkeypatch, capsys):
         assert self._main(monkeypatch, MINT, "--no-note") == 0
@@ -211,8 +210,8 @@ def test_resolver_block_is_stripped_and_the_rest_kept():
         "ERROR: pip's dependency resolver does not currently take into account "
         "all the packages that are installed. This behaviour is the source of "
         "the following dependency conflicts.\n"
-        "yt-dlp 2024.4.9 requires websockets>=12.0, but you have websockets 10.4 "
-        "which is incompatible.\n"
+        "proto-plus 1.27.1 requires protobuf<7.0.0,>=3.19.0, but you have "
+        "protobuf 7.37.1 which is incompatible.\n"
         "foo 1.0 requires bar, which is not installed.\n"
         "WARNING: something else pip said\n"
     )

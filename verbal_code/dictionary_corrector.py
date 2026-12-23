@@ -71,6 +71,16 @@ class DictionaryCorrector:
     ) -> None:
         self._store = store
         self._threshold = fuzzy_threshold
+        self._memo: dict[tuple, DictionaryEntry | None] | None = None
+
+    def for_one_dictation(self) -> DictionaryCorrector:
+        """A corrector that remembers each phrase's match, for live typing,
+        which corrects the same words many times over (MCC-256). Drop it
+        with the dictation: it holds dictated words, and it doesn't see
+        entries edited meanwhile."""
+        corrector = DictionaryCorrector(self._store, self._threshold)
+        corrector._memo = {}
+        return corrector
 
     def correct(self, text: str) -> str:
         entries = [e for e in self._store.entries if e.enabled]
@@ -120,6 +130,16 @@ class DictionaryCorrector:
         return entry.term
 
     def _best_match(
+        self, words: list[str], entries: list[DictionaryEntry], in_address: bool
+    ) -> DictionaryEntry | None:
+        if self._memo is None:
+            return self._find_match(words, entries, in_address)
+        key = (*words, in_address)
+        if key not in self._memo:
+            self._memo[key] = self._find_match(words, entries, in_address)
+        return self._memo[key]
+
+    def _find_match(
         self, words: list[str], entries: list[DictionaryEntry], in_address: bool
     ) -> DictionaryEntry | None:
         phrase = " ".join(words)

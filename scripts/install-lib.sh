@@ -39,13 +39,6 @@ STAMP_FILE="$VC_DATA_DIR/installed-version"
 # successful update or a rollback. Its presence at start means an earlier
 # update was killed mid-deploy.
 UPDATE_BACKUP_DIR="$VC_DATA_DIR/update-backup"
-# The verified ROCm CTranslate2 wheel (MCC-195), kept so update.sh can
-# reinstall it without a download. Under the app's data dir, not CACHE_DIR:
-# snapshot_user_data lists CACHE_DIR as user data, and update.sh must not
-# see its own wheel there as a user-data change (MCC-196). The pin itself
-# lives in verbal_code/ct2_backend.py.
-WHEEL_CACHE_DIR="$VC_DATA_DIR/wheels"
-
 # Application files: install and update (re)write these. The venv is one
 # too; the app code itself is the repo, installed editable.
 APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
@@ -55,36 +48,65 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   $CONFIG_DIR   config.yaml (incl. saved hotkeys, MCC-32, and the selected
 #                 model, MCC-33), dictionary.json, a log kept there
 #   a custom dictionary.path or logging.file set in config.yaml
-#   $CACHE_DIR    sherpa-onnx and vosk models, transcribe.cpp GGUF models
+#   $CACHE_DIR    transcribe.cpp GGUF models
 #                 (gguf/, MCC-230), tray icons
-#   $HF_HUB_DIR   whisper, moonshine and parakeet models
+#   $HF_HUB_DIR   parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 
-# Optional extras (pyproject.toml [project.optional-dependencies]) and the
-# distribution that marks each one as installed.
-declare -A EXTRA_PACKAGES=([moonshine]=useful-moonshine-onnx [vosk]=vosk)
+# ── The one supported release (MCC-259) ──
+SUPPORTED_RELEASE="Linux Mint 27"
 
-# ── System packages ──
+# Asks before installing on anything else. OS_RELEASE is for the tests.
+# Without a terminal the answer is no, unless VERBAL_CODE_ANY_RELEASE=1.
+check_release() {
+    local name answer=""
+    # shellcheck disable=SC1090  # the system's own file
+    name=$(. "${OS_RELEASE:-/etc/os-release}" 2>/dev/null \
+        && echo "${NAME:-} ${VERSION_ID:-}") || true
+    case "$name" in
+        "$SUPPORTED_RELEASE" | "$SUPPORTED_RELEASE".*) return 0 ;;  # 27, 27.1, ...
+    esac
+    warn "${name:-This system} is not supported: Verbal Code is built and tested for $SUPPORTED_RELEASE only."
+    if [ "${VERBAL_CODE_ANY_RELEASE:-}" = 1 ]; then
+        info "Continuing, because VERBAL_CODE_ANY_RELEASE=1 is set."
+        return 0
+    fi
+    read -rp "Continue anyway? [y/N]: " answer || true
+    case "$answer" in
+        [yY] | [yY][eE][sS]) ;;
+        *) fail "Nothing was installed. To skip this question: VERBAL_CODE_ANY_RELEASE=1 ./install.sh" ;;
+    esac
+}
+
+# ── System packages (MCC-258) ──
+# Everything the app needs from the system. The GPU needs nothing here:
+# Mesa's Vulkan driver and the loader come with the desktop. README →
+# "System packages" says which of these Linux Mint 27 ships; keep it in step.
 APT_PACKAGES=(
     xdotool
     xclip
     libportaudio2
-    portaudio19-dev
     python3-gi
+    gir1.2-ayatanaappindicator3-0.1
     libnotify-bin
     python3-venv
     python3-dev
+    gcc
 )
 
-# Prefer the maintained Ayatana indicator library; older releases only ship
-# the legacy AppIndicator3. The tray code accepts either at runtime.
-add_indicator_package() {
-    if apt-cache show gir1.2-ayatanaappindicator3-0.1 &>/dev/null; then
-        APT_PACKAGES+=(gir1.2-ayatanaappindicator3-0.1)
-    else
-        APT_PACKAGES+=(gir1.2-appindicator3-0.1)
-    fi
-}
+# Why each one is needed, for the list shown before sudo asks.
+declare -A PACKAGE_REASONS=(
+    [xdotool]="types the text into the focused window"
+    [xclip]="pastes long dictations through the clipboard"
+    [libportaudio2]="records from the microphone"
+    [python3-gi]="draws the tray icon"
+    [gir1.2-ayatanaappindicator3-0.1]="shows the tray icon in the panel"
+    [libnotify-bin]="shows notifications"
+    [python3-venv]="creates the app's own Python environment"
+    [python3-dev]="compiles evdev, which reads the hotkey"
+    [gcc]="compiles evdev, which reads the hotkey"
+    [ydotool]="types the text on Wayland"
+)
 
 # ── Wayland (MCC-219) ──
 # Same test as hotkeys.is_wayland_session().
@@ -118,24 +140,36 @@ wayland_hints() {
     fi
 }
 
-# Prints the APT_PACKAGES that aren't installed, one per line.
+# Prints the APT_PACKAGES that aren't installed, one per line. A package
+# removed but not purged still has a dpkg entry, so its status is checked.
 missing_apt_packages() {
     local pkg
     for pkg in "${APT_PACKAGES[@]}"; do
-        dpkg -s "$pkg" &>/dev/null || echo "$pkg"
+        [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" = installed ] \
+            || echo "$pkg"
     done
 }
 
+# Lists what is missing and why, then runs sudo once, for that list only.
+# With nothing missing, sudo never runs. The package lists are refreshed in
+# the same call: a new system has none, or stale ones that point at files
+# the archive no longer has.
 install_missing_apt_packages() {
-    local missing
+    local missing pkg
     mapfile -t missing < <(missing_apt_packages)
-    if [ ${#missing[@]} -gt 0 ]; then
-        info "Installing system packages: ${missing[*]}"
-        sudo apt install -y "${missing[@]}"
-        ok "System packages installed"
-    else
+    if [ ${#missing[@]} -eq 0 ]; then
         ok "All system packages already installed"
+        return 0
     fi
+    info "Verbal Code needs these system packages, which are not installed:"
+    for pkg in "${missing[@]}"; do
+        printf '  %-33s %s\n' "$pkg" "${PACKAGE_REASONS[$pkg]:-}"
+    done
+    info "Installing them needs sudo, once, for this list only."
+    # shellcheck disable=SC2016  # $@ belongs to the inner shell
+    sudo sh -c 'apt-get update -q || true; exec apt-get install -y "$@"' sh "${missing[@]}" \
+        || fail "The system packages were not installed. Run: sudo apt install ${missing[*]}, then run this script again."
+    ok "System packages installed"
 }
 
 # ── The running app ──
@@ -193,28 +227,17 @@ source_commit() {
     echo "$commit"
 }
 
-# The stamp also carries the GPU backend marker (MCC-195): gpu_backend=
-# rocm|cuda|cpu, and for rocm the wheel file and whether the launcher must
-# put /opt/rocm/lib on LD_LIBRARY_PATH. Without a backend argument the
-# marker lines are left out, as on installs that predate GPU support.
-# repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220).
-write_stamp() {  # version commit [gpu_backend [ct2_wheel [rocm_ld_path]]]
+# repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220). Fields
+# an earlier version wrote and this one doesn't know are dropped.
+write_stamp() {  # version commit
     mkdir -p "$VC_DATA_DIR"
     {
         printf 'version=%s\ncommit=%s\ninstalled=%s\n' "$1" "$2" "$(date -Is)"
         if [ -n "${SCRIPT_DIR:-}" ]; then
             printf 'repo=%s\n' "$SCRIPT_DIR"
         fi
-        if [ -n "${3:-}" ]; then
-            printf 'gpu_backend=%s\n' "$3"
-        fi
-        if [ "${3:-}" = rocm ] && [ -n "${4:-}" ]; then
-            printf 'ct2_wheel=%s\n' "$4"
-        fi
-        if [ "${3:-}" = rocm ] && [ "${5:-0}" = 1 ]; then
-            printf 'rocm_ld_path=1\n'
-        fi
-        # The Vulkan device transcribe_cpp opens (MCC-232), by UUID.
+        # The Vulkan device the app opens (MCC-232), by UUID, or "none":
+        # this machine has no GPU, so it runs on the CPU (MCC-260).
         if [ -n "${VULKAN_DEVICE:-}" ]; then
             printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"
         fi
@@ -232,8 +255,8 @@ read_stamp() {  # key
 }
 
 # ── The venv's Python (MCC-217) ──
-# An OS upgrade replaces the system Python (3.12 on Linux Mint 22, 3.14 on
-# Mint 27), and the venv stays bound to the old one: its interpreter
+# An OS upgrade replaces the system Python (Linux Mint 27 has 3.14), and
+# the venv stays bound to the old one: its interpreter
 # symlink dangles, or it now starts the new python3, which can't see the
 # packages under the venv's old lib/python3.X. Either way nothing in it
 # imports, and the venv can only be rebuilt.
@@ -300,57 +323,11 @@ create_venv() {
 }
 
 # ── Python package ──
-# Prints the extras spec ("[vosk]", "[moonshine,vosk]" or nothing) matching
-# the optional engines already in the venv, so an update keeps them. A
-# stale venv (check_venv) can't run pip, so for it the answer comes from
-# the distribution directories under its old site-packages.
-detect_extras() {
-    local found=() extra dist
-    for extra in $(printf '%s\n' "${!EXTRA_PACKAGES[@]}" | sort); do
-        if [ "${VENV_STATE:-healthy}" = stale ]; then
-            dist=${EXTRA_PACKAGES[$extra]//-/_}
-            if compgen -G "$VENV_DIR/lib/python*/site-packages/${dist}-*.dist-info" \
-                >/dev/null; then
-                found+=("$extra")
-            fi
-        elif "$PYTHON" -m pip show --quiet "${EXTRA_PACKAGES[$extra]}" &>/dev/null; then
-            found+=("$extra")
-        fi
-    done
-    if [ ${#found[@]} -gt 0 ]; then
-        local IFS=,
-        echo "[${found[*]}]"
-    fi
-}
-
-# An optional engine can lag a new Python release (MCC-216): an extra in
-# spec $2 whose dependencies don't resolve for the venv's Python is named
-# in one warning and left out, so it can't fail the install or update.
-# Prints the extras spec that remains ("" when none do).
-installable_extras() {  # repo extras
-    local repo=$1 spec=$2 extra py kept=() wanted=()
-    [ -n "$spec" ] || return 0
-    py=$("$PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) \
-        || py="?"
-    IFS=, read -ra wanted <<< "${spec//[][]/}"
-    for extra in "${wanted[@]}"; do
-        if "$PYTHON" -m pip install --dry-run --quiet -e "${repo}[$extra]" &>/dev/null; then
-            kept+=("$extra")
-        else
-            warn "Skipping the optional $extra engine: its packages don't install on Python $py (yet). The other engines are unaffected." >&2
-        fi
-    done
-    if [ ${#kept[@]} -gt 0 ]; then
-        local IFS=,
-        echo "[${kept[*]}]"
-    fi
-}
-
-# Resolves the dependencies of repo $1 with extras $2 without installing
+# Resolves the dependencies of repo $1 without installing
 # anything, and prints pip's "Would install ..." package list.
 resolve_package() {
     local out
-    if ! out=$("$PYTHON" -m pip install --dry-run -e "$1$2" 2>&1); then
+    if ! out=$("$PYTHON" -m pip install --dry-run -e "$1" 2>&1); then
         echo "$out" | tail -n 20 >&2
         return 1
     fi
@@ -362,8 +339,8 @@ resolve_package() {
 # the venv changes, so a failure here leaves the existing install intact.
 # The deploy installs editable from the same source; the wheel proves that
 # source builds before anything is replaced. Sets PLANNED_PACKAGES.
-build_package() {  # repo extras
-    local repo=$1 extras=$2 wheel_dir
+build_package() {  # repo
+    local repo=$1 wheel_dir
     info "Building verbal-code from $repo..."
     rm -rf "$repo/build" "$repo"/*.egg-info
     wheel_dir=$(mktemp -d)
@@ -372,32 +349,43 @@ build_package() {  # repo extras
         fail "Build failed: see the pip output above. Nothing was installed or replaced."
     fi
     rm -rf "$wheel_dir"
-    if ! PLANNED_PACKAGES=$(resolve_package "$repo" "$extras"); then
+    if ! PLANNED_PACKAGES=$(resolve_package "$repo"); then
         fail "Dependencies did not resolve: see the pip output above. Nothing was installed or replaced."
     fi
     ok "Build succeeded"
 }
 
-# Installs repo $1 with extras $2 into the venv. Installing through the
+# Installs repo $1 into the venv. Installing through the
 # package applies the version pins in pyproject.toml, and pip only replaces
 # distributions whose version changes.
-deploy_package() {  # repo extras
-    pip_install --quiet -e "$1$2"
+deploy_package() {  # repo
+    pip_install --quiet -e "$1"
     pip_install --quiet pytest ruff
+    remove_retired_packages \
+        || fail "Could not remove the packages of engines Verbal Code no longer has (see above)."
     check_dependencies \
         || fail "Verbal Code's Python dependencies conflict (listed above). Re-run the installer; if that doesn't fix it, report it."
+}
+
+# Uninstalls the packages of engines Verbal Code no longer has, with those
+# only they needed (MCC-260). What the user added to the venv stays.
+remove_retired_packages() {
+    local packages=() list
+    list=$(cd / && "$PYTHON" -m verbal_code.retired packages) || return 1
+    [ -n "$list" ] || return 0
+    mapfile -t packages <<< "$list"
+    "$PYTHON" -m pip uninstall --quiet -y "${packages[@]}" || return 1
+    info "Python packages no longer used, removed: ${packages[*]}"
 }
 
 # ── Dependency conflicts (MCC-202) ──
 # The venv uses --system-site-packages (the tray needs the system's GTK
 # bindings), so pip also sees every distro Python package, and those can
-# conflict among themselves: Linux Mint 22's yt-dlp 2024.4.9 wants
-# websockets>=12 next to its websockets 10.4. pip then prints
-# "ERROR: pip's dependency resolver does not currently take into account
-# ..." after any install that touches one of yt-dlp's dependencies (brotli,
-# on a fresh venv). That is not Verbal Code's problem and must not fail a
-# step. verbal_code.depcheck (also used by the GPU backend step) counts
-# only conflicts inside Verbal Code's own dependency tree.
+# have unmet requirements: Linux Mint 27's proto-plus wants protobuf<7, and
+# the venv holds a newer one. pip then prints "ERROR: pip's dependency
+# resolver does not currently take into account ..." after an install that
+# touches protobuf. That is not Verbal Code's problem and must not fail a
+# step. verbal_code.depcheck counts only conflicts inside Verbal Code's own dependency tree.
 
 # Removes pip's resolver-conflict block from pip's stderr on stdin;
 # check_dependencies reports what matters instead.
@@ -445,7 +433,7 @@ check_dependencies() {  # [--quiet]
 }
 
 # The installed app starts, its model catalog loads, and its dependencies
-# are consistent (after update.sh's GPU backend step, too). Runs from /
+# are consistent. Runs from /
 # because `python -m` puts the working directory on sys.path, and from a
 # checkout that would import ./verbal_code instead of what was just
 # installed.
@@ -455,176 +443,46 @@ health_check() {
         && check_dependencies --quiet
 }
 
-# ── GPU backend (MCC-195) ──
-# CTranslate2 (Whisper's runtime) comes from PyPI as a CUDA build; an AMD
-# GPU needs the ROCm build pinned in verbal_code/ct2_backend.py, which is
-# the one package installed by file rather than through pyproject.toml.
-# Every helper runs from / so a checkout can't shadow the installed code.
+# ── Leftovers of the ROCm path (MCC-257) ──
+# Until Parakeet on Vulkan replaced it, Whisper ran on AMD GPUs through a
+# ROCm build of CTranslate2 and, on some cards, 4.6 GB of AMD libraries.
+# CTranslate2 goes with Whisper (remove_retired_packages); this deletes the
+# rest. Its launcher line and stamp fields go because install_app_files and
+# write_stamp no longer write them.
+ROCM_LEFTOVERS=("$VC_DATA_DIR/rocm-sdk" "$VC_DATA_DIR/wheels")
 
-# Sets GPU_BACKEND (rocm|cuda|cpu) and GPU_LD_PATH (1 when the ROCm libs
-# load only with /opt/rocm/lib on LD_LIBRARY_PATH) from the installed
-# app's detection. VERBAL_CODE_GPU_BACKEND=rocm|cuda|cpu overrides it.
-detect_gpu_backend() {
-    local line
-    line=$(cd / && "$PYTHON" -m verbal_code --gpu-detect 2>/dev/null) || line=""
-    GPU_BACKEND=$(sed -n 's/^backend=\([a-z]*\).*/\1/p' <<< "$line")
-    GPU_BACKEND=${GPU_BACKEND:-cpu}
-    # The Whisper model the installer recommends for this GPU (MCC-210).
-    GPU_WHISPER_MODEL=$(sed -n 's/.* whisper_model=\([^ ]*\).*/\1/p' <<< "$line")
-    GPU_WHISPER_MODEL=${GPU_WHISPER_MODEL:-distil-small.en}
-    GPU_LD_PATH=0
-    if [[ " $line " == *" ld_path=1 "* ]]; then
-        GPU_LD_PATH=1
-    fi
-}
-
-# Prints the venv's actual CTranslate2 build, read from the installed
-# library (not the marker): rocm, pypi or missing.
-installed_ct2_backend() {
-    local flavor
-    flavor=$(cd / && "$PYTHON" -m verbal_code.ct2_backend flavor 2>/dev/null) \
-        || flavor=missing
-    echo "${flavor%% *}"
-}
-
-# Puts the build for backend $1 in the venv and verifies a GPU is visible.
-# Sets CT2_BACKEND (what was achieved), CT2_WHEEL and ROCM_LD_PATH for
-# write_stamp. A failure falls back to the PyPI wheel (CPU) with a warning;
-# with "strict" as $2 it returns 1 instead and leaves the rollback to the
-# caller (update.sh).
-install_ct2_backend() {  # rocm|cuda|cpu [strict]
-    local backend=$1 strict=${2:-} wheel rc=0 ld_args=() install_args=()
-    CT2_BACKEND=cpu
-    CT2_WHEEL=""
-    ROCM_LD_PATH=0
-    if [ "${GPU_LD_PATH:-0}" = 1 ]; then
-        ld_args=(--ld-library-path)
-    fi
-    case "$backend" in
-        rocm)
-            if [ -n "$strict" ]; then
-                install_args=(--no-fallback)
-            fi
-            # Already the pinned build and working (a re-run): keep it.
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend is-pinned-rocm) \
-                && (cd / && "$PYTHON" -m verbal_code.ct2_backend verify \
-                    "${ld_args[@]}" 2>/dev/null); then
-                wheel=$(cd / && "$PYTHON" -m verbal_code.ct2_backend wheel-name)
-            else
-                info "Installing the ROCm build of CTranslate2 (pinned, hash-verified)..."
-                wheel=$(cd / && "$PYTHON" -m verbal_code.ct2_backend install-rocm \
-                    --cache-dir "$WHEEL_CACHE_DIR" "${ld_args[@]}" "${install_args[@]}") \
-                    || rc=$?
-            fi
-            if [ "$rc" -eq 0 ]; then
-                CT2_BACKEND=rocm
-                CT2_WHEEL=$wheel
-                ROCM_LD_PATH=${GPU_LD_PATH:-0}
-                ok "GPU backend: rocm ($wheel)"
-            elif [ -n "$strict" ]; then
-                return 1
-            else
-                warn "Whisper will run on CPU (see the reason above)."
-            fi
-            ;;
-        cuda)
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend verify); then  # PyPI wheel
-                CT2_BACKEND=cuda
-                ok "GPU backend: cuda (PyPI CTranslate2)"
-            elif [ -n "$strict" ]; then
-                return 1
-            else
-                warn "NVIDIA GPU not usable by CTranslate2; Whisper will run on CPU."
-            fi
-            ;;
-        cpu)
-            # A ROCm build left from an earlier install can't import without
-            # its runtime, which would break the Whisper engine.
-            if [ "$(installed_ct2_backend)" = rocm ]; then
-                info "Replacing the ROCm build of CTranslate2 with PyPI's..."
-                (cd / && "$PYTHON" -m verbal_code.ct2_backend install-pypi) \
-                    || { [ -n "$strict" ] && return 1; warn "Could not reinstall PyPI's CTranslate2"; }
-            fi
-            ;;
-    esac
-}
-
-# update.sh (MCC-196): keep the backend the install recorded. A deploy's
-# pip run can swap the ROCm build back to PyPI's (a ctranslate2 bump, a
-# new Python tag), so the venv's actual build is checked, not the marker.
-# Sets CT2_BACKEND, CT2_WHEEL and ROCM_LD_PATH for write_stamp; returns 1
-# when the ROCm build can't be put back, so the update rolls back instead
-# of silently dropping to CPU. Never switches backends. With "lenient" ($1,
-# a venv rebuilt after an OS upgrade, MCC-217) a ROCm build that can't be
-# put back warns and leaves Whisper on the CPU instead: the rollback would
-# restore a venv that can't run at all.
-ensure_ct2_backend() {  # [lenient]
-    local marker mode=strict
-    if [ "${1:-}" = lenient ]; then
-        mode=""
-    fi
-    marker=$(read_stamp gpu_backend)
-    CT2_BACKEND=$marker
-    CT2_WHEEL=$(read_stamp ct2_wheel)
-    GPU_LD_PATH=$(read_stamp rocm_ld_path)
-    GPU_LD_PATH=${GPU_LD_PATH:-0}
-    ROCM_LD_PATH=$GPU_LD_PATH
-    case "$marker" in
-        rocm) install_ct2_backend rocm ${mode:+"$mode"} || return 1 ;;
-        cuda)
-            # The PyPI build is the CUDA build; nothing to reinstall. A
-            # driver problem isn't the update's to fix, so only warn.
-            if ! (cd / && "$PYTHON" -m verbal_code.ct2_backend verify 2>/dev/null); then
-                warn "The NVIDIA GPU isn't usable right now; run verbal-code --doctor"
-            fi
-            ;;
-    esac
-}
-
-# What ensure_ct2_backend would do, for update.sh --dry-run: "keep",
-# "reinstall ROCm wheel" or "none". Changes nothing.
-ct2_backend_plan() {
-    case "$(read_stamp gpu_backend)" in
-        rocm)
-            if (cd / && "$PYTHON" -m verbal_code.ct2_backend is-pinned-rocm 2>/dev/null); then
-                echo "keep (ROCm wheel)"
-            else
-                echo "reinstall ROCm wheel"
-            fi
-            ;;
-        cuda) echo "keep (PyPI CUDA build)" ;;
-        *) echo none ;;
-    esac
-}
-
-# ── AMD's ROCm libraries (MCC-223) ──
-# Ubuntu's rocBLAS (Mint 27) has no hipBLASLt and only generic kernels for
-# RDNA4, which makes Whisper about 2x slower. For such a GPU, Whisper loads
-# AMD's own ROCm libraries instead: two pinned, hash-verified wheels (~1.4 GB
-# download, ~4.6 GB unpacked) in $VC_DATA_DIR/rocm-sdk, outside the venv
-# (verbal_code/rocm_sdk.py). Removed again when nothing needs them. Never
-# fatal: if they can't be installed, Whisper keeps the system's ROCm.
-ensure_rocm_sdk() {
-    local message
-    if message=$(cd / && "$PYTHON" -m verbal_code.rocm_sdk ensure); then
-        if [ "$message" != "not needed" ]; then
-            ok "$message"
+# Prints the size in MB of the directories remove_rocm_files deletes, or
+# nothing when there are none.
+rocm_files_mb() {
+    local dir found=()
+    for dir in "${ROCM_LEFTOVERS[@]}"; do
+        if [ -d "$dir" ]; then
+            found+=("$dir")
         fi
-    else
-        warn "${message:-the AMD ROCm libraries were not installed}"
+    done
+    if [ ${#found[@]} -gt 0 ]; then
+        du -smc "${found[@]}" | sed -n 's/[[:space:]]*total$//p'
     fi
+}
+
+# Deletes them and says what that freed. Run once nothing can roll back.
+remove_rocm_files() {
+    local mb
+    mb=$(rocm_files_mb)
+    [ -n "$mb" ] || return 0
+    rm -rf "${ROCM_LEFTOVERS[@]}"
+    ok "Removed the ROCm files Verbal Code no longer uses: $mb MB of disk space freed"
 }
 
 # The transcribe.cpp wheels (MCC-231): installed by file name and SHA-256
-# (pip --require-hashes), never through pip install -e. Never fatal: a
-# failure leaves the rest of the install or update working, and only the
-# transcribe_cpp engine stays unavailable.
+# (pip --require-hashes), never through pip install -e. The app has no other
+# engine, so a failure stops the install, and rolls an update back.
 ensure_transcribe_cpp() {
     local message
     if message=$(cd / && "$PYTHON" -m verbal_code.tcpp_wheels ensure 2>&1); then
         ok "$message"
     else
-        warn "${message:-transcribe.cpp was not installed}"
+        fail "${message:-transcribe.cpp was not installed}"
     fi
 }
 
@@ -635,6 +493,7 @@ ensure_transcribe_cpp() {
 # update. Skipped with a note without a Vulkan GPU or the model; never fatal.
 warm_shaders() {
     local line
+    [ "$(read_stamp vulkan_device)" = none ] && return 0
     info "Warming the GPU's shaders for Parakeet on Vulkan..."
     line=$(cd / && timeout 180 "$PYTHON" -m verbal_code.shader_warmup --record 2>/dev/null) \
         || line="failed: the warm-up did not finish"
@@ -649,13 +508,13 @@ warm_shaders() {
 # The Vulkan device transcribe_cpp should open (MCC-232), chosen by
 # verbal_code.vulkan in a child process with a timeout: a discrete GPU
 # first, never the CPU or a software renderer. Sets VULKAN_DEVICE (a UUID,
-# or empty) and VULKAN_MISSING (the Debian packages it lacks, or empty).
+# "none" when there is no GPU, or empty when that can't be told) and VULKAN_MISSING (the Debian packages it lacks, or empty).
 # Needs the transcribe.cpp wheels, so it runs after ensure_transcribe_cpp.
 detect_vulkan_device() {
     local line
     line=$(cd / && "$PYTHON" -m verbal_code.vulkan 2>/dev/null) || line=""
     VULKAN_DEVICE=$(sed -n 's/.*vulkan_device=\([^ ]*\).*/\1/p' <<< "$line")
-    [ "$VULKAN_DEVICE" = none ] && VULKAN_DEVICE=""
+    [ "$VULKAN_DEVICE" = unknown ] && VULKAN_DEVICE=""
     VULKAN_MISSING=$(sed -n 's/.*missing=\([^ ]*\).*/\1/p' <<< "$line")
     [ "$VULKAN_MISSING" = none ] && VULKAN_MISSING=""
     VULKAN_MISSING=${VULKAN_MISSING//,/ }
@@ -670,13 +529,43 @@ detect_vulkan_device() {
 # engine then reports it missing instead of moving to another card.
 record_vulkan_device() {
     detect_vulkan_device
+    local recorded
+    recorded=$(read_stamp vulkan_device)
     [ -n "$VULKAN_DEVICE" ] && [ -f "$STAMP_FILE" ] || return 0
-    if [ "$(read_stamp vulkan_device)" != "$VULKAN_DEVICE" ]; then
+    [ "$VULKAN_DEVICE" = none ] && [ -n "$recorded" ] && return 0
+    if [ "$recorded" != "$VULKAN_DEVICE" ]; then
         { grep -v '^vulkan_device=' "$STAMP_FILE"
           printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"; } > "$STAMP_FILE.new"
         mv -f "$STAMP_FILE.new" "$STAMP_FILE"
-        ok "Vulkan device recorded: $VULKAN_DEVICE"
+        if [ "$VULKAN_DEVICE" = none ]; then
+            info "No Vulkan GPU found: Verbal Code runs on the CPU"
+        else
+            ok "Vulkan device recorded: $VULKAN_DEVICE"
+        fi
     fi
+}
+
+# Fetches the model of the engine that replaces a retired one now, not at a
+# start that would look stuck (MCC-260). The app changes the config itself,
+# with a notice. Never fatal.
+settle_retired_engine() {
+    local note
+    note=$(cd / && "$PYTHON" -m verbal_code.retired engine \
+        --config "$CONFIG_DIR/config.yaml" 2>/dev/null) || return 0
+    [ -n "$note" ] || return 0
+    warn "$note"
+    (cd / && "$PYTHON" -m verbal_code --config "$CONFIG_DIR/config.yaml" \
+        --download-model) \
+        || warn "Its model was not downloaded; Verbal Code tries again when it starts."
+}
+
+# Lists the models no engine can use any more and deletes them on a yes
+# (MCC-260). The update is complete by now: the trap keeps this shell alive
+# when Ctrl-C ends the question.
+offer_unused_models() {
+    trap ':' INT
+    (cd / && "$PYTHON" -m verbal_code.retired caches) || true
+    trap 'exit 130' INT
 }
 
 # What ensure_transcribe_cpp would do, for update.sh --dry-run.
@@ -686,11 +575,6 @@ transcribe_cpp_plan() {
     else
         echo "install the pinned wheels (about 23 MB, SHA-256 checked)"
     fi
-}
-
-# What ensure_rocm_sdk would do, for update.sh --dry-run. Changes nothing.
-rocm_sdk_plan() {
-    (cd / && "$PYTHON" -m verbal_code.rocm_sdk plan 2>/dev/null) || echo unknown
 }
 
 # The doctor's one-line verdict (R9.6), or nothing if it can't run.
@@ -706,12 +590,6 @@ doctor_verdict() {
 # since the desktop entry discards stderr. It then prints what is wrong and
 # the command that repairs it, also as a desktop notification when there is
 # no terminal, and exits 1 (MCC-220). The healthy path adds one readlink.
-#
-# With ROCM_LD_PATH=1 (the ROCm backend, whose libraries resolve only from
-# /opt/rocm/lib because ROCm was installed without an ld.so.conf.d entry;
-# detected at install time and kept in the stamp) the launcher puts that
-# directory on LD_LIBRARY_PATH, if it still holds libamdhip64 (MCC-218).
-# Everyone else gets no such line (MCC-198).
 # shellcheck disable=SC2016  # the $-expressions belong to the launcher
 render_launcher() {  # repo
     echo '#!/usr/bin/env bash'
@@ -752,14 +630,6 @@ if [[ "$python_version" =~ ^[0-9]+\.[0-9]+$ ]] && [ ! -d "$VENV/lib/python$pytho
     cannot_start "Verbal Code can't start: it was installed for Python${built:+ $built}, and this system now runs Python $python_version, probably after an OS upgrade." ./update.sh
 fi
 LAUNCHER_EOF
-    if [ "${ROCM_LD_PATH:-0}" = 1 ]; then
-        echo '# The ROCm build of CTranslate2 loads its HIP libraries from here,'
-        echo "# while they are there: after an OS upgrade they can come from the"
-        echo "# distribution instead (MCC-218)."
-        echo 'if [ -e /opt/rocm/lib/libamdhip64.so.7 ]; then'
-        echo '    export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
-        echo 'fi'
-    fi
     echo 'exec "$VENV/bin/python" -m verbal_code "$@"'
 }
 

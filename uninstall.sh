@@ -180,9 +180,8 @@ fi
 gtk-update-icon-cache -f -t "$ICON_THEME_DIR" 2>/dev/null || true
 update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 
-# ── Remove venv (and the version stamp with its GPU backend marker, the
-# ROCm CTranslate2 wheel cache, AMD's ROCm libraries in rocm-sdk/ (MCC-223)
-# and any leftover update backup: all under $VC_DATA_DIR) ──
+# ── Remove venv (and the version stamp and any leftover update backup: all
+# under $VC_DATA_DIR) ──
 if [ -d "$VC_DATA_DIR" ]; then
     rm -rf "$VC_DATA_DIR"
     ok "Removed venv: ~/.local/share/verbal-code/"
@@ -217,7 +216,7 @@ if [ "$DICT_CHOICE" = purge ]; then
     fi
 fi
 
-# ── Remove cache (sherpa-onnx, vosk and GGUF models, icons) ──
+# ── Remove cache (GGUF models, icons, sherpa-onnx models of older versions) ──
 # Mesa's shader caches (~/.cache/mesa_shader_cache*), which the install
 # warms (MCC-238), stays: every Vulkan program on the machine shares it.
 if [ -d "$CACHE_DIR" ]; then
@@ -226,6 +225,15 @@ if [ -d "$CACHE_DIR" ]; then
     REMOVED+=("cache")
 else
     SKIPPED+=("cache (not found)")
+fi
+
+# ── The Vosk model of older versions ──
+# Only the one Verbal Code offered: other apps use this folder too.
+VOSK_MODEL="$HOME/.cache/vosk/vosk-model-small-en-us-0.15"
+if [ -d "$VOSK_MODEL" ]; then
+    rm -rf "$VOSK_MODEL"
+    ok "Removed the Vosk model: $VOSK_MODEL"
+    REMOVED+=("vosk model")
 fi
 
 # ── Silero VAD model cache (legacy: older versions used torch/silero-vad) ──
@@ -238,8 +246,8 @@ else
     SKIPPED+=("silero-vad cache (not found)")
 fi
 
-# ── Whisper / Moonshine / Parakeet models (separate prompt) ──
-# One glob per Hugging Face org the engines download from: faster-whisper's
+# ── Models of the engines older versions had (MCC-260) ──
+# One glob per Hugging Face org they downloaded from: faster-whisper's
 # model table spans Systran (plain and distil), distil-whisper and
 # mobiuslabsgmbh (large-v3-turbo).
 HF_MODELS=(
@@ -264,23 +272,30 @@ if [ "$HF_FOUND" = true ]; then
         REMOVE_HF="y"
     else
         echo ""
-        warn "Downloaded Whisper/Moonshine/Parakeet models found in ~/.cache/huggingface/"
+        warn "Downloaded speech models found in ~/.cache/huggingface/"
         warn "These are large and may be shared with other apps."
         read -rp "Remove model cache? [y/N] " REMOVE_HF || REMOVE_HF=""
     fi
     if [[ "${REMOVE_HF,,}" == "y" ]]; then
+        # Not rm -rf: the data can be in a store all models share (MCC-260).
+        HF_DIRS=()
         for m in "${HF_MODELS[@]}"; do
             if [ -d "$m" ]; then
-                rm -rf "$m"
-                ok "Removed $(basename "$m")"
+                HF_DIRS+=("$m")
             fi
         done
-        REMOVED+=("whisper/moonshine/parakeet models")
+        if FREED=$("$(system_python3)" -I "$SCRIPT_DIR/verbal_code/hf_cache.py" \
+            remove "${HF_DIRS[@]}"); then
+            ok "Removed ${#HF_DIRS[@]} downloaded models ($FREED)"
+        else
+            warn "Could not remove every downloaded model (see above)"
+        fi
+        REMOVED+=("speech models")
     else
-        SKIPPED+=("whisper/moonshine/parakeet models (kept)")
+        SKIPPED+=("speech models (kept)")
     fi
 else
-    SKIPPED+=("whisper/moonshine/parakeet models (not found)")
+    SKIPPED+=("speech models (not found)")
 fi
 
 # ── Summary ──

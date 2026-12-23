@@ -6,31 +6,10 @@ hotkey:
   mode: "hold"
 
 stt:
-  # Three recommended presets (switch any time from the tray's Model menu,
-  # where every model is marked (GPU) or (CPU); the tray saves your choice
-  # back to this file):
-  #
-  #   GPU (installer default with a working AMD/ROCm or NVIDIA GPU): the
-  #   model and inference live in VRAM; the app uses ~1 GB of RAM.
-  #     engine: "whisper"         whisper.model: "large-v3-turbo"
-  #     whisper.device: "auto"    whisper.compute_type: "auto"
-  #     ("distil-small.en" on cards with less than 4 GB of VRAM free)
-  #
-  #   Push-to-talk on the CPU (default without a GPU): text arrives in one
-  #   batch on hotkey release. Parakeet runs on the CPU only (~1.4 GB RAM).
-  #     engine: "parakeet"        parakeet.model: "nemo-parakeet-tdt-0.6b-v2"
-  #     streaming_enabled: false
-  #
-  #   Live streaming: each utterance is typed as soon as you pause. sherpa
-  #   runs on the CPU only.
-  #     engine: "sherpa"
-  #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-  #     streaming_enabled: true
-  #
-  # Engines: "parakeet", "sherpa", "whisper", "moonshine", "vosk",
-  # "transcribe_cpp" (Parakeet on a Vulkan GPU).
-  engine: "parakeet"
-  # Inference threads for parakeet, sherpa, and whisper. Unset = one per
+  # The engine: Parakeet through transcribe.cpp, on any GPU with a Vulkan
+  # driver, or on the CPU without one. English.
+  engine: "transcribe_cpp"
+  # Inference threads when the model runs on the CPU. Unset = one per
   # physical CPU core (6 on a Ryzen 5 5600G), which is usually fastest;
   # SMT/hyper-threads add contention rather than speed.
   # cpu_threads: 6
@@ -38,111 +17,35 @@ stt:
   # dictation (null or 0 = never). The next hotkey press reloads it while
   # you speak, and recording starts at once, so no audio is lost; the first
   # dictation after a release waits only for whatever is left of the
-  # reload. Measured on a Ryzen 5 5600G + RX 9060 XT, reload to first text:
-  #   transcribe_cpp  0.35 s (0.58 s with the model file cold); the release
-  #                   ends its worker process, so the idle app holds no VRAM
-  #   Whisper large-v3-turbo  1.6 s (frees ~2.2 GB of VRAM)
-  #   Parakeet        1.5 s (frees ~1.1 GB of RAM)
-  #   sherpa Kroko    2.1 s
-  # "auto" (the default): 60 for transcribe_cpp, never for the others.
-  # A number, null or 0 here always wins. 600 (10 minutes) suits the other
-  # engines if you dictate in bursts.
+  # reload: 0.35 s on a Ryzen 5 5600G + RX 9060 XT (0.58 s with the model
+  # file cold). The idle app then holds no VRAM.
+  # "auto" (the default): 60.
   release_after_idle_seconds: "auto"
-  # Live injection while you speak. With the sherpa or vosk engine, each
-  # utterance is typed into the focused window as it finalises (a pause ends
-  # an utterance); releasing the hotkey flushes the last one. Parakeet,
-  # Whisper, and Moonshine have no final-text streaming, so this setting has
-  # no effect there: those engines always transcribe and inject in one batch
-  # on release.
-  # Costs continuous inference while recording (sherpa/vosk only).
+  # Type while you speak: word by word, about a second behind you. It needs a
+  # GPU (without one, text is typed on release) and loads Parakeet Unified
+  # (another 731 MB download, NVIDIA Open Model License) instead of
+  # transcribe_cpp.model.
+  # On Wayland this needs hotkey.mode: "toggle".
+  # It transcribes for as long as you record.
   streaming_enabled: false
-  whisper:
-    # English-only distil model: near-small accuracy at a lower CPU cost.
-    # Other good picks: "small.en" (more accurate, slower), "base.en" (faster).
-    model: "distil-small.en"
-    # auto: the GPU when CTranslate2 can use one (NVIDIA CUDA or AMD ROCm),
-    # else CPU. "cuda" insists on the GPU (use "cuda" on AMD/ROCm too);
-    # "cpu" never touches it. Any GPU problem falls back to CPU, logs why and
-    # shows one tray notification naming the cause; the tray's status line
-    # always says "on GPU" or "on CPU". When the cause was too little free
-    # VRAM (another app such as Ollama holds it), Whisper tries the GPU again
-    # after each dictation. `verbal-code --doctor` explains any fallback.
-    device: "auto"
-    # true: never fall back to the CPU. A GPU problem leaves no model loaded,
-    # puts the tray in the error state with the reason, and the next
-    # dictation tries the GPU again. Needs device "auto" or "cuda".
-    gpu_required: false
-    # auto: float16 on GPU (fast), int8 on CPU. An explicit value (int8,
-    # int8_float16, float16, float32, ...) is always used as given; int8 on a
-    # GPU works but is slower than float16.
-    compute_type: "auto"
-    # Which GPU, when there are several (0 = the first CTranslate2 sees).
-    device_index: 0
-    # GPU memory allocator (CTranslate2's CT2_CUDA_ALLOCATOR): null leaves
-    # CTranslate2's default, which on AMD/ROCm is already "cub_caching". Try
-    # "cuda_malloc_async" (NVIDIA) or "cub_caching" if you see garbage output
-    # or memory faults. An exported CT2_CUDA_ALLOCATOR wins over this.
-    ct2_allocator: null
-    # AMD/ROCm only. false makes rocBLAS skip hipBLASLt: ~580 MB less RAM and
-    # ~200 MiB less VRAM with the model on the GPU (1018 -> 437 MB measured
-    # with large-v3-turbo), but transcription takes about twice as long. Use
-    # it only when RAM matters more than speed. An exported
-    # ROCBLAS_USE_HIPBLASLT wins.
-    rocm_hipblaslt: true
-    language: "en"
-    # 2 is ~2x faster than 5 on CPU with negligible accuracy loss on short
-    # dictations; raise to 5 if you notice misrecognitions on long sentences.
-    beam_size: 2
-    # Parallel-decode batch size for BatchedInferencePipeline.
-    batch_size: 8
-    # Optional vocabulary hint to bias spelling of names/jargon, e.g.
-    # "Kaeden, numpy, ctranslate2, async, kwargs".
-    initial_prompt: ""
-  # onnxruntime memory options for Parakeet. Both on is the measured
-  # default: turning the arena off saves ~29% RAM but makes Parakeet ~15%
-  # slower on short dictations; mem_pattern off saves only ~9%.
-  onnx:
-    cpu_mem_arena: true
-    mem_pattern: true
-  # Parakeet: NVIDIA Parakeet TDT on onnxruntime (INT8). Very fast, highly
-  # accurate batch transcription with punctuation and capitalisation.
-  # Downloaded from Hugging Face by install.sh, or on first use (~660 MB).
-  parakeet:
-    # Or "nemo-parakeet-tdt-0.6b-v3" (multilingual, ~670 MB), or
-    # "nemo-parakeet-tdt_ctc-110m" (English, ~140 MB, for slower CPUs).
-    model: "nemo-parakeet-tdt-0.6b-v2"
-    # "int8" (fast) or "" for the full-precision model (larger, slower).
-    quantization: "int8"
-  # sherpa-onnx: true live streaming (use with streaming_enabled: true).
-  # Punctuated, capitalised output. Downloaded and checksum-verified into
-  # ~/.cache/verbal-code/sherpa-onnx/ on first use.
-  # sherpa runs on the CPU only (sherpa-onnx has no ROCm build); the Kroko
-  # model below is the lightest engine overall (~180 MB of RAM in use).
-  sherpa:
-    # ~57 MB. Or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-    # (~464 MB, more accurate).
-    model: "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
-  vosk:
-    model_name: "vosk-model-small-en-us-0.15"
-  # Moonshine: fast English-only ASR (onnxruntime, no torch). Good on weak CPUs.
-  moonshine:
-    model: "moonshine/base"  # or "moonshine/tiny" (faster, less accurate)
   # transcribe_cpp: Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   # Vulkan. English, punctuated and capitalised. Measured on an RX 9060 XT:
   # 57 / 119 ms on 3.8 / 15 s clips, ~140 MB of RAM and ~710 MiB of VRAM in
   # use. The 730 MB file is downloaded and checked (size and SHA-256) into
   # ~/.cache/verbal-code/gguf/. Needs a Vulkan GPU driver (Mesa's RADV on
   # AMD).
+  # Without a GPU: 165 / 617 ms on a Ryzen 5 5600G and ~1.1 GB of RAM.
   transcribe_cpp:
-    model: "parakeet-tdt-0.6b-v2"
+    model: "parakeet-tdt-0.6b-v2"  # not used with streaming_enabled: true
     # CPU threads per transcription; the GPU does the work. 2 is as fast as
     # more threads and uses a third of the CPU time.
     n_threads: 2
     # auto: the Vulkan GPU. When it can't be used (no device, a failed load,
     # a failure mid-dictation) Verbal Code switches to the same Parakeet
-    # model on the CPU (the parakeet engine), retries the dictation there,
-    # shows one notification with the reason, and tries the GPU again after
-    # later dictations. "cpu" uses the CPU model from the start.
+    # model file on the CPU, retries the dictation there, shows one
+    # notification with the reason, and tries the GPU again after
+    # later dictations. On a machine without a GPU it runs on the CPU from
+    # the start, as "cpu" does.
     device: "auto"
     # true: never fall back to the CPU. A GPU problem leaves no model loaded
     # and the tray in the error state with the reason; the next dictation
@@ -168,8 +71,7 @@ audio:
 
 vad:
   # Trim leading/trailing silence from the recording before batch
-  # transcription (energy-based, no extra dependencies). Whisper's built-in
-  # VAD filter would cope without it; Vosk and Moonshine benefit directly.
+  # transcription (energy-based, no extra dependencies).
   trim_silence: true
   # Frames with RMS energy below this (dBFS) count as silence: a recording
   # with no louder frame is skipped, and the start is cut 150 ms before the

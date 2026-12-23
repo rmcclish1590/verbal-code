@@ -42,8 +42,11 @@ check_venv
 if [ "$VENV_STATE" = missing ]; then
     fail "No Verbal Code installation found at ${VENV_DIR/#$HOME/\~}. Run ./install.sh to install it first."
 fi
+if [ -n "$SYSTEM_PYTHON" ] && [ "${SYSTEM_PYTHON#3.}" -lt 14 ]; then
+    fail "This version needs Python 3.14 ($SUPPORTED_RELEASE); this system has $SYSTEM_PYTHON. The installed version was not changed."
+fi
 # A venv left on the Python an OS upgrade removed is rebuilt, not reused
-# (MCC-217): extras and the GPU backend carry over from what it records.
+# (MCC-217).
 REBUILD=false
 if [ "$VENV_STATE" = stale ]; then
     REBUILD=true
@@ -63,8 +66,6 @@ if [ -z "$OLD_VERSION" ] && [ "$REBUILD" != true ]; then
 fi
 OLD_VERSION=${OLD_VERSION:-unknown}
 OLD_COMMIT=${OLD_COMMIT:-unknown}
-EXTRAS=$(detect_extras)
-add_indicator_package
 add_wayland_packages
 
 APP_WAS_RUNNING=false
@@ -93,16 +94,11 @@ if [ "$DRY_RUN" = true ]; then
     mapfile -t MISSING < <(missing_apt_packages)
     if [ "$REBUILD" = true ]; then
         # The stale venv can't run pip, so nothing can be resolved yet.
-        info "Extras to reinstall: ${EXTRAS:-none}"
         info "System packages to install: ${MISSING[*]:-none}"
         info "Python packages: a new venv on Python $SYSTEM_PYTHON, with every dependency"
-        GPU_MARKER=$(read_stamp gpu_backend)
-        info "GPU backend: ${GPU_MARKER:-none} (set up again in the new venv)"
     else
-        EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-        info "Extras kept: ${EXTRAS:-none}"
         info "System packages to install: ${MISSING[*]:-none}"
-        if PLANNED=$(resolve_package "$SCRIPT_DIR" "$EXTRAS"); then
+        if PLANNED=$(resolve_package "$SCRIPT_DIR"); then
             info "Python packages to install or upgrade: ${PLANNED:-none}"
             if [ "$PULL" = true ]; then
                 info "(resolved for the current checkout, before --pull)"
@@ -110,13 +106,11 @@ if [ "$DRY_RUN" = true ]; then
         else
             warn "Dependencies do not resolve for this checkout; a real run would stop here."
         fi
-        info "GPU backend: $(ct2_backend_plan)"
-        info "AMD's ROCm libraries: $(rocm_sdk_plan)"
         info "transcribe.cpp: $(transcribe_cpp_plan)"
     fi
-    # The launcher keeps the recorded LD_LIBRARY_PATH need (MCC-198).
-    if [ "$(read_stamp gpu_backend)" = rocm ]; then
-        ROCM_LD_PATH=$(read_stamp rocm_ld_path)
+    ROCM_MB=$(rocm_files_mb)
+    if [ -n "$ROCM_MB" ]; then
+        info "ROCm files no longer used, to delete: $ROCM_MB MB"
     fi
     install_app_files "$SCRIPT_DIR" check
     info "Files to replace: ${APP_FILES_CHANGED[*]:-none}"
@@ -248,8 +242,7 @@ NEW_COMMIT=$(source_commit "$SCRIPT_DIR")
 install_missing_apt_packages
 # A stale venv can't build anything; it is rebuilt after the backup below.
 if [ "$REBUILD" != true ]; then
-    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-    build_package "$SCRIPT_DIR" "$EXTRAS"
+    build_package "$SCRIPT_DIR"
 fi
 
 # ── Back up ──
@@ -272,40 +265,23 @@ if [ "$REBUILD" = true ]; then
     info "Creating a new venv on Python $SYSTEM_PYTHON..."
     rm -rf "$VENV_DIR"
     create_venv
-    EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
-    build_package "$SCRIPT_DIR" "$EXTRAS"
+    build_package "$SCRIPT_DIR"
 fi
 
 # ── Deploy ──
-info "Deploying verbal-code${EXTRAS:+ with extras $EXTRAS}..."
-deploy_package "$SCRIPT_DIR" "$EXTRAS"
-# Before the health check: a GPU backend that can't be put back fails the
-# update, and the rollback restores the working install (MCC-196).
-CT2_MODE=""
-if [ "$REBUILD" = true ]; then
-    CT2_MODE=lenient
-fi
-ensure_ct2_backend ${CT2_MODE:+"$CT2_MODE"} \
-    || fail "Could not keep the ROCm build of CTranslate2 (see above). If the ROCm runtime is gone, switch to CPU with verbal-code --doctor --fix, then update again."
+info "Deploying verbal-code..."
+deploy_package "$SCRIPT_DIR"
 install_app_files "$SCRIPT_DIR"
 # Kept through the stamp rewrite below; re-detected after the deploy.
 VULKAN_DEVICE=$(read_stamp vulkan_device)
 MESA_VERSION=$(read_stamp mesa_version)
+ensure_transcribe_cpp
 health_check || fail "The updated Verbal Code failed its health check: it must start, list its models, and have consistent dependencies (see above)."
-if [ -n "$CT2_BACKEND" ]; then
-    write_stamp "$NEW_VERSION" "$NEW_COMMIT" "$CT2_BACKEND" "$CT2_WHEEL" "$ROCM_LD_PATH"
-else
-    write_stamp "$NEW_VERSION" "$NEW_COMMIT"
-fi
+write_stamp "$NEW_VERSION" "$NEW_COMMIT"
 DEPLOYED=true
 rm -rf "$UPDATE_BACKUP_DIR"
 ok "Deployed"
-# After the deploy, not before: a slow or failed 1.4 GB download must never
-# roll back a working update (MCC-223).
-ensure_rocm_sdk
-# The same for the transcribe.cpp wheels (MCC-231): a refused download
-# leaves the updated app working without that engine.
-ensure_transcribe_cpp
+remove_rocm_files
 record_vulkan_device
 warm_shaders
 
@@ -330,9 +306,13 @@ else
     diff "$WORK_DIR/user-data.before" "$WORK_DIR/user-data.after" >&2 || true
 fi
 
+# After the check above, which proves the update changed no user data.
+settle_retired_engine
+offer_unused_models
+
 # New options in the repo's config template that the user's config doesn't
 # set. The code supplies their defaults, so this is information, not a fix:
-# the user's config is never rewritten.
+# the user's config is never rewritten for them.
 NEW_OPTIONS=$(python3 - "$SCRIPT_DIR/config.yaml" "$CONFIG_DIR/config.yaml" 2>/dev/null <<'PY' || true
 import sys, yaml
 with open(sys.argv[1]) as f:
@@ -352,11 +332,6 @@ if [ -n "$NEW_OPTIONS" ]; then
     info "Options your config doesn't set (their defaults apply; see config.yaml in the repo): $NEW_OPTIONS"
 fi
 
-# A GPU added since the install is offered, never switched to (MCC-196).
-detect_gpu_backend
-if [ "$GPU_BACKEND" != cpu ] && [ "${CT2_BACKEND:-cpu}" = cpu ]; then
-    info "A $GPU_BACKEND-capable GPU is now detected; to use it: ./install.sh or verbal-code --doctor --fix"
-fi
 VERDICT=$(doctor_verdict)
 if [ -n "$VERDICT" ]; then
     info "GPU: $VERDICT"

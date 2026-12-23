@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import tomllib
 import types
 
 import numpy as np
@@ -42,7 +43,25 @@ class FakeTc:
         self.fail_load: Exception | None = None
         self.no_mmap: list[bool] = []
         self.fail_transcribe: Exception | None = None
+        #: Models loaded on the CPU, apart from the GPU's in ``loaded``.
+        self.cpu: list[types.SimpleNamespace] = []
+        self.fail_cpu: Exception | None = None
         fake = self
+
+        class CpuSession:
+            def __init__(self, record, n_threads):
+                self.record = record
+                record.n_threads = n_threads
+
+            def run(self, pcm):
+                if pcm.any():
+                    if fake.fail_cpu is not None:
+                        raise fake.fail_cpu
+                    self.record.audio.append(len(pcm))
+                return types.SimpleNamespace(text=" Hello from the CPU. ")
+
+            def close(self):
+                pass
 
         class Session:
             def __init__(self, n_threads):
@@ -66,6 +85,14 @@ class FakeTc:
 
         class Model:
             def __init__(self, path, *, backend, device, no_mmap=False):
+                self.cpu = None
+                if backend == "cpu":
+                    assert device is None
+                    self.cpu = types.SimpleNamespace(
+                        path=path, audio=[], n_threads=None, unloaded=False)
+                    fake.cpu.append(self.cpu)
+                    self.device = fake.device("cpu", "cpu", "CPU")
+                    return
                 if fake.fail_load is not None:
                     raise fake.fail_load
                 fake.loaded.append((path, backend, device))
@@ -76,9 +103,14 @@ class FakeTc:
                     device_uuid=device.device_uuid)
 
             def session(self, *, n_threads):
+                if self.cpu is not None:
+                    return CpuSession(self.cpu, n_threads)
                 return Session(n_threads)
 
             def close(self):
+                if self.cpu is not None:
+                    self.cpu.unloaded = True
+                    return
                 fake.closed.append("model")
 
         self.module = types.SimpleNamespace(
@@ -111,30 +143,6 @@ def fake_tc(monkeypatch):
     return fake
 
 
-class FakeCpuParakeet:
-    """The onnx Parakeet engine the CPU fallback loads (MCC-233)."""
-
-    instances: list[FakeCpuParakeet] = []
-
-    def __init__(self, model_name, cpu_threads=None, sample_rate=16000):
-        self.model_name = model_name
-        self.cpu_threads = cpu_threads
-        self.loaded = False
-        self.unloaded = False
-        self.audio: list[int] = []
-        FakeCpuParakeet.instances.append(self)
-
-    def load_model(self):
-        self.loaded = True
-
-    def transcribe_batch(self, audio):
-        self.audio.append(len(audio))
-        return "Hello from the CPU."
-
-    def unload_model(self):
-        self.unloaded = True
-
-
 @pytest.fixture(autouse=True)
 def in_process_engine(monkeypatch):
     """These tests run tcpp_engine.Engine in-process against the fake
@@ -151,13 +159,10 @@ def in_process_engine(monkeypatch):
                         staticmethod(engine))
 
 
-@pytest.fixture(autouse=True)
-def fake_cpu(monkeypatch):
-    import verbal_code.transcriber as transcriber_module
-
-    FakeCpuParakeet.instances = []
-    monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", FakeCpuParakeet)
-    return FakeCpuParakeet.instances
+@pytest.fixture
+def fake_cpu(fake_tc):
+    """The models loaded on the CPU, in order (MCC-260)."""
+    return fake_tc.cpu
 
 
 @pytest.fixture
@@ -231,7 +236,7 @@ class TestLoad:
         t = _transcriber()
         t.load_model()
         assert fake_tc.loaded == []
-        assert t.device == "cpu" and fake_cpu[0].loaded
+        assert t.device == "cpu" and len(fake_cpu) == 1
         assert t.fallback_reason == (
             "Vulkan device 00000000-0300-0000-0000-000000000000 not found")
 
@@ -241,7 +246,7 @@ class TestLoad:
         t.load_model()
         assert fake_tc.loaded == []
         assert t.device == "cpu" and t.fallback_reason.startswith("no Vulkan GPU")
-        assert fake_cpu[0].model_name == "nemo-parakeet-tdt-0.6b-v2"
+        assert fake_cpu[0].path == model_file  # the same file
 
     def test_a_model_that_lands_off_vulkan_falls_back(
             self, fake_tc, model_file, fake_cpu):
@@ -351,7 +356,6 @@ class TestDownload:
 
 class TestWheels:
     def test_pyproject_pins_match(self):
-        tomllib = pytest.importorskip("tomllib")  # Python 3.11+
         with open(os.path.join(REPO, "pyproject.toml"), "rb") as f:
             project = tomllib.load(f)["project"]
         extra = project["optional-dependencies"]["transcribe-cpp"]
@@ -395,7 +399,6 @@ class TestWheels:
         ok, message = tcpp_wheels.install(run)
         assert not ok
         assert "did not match its pinned SHA-256" in message
-        assert "rest of Verbal Code is unaffected" in message
 
     def test_ensure_skips_when_current(self, monkeypatch):
         monkeypatch.setattr(tcpp_wheels, "installed_versions",
@@ -437,34 +440,30 @@ class TestAppIntegration:
     def test_requires_16_khz(self):
         from verbal_code.app import _assert_sample_rate_supported
 
-        _assert_sample_rate_supported("transcribe_cpp",
-                                      {"audio": {"sample_rate": 16000}})
+        _assert_sample_rate_supported({"audio": {"sample_rate": 16000}})
         with pytest.raises(SystemExit):
-            _assert_sample_rate_supported("transcribe_cpp",
-                                          {"audio": {"sample_rate": 48000}})
+            _assert_sample_rate_supported({"audio": {"sample_rate": 48000}})
 
-    def test_in_the_model_menu_and_gpu_capable(self):
-        from verbal_code import gpu
+    def test_the_model_menu_offers_pinned_files(self):
         from verbal_code.transcriber import AVAILABLE_MODELS
 
         assert AVAILABLE_MODELS["transcribe_cpp"] == ["parakeet-tdt-0.6b-v2"]
-        assert "transcribe_cpp" in gpu.GPU_CAPABLE_ENGINES
         assert set(AVAILABLE_MODELS["transcribe_cpp"]) <= set(gguf_models.GGUF_MODELS)
 
 
 class TestCpuFallback:
-    """MCC-233: Whisper's fallback pattern, on the onnx Parakeet engine."""
+    """MCC-233: the fallback, to the same model on the CPU."""
 
     def test_a_failed_load_falls_back_and_asks_for_one_notice(
             self, fake_tc, model_file, fake_cpu):
         fake_tc.fail_load = RuntimeError("vk::DeviceLostError\ndetails")
         t = _transcriber(cpu_threads=4)
         t.load_model()
-        assert t.device == "cpu" and t.compute_type == "int8"
+        assert t.device == "cpu" and t.compute_type == "Q8_0"
         assert t.fallback_reason == ("GPU load failed (RuntimeError: "
                                      "vk::DeviceLostError)")
         assert t.fallback_notify and t.gpu_retry_pending
-        assert fake_cpu[0].cpu_threads == 4
+        assert fake_cpu[0].n_threads == 4
         assert t.transcribe_batch(np.zeros(16000, np.float32)) == \
             "Hello from the CPU."
         # Unloaded and reloaded for the same cause: no second notice.
@@ -507,7 +506,7 @@ class TestCpuFallback:
         assert t.transcribe_batch(np.ones(16000, np.float32)) == \
             "Hello from the GPU."
 
-    def test_device_cpu_runs_onnx_without_a_notice(
+    def test_device_cpu_runs_there_without_a_notice(
             self, fake_tc, model_file, fake_cpu):
         t = _transcriber(transcribe_cpp={"device": "cpu"})
         t.load_model()
@@ -545,14 +544,34 @@ class TestCpuFallback:
         fake_tc.fail_load = None
         build = t._build_engine
 
-        def unload_meanwhile():
-            engine = build()
+        def unload_meanwhile(backend="vulkan"):
+            engine = build(backend)
             t.unload_model()  # e.g. an idle release while the GPU model built
             return engine
 
         monkeypatch.setattr(t, "_build_engine", unload_meanwhile)
         assert not t.retry_gpu()
         assert t._engine is None and "model" in fake_tc.closed
+
+    def test_a_failure_on_the_cpu_too_is_reported(
+            self, fake_tc, model_file, fake_cpu):
+        fake_tc.fail_load = RuntimeError("busy")
+        fake_tc.fail_cpu = RuntimeError("out of memory")
+        t = _transcriber()
+        t.load_model()
+        with pytest.raises(RuntimeError, match="out of memory"):
+            t.transcribe_batch(np.ones(16000, np.float32))
+        fake_tc.fail_cpu = None  # not a crash: the model is still loaded
+        assert t.transcribe_batch(np.ones(16000, np.float32)) == \
+            "Hello from the CPU."
+        assert len(fake_cpu) == 1
+
+    def test_long_audio_is_cut_on_the_cpu_too(
+            self, fake_tc, model_file, fake_cpu):
+        t = _transcriber(transcribe_cpp={"device": "cpu"})
+        assert t.transcribe_batch(np.full(16000 * 70, 0.1, np.float32)) == \
+            " ".join(["Hello from the CPU."] * 3)
+        assert max(fake_cpu[0].audio) <= 16000 * 30
 
     def test_device_validation(self):
         from verbal_code.app import _assert_tcpp_device
@@ -650,19 +669,16 @@ class TestFootprintAndVram:
     def test_footprint_is_the_measured_one(self):
         from verbal_code.transcriber import model_footprint
 
-        host, vram = model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                                     on_gpu=True)
+        host, vram = model_footprint("parakeet-tdt-0.6b-v2", on_gpu=True)
         assert host == 150 * MIB and vram == (910 + 128) * MIB
-        # Off the GPU it's the onnx Parakeet fallback.
-        assert model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                               on_gpu=False) == \
-            model_footprint("parakeet", "nemo-parakeet-tdt-0.6b-v2", on_gpu=False)
+        assert model_footprint("parakeet-tdt-0.6b-v2", on_gpu=False) == (
+            1250 * MIB, 0)
 
     def test_tray_label(self):
         from verbal_code.transcriber import footprint_label
 
-        assert footprint_label("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                               True) == "~160 MB RAM, ~1.1 GB VRAM"
+        assert footprint_label("parakeet-tdt-0.6b-v2", True) == (
+            "~160 MB RAM, ~1.1 GB VRAM")
 
     def test_too_little_free_vram_falls_back_naming_both_amounts(
             self, fake_tc, model_file, fake_cpu):
@@ -737,10 +753,11 @@ class TestMemoryEvents:
         assert events == ["after worker start"]
         fake_tc.fail_transcribe = RuntimeError("lost")
         t.transcribe_batch(np.ones(16000, np.float32))
-        assert events == ["after worker start"]  # not a crash: no line
+        # Not a crash, so no line for it; the CPU worker's start is one.
+        assert events == ["after worker start"] * 2
         fake_tc.fail_transcribe = None
         t.retry_gpu()
-        assert events == ["after worker start"] * 2
+        assert events == ["after worker start"] * 3
 
     def test_a_crash_reports(self, fake_tc, model_file, fake_cpu):
         class Crashed(RuntimeError):
@@ -752,7 +769,8 @@ class TestMemoryEvents:
         t.load_model()
         fake_tc.fail_transcribe = Crashed("the transcribe.cpp worker stopped")
         t.transcribe_batch(np.ones(16000, np.float32))
-        assert events == ["after worker start", "after worker crash"]
+        assert events == ["after worker start", "after worker crash",
+                          "after worker start"]
 
     def test_a_failing_listener_never_fails_the_load(self, fake_tc, model_file):
         def boom(event):

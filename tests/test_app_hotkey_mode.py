@@ -49,7 +49,7 @@ class TestModeValidation:
     def test_invalid_mode_exits(self):
         config = {
             "hotkey": {"mode": "sometimes"},
-            "stt": {"engine": "whisper"},
+            "stt": {"engine": "transcribe_cpp"},
             "audio": {"sample_rate": 16000},
         }
         with pytest.raises(SystemExit):
@@ -59,7 +59,7 @@ class TestModeValidation:
     def test_valid_modes_pass(self, mode):
         config = {
             "hotkey": {"mode": mode},
-            "stt": {"engine": "whisper"},
+            "stt": {"engine": "transcribe_cpp"},
             "audio": {"sample_rate": 16000},
         }
         validate_config(config)

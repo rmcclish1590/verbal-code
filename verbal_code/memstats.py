@@ -10,12 +10,10 @@
 * VRAM on NVIDIA: ``nvidia-smi --query-compute-apps``.
 * CPU time (MCC-224): user plus system ticks from ``/proc/<pid>/stat``.
 * GPU time (MCC-224): the ``drm-engine-gfx`` / ``drm-engine-compute``
-  counters in the same fdinfo entries. ROCm work never reaches them (see
-  :func:`gpu_engine_ns`); for that, amdgpu's device-wide
-  ``gpu_busy_percent`` is what can be sampled.
+  counters in the same fdinfo entries.
 
 Like :mod:`verbal_code.gpu`, this module imports no GPU library, never
-raises, and takes every probe as an argument (``proc_root``, ``sys_root``,
+raises, and takes every probe as an argument (``proc_root``,
 ``run``, ``which``) so tests drive it with a fake ``/proc`` tree. A value that
 cannot be read is ``None`` and prints as "unknown".
 """
@@ -261,7 +259,6 @@ def tree_snapshot(pid: int | None = None, proc_root: str = PROC_ROOT,
 
 # --- CPU and GPU time (MCC-224) ---------------------------------------------
 
-SYS_ROOT = "/sys"
 
 # fdinfo engine counters that hold shader work, in nanoseconds per DRM
 # client. amdgpu reports gfx and compute separately; Vulkan compute work
@@ -304,28 +301,19 @@ def _parse_ns(text: str) -> int | None:
         return None
 
 
-def uses_kfd(pid: int | None = None, sys_root: str = SYS_ROOT) -> bool:
-    """True when the process has opened ``/dev/kfd``, the ROCm/HIP compute
-    interface: the kernel lists it under ``/sys/class/kfd/kfd/proc``."""
-    pid = os.getpid() if pid is None else pid
-    return os.path.isdir(f"{sys_root}/class/kfd/kfd/proc/{pid}")
-
-
-def gpu_engine_ns(pid: int | None = None, proc_root: str = PROC_ROOT,
-                  sys_root: str = SYS_ROOT) -> int | None:
+def gpu_engine_ns(pid: int | None = None,
+                  proc_root: str = PROC_ROOT) -> int | None:
     """Shader engine time (gfx plus compute) the process's DRM clients have
     used so far, in nanoseconds; 0 for a process with no GPU work, such as
     a CPU-only engine (amdgpu leaves an engine out of fdinfo until it has
     been used).
 
-    None when it can't be told: fdinfo isn't readable, a counter doesn't
-    parse, or the process uses ROCm. HIP submits work through ``/dev/kfd``
-    user queues, which the DRM scheduler never sees, so a ROCm process's
-    fdinfo shows its memory but none of its GPU time.
+    None when it can't be told: fdinfo isn't readable or a counter doesn't
+    parse.
     """
     pid = os.getpid() if pid is None else pid
     clients = _drm_clients(pid, proc_root)
-    if clients is None or uses_kfd(pid, sys_root):
+    if clients is None:
         return None
     total = 0
     for fields in clients.values():
@@ -338,26 +326,6 @@ def gpu_engine_ns(pid: int | None = None, proc_root: str = PROC_ROOT,
     return total
 
 
-def gpu_devices(pid: int | None = None, proc_root: str = PROC_ROOT) -> list[str]:
-    """PCI addresses (``drm-pdev``) of the GPUs the process has open, in
-    order of first appearance; empty when none or unreadable."""
-    pid = os.getpid() if pid is None else pid
-    clients = _drm_clients(pid, proc_root) or {}
-    return list(dict.fromkeys(pdev for pdev, _client in clients if pdev))
-
-
-def device_busy_percent(pdev: str, sys_root: str = SYS_ROOT) -> int | None:
-    """The whole GPU's current load from amdgpu's ``gpu_busy_percent``
-    (0-100), for every process together. None when the driver doesn't
-    provide it."""
-    text = _read(f"{sys_root}/bus/pci/devices/{pdev}/gpu_busy_percent")
-    try:
-        value = int(text.strip()) if text else None
-    except ValueError:
-        return None
-    return value if value is not None and 0 <= value <= 100 else None
-
-
 def tree_cpu_seconds(pid: int | None = None,
                      proc_root: str = PROC_ROOT) -> float | None:
     """:func:`cpu_seconds` of ``pid`` plus its live descendants."""
@@ -367,37 +335,18 @@ def tree_cpu_seconds(pid: int | None = None,
     return None if values[0] is None else sum(v for v in values if v is not None)
 
 
-def tree_gpu_engine_ns(pid: int | None = None, proc_root: str = PROC_ROOT,
-                       sys_root: str = SYS_ROOT) -> int | None:
+def tree_gpu_engine_ns(pid: int | None = None,
+                       proc_root: str = PROC_ROOT) -> int | None:
     """:func:`gpu_engine_ns` of ``pid`` plus its live descendants; None
     when any of them can't be read."""
     pid = os.getpid() if pid is None else pid
     total = 0
     for p in [pid, *descendants(pid, proc_root)]:
-        value = gpu_engine_ns(p, proc_root, sys_root)
+        value = gpu_engine_ns(p, proc_root)
         if value is None:
             return None
         total += value
     return total
-
-
-def tree_gpu_devices(pid: int | None = None,
-                     proc_root: str = PROC_ROOT) -> list[str]:
-    """:func:`gpu_devices` of ``pid`` and its live descendants."""
-    pid = os.getpid() if pid is None else pid
-    found: list[str] = []
-    for p in [pid, *descendants(pid, proc_root)]:
-        found += [d for d in gpu_devices(p, proc_root) if d not in found]
-    return found
-
-
-def mem_available(meminfo: str = f"{PROC_ROOT}/meminfo") -> int | None:
-    """``MemAvailable`` from /proc/meminfo in bytes: what the kernel says can
-    be allocated without swapping (MCC-209). None when unreadable."""
-    text = _read(meminfo)
-    if text is None:
-        return None
-    return _parse_size(_fields(text).get("MemAvailable", ""))
 
 
 def trim_heap() -> bool:

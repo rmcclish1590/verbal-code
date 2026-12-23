@@ -23,7 +23,8 @@ def xdg_config(tmp_path, monkeypatch):
     cfg_path = cfg_dir / "config.yaml"
     cfg_path.write_text(
         "hotkey:\n  modifiers: [super, alt]\n  key: space\n"
-        "stt:\n  engine: whisper\n  whisper:\n    model: distil-small.en\n"
+        "stt:\n  engine: transcribe_cpp\n  transcribe_cpp:\n"
+        "    model: parakeet-tdt-0.6b-v2\n"
     )
     return str(cfg_path)
 
@@ -86,7 +87,6 @@ def _make_app(config_path, config):
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
-    app._switch_fits = lambda config, engine, model: (True, "")
     app.transcriber = _FakeTranscriber()
     return app
 
@@ -101,12 +101,13 @@ class TestPersistenceRoundtrip:
 
         # The tray's quick-switch writes to the config file...
         app = _make_app(xdg_config, load_config(None))
-        app._switch_model("whisper", "small.en")
+        app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
 
         # ...and a fresh start resolves the same model.
         assert resolve_config_path(None) == xdg_config
         restarted_config = load_config(None)
-        assert current_selection(restarted_config) == ("whisper", "small.en")
+        assert current_selection(restarted_config) == (
+            "transcribe_cpp", "parakeet-unified-en-0.6b")
 
     def test_switch_preserves_unrelated_settings(self, xdg_config, monkeypatch):
         import verbal_code.transcriber as transcriber_module
@@ -116,7 +117,7 @@ class TestPersistenceRoundtrip:
         )
 
         app = _make_app(xdg_config, load_config(None))
-        app._switch_model("whisper", "small.en")
+        app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
 
         config = load_config(None)
         assert config["hotkey"]["key"] == "space"
@@ -133,14 +134,14 @@ class TestPersistenceRoundtrip:
         )
 
         app = _make_app(cfg_path, {})
-        app._switch_model("vosk", "vosk-model-small-en-us-0.15")
+        app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
 
         assert current_selection(load_config(None)) == (
-            "vosk",
-            "vosk-model-small-en-us-0.15",
+            "transcribe_cpp",
+            "parakeet-unified-en-0.6b",
         )
 
 
 class TestCurrentSelectionNoSavedChoice:
     def test_no_saved_selection_uses_default(self):
-        assert current_selection({}) == ("whisper", "distil-small.en")
+        assert current_selection({}) == ("transcribe_cpp", "parakeet-tdt-0.6b-v2")

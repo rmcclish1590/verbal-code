@@ -12,6 +12,18 @@ below as MCC-NN).
 
 ### Added
 
+- Live typing on the GPU
+  ([MCC-256](https://linear.app/mcclish-products/issue/MCC-256)). With
+  `stt.streaming_enabled: true`, the transcribe_cpp engine types while you
+  speak, about a second behind you, with 4.0% of words wrong on the personal
+  set (sherpa Kroko: 7.6%). It uses Parakeet Unified EN 0.6B, a separate 731 MB
+  download under the NVIDIA Open Model License. Commands, dictionary terms and
+  addresses give the same text as in batch mode. If the GPU fails, the rest is
+  transcribed on the CPU.
+- Gate 2 measurements ([MCC-261](https://linear.app/mcclish-products/issue/MCC-261)):
+  `docs/phase-2-results.md` has every Phase 2 target, the CPU-only numbers and
+  the comparison with the Mint 27 baseline. `scripts/gate1_app.py` takes
+  `--device cpu` and `--tail-ms`.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two
@@ -435,8 +447,56 @@ below as MCC-NN).
   and multi-GPU settings. The repo now runs CI (pytest, ruff, `bash -n`,
   shellcheck) on Python 3.10 and 3.12 (MCC-199).
 
+### Removed
+
+- Support for Linux Mint 22 and every other release
+  ([MCC-259](https://linear.app/mcclish-products/issue/MCC-259)): Verbal Code
+  now supports Linux Mint 27 with Python 3.14 only. The last version for
+  Mint 22 is commit `5938b90`. On another release the installer says so and
+  asks before it continues, and `./update.sh` stops on an older Python without
+  changing the install. Upgrading a machine to Mint 27 and then running
+  `./update.sh` still works.
+- Whisper on AMD GPUs through ROCm
+  ([MCC-257](https://linear.app/mcclish-products/issue/MCC-257)): the ROCm
+  build of CTranslate2, the 1.4 GB download of AMD's libraries, and the code
+  that detected and repaired them. Parakeet on Vulkan replaced it: it is
+  faster, uses a sixth of the RAM, and doesn't break with a ROCm or OS change.
+  Whisper stays, on the CPU or an NVIDIA GPU. On an AMD GPU it says so once per
+  start and names the engine that uses the GPU. `./update.sh` removes the
+  leftovers from an existing install and prints the space freed (4.6 GB on the
+  reference machine). Gone with it: `verbal-code --doctor --fix`,
+  `--whisper-gpu` and `--gpu-detect`, the installer's "Whisper on your GPU"
+  option (Parakeet on Vulkan is now option 7), the settings
+  `stt.whisper.ct2_allocator` and `rocm_hipblaslt` (ignored if still set), and
+  `VERBAL_CODE_GPU_BACKEND` / `VERBAL_CODE_ROCM_SDK`.
+
 ### Changed
 
+- When the GPU can't be used, the transcribe_cpp engine now runs its own model
+  file on the CPU instead of starting the onnx Parakeet engine
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). The first GPU
+  failure no longer downloads a second 661 MB model, and accuracy is the same as
+  on the GPU (3.2% of words wrong on the personal set, against 4.7%). A 15 s
+  dictation takes about 0.6 s there and 1.1 GB of RAM. The notices, the GPU
+  retry and `gpu_required` work as before.
+- `./install.sh` and `./update.sh` list the system packages that are missing,
+  with the reason for each, and ask for `sudo` once, for that list only
+  ([MCC-258](https://linear.app/mcclish-products/issue/MCC-258)). With nothing
+  missing they never ask. No GPU package or repository is on the list.
+  `portaudio19-dev` is no longer installed: nothing used it. README has the
+  full list, and which packages Linux Mint 27 ships.
+- The speech model runs on the GPU by default when the machine has a Vulkan GPU
+  ([MCC-252](https://linear.app/mcclish-products/issue/MCC-252)): faster than
+  Whisper on ROCm (54 / 113 ms against 293 / 361 ms for a 3.8 / 15 s clip)
+  with a sixth of the RAM. Without one it runs on the CPU, without treating
+  that as a failure, and `--doctor` agrees.
+- `./install.sh` asks one yes/no question, whether to download the speech model
+  now, instead of showing a model menu
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). **If you pipe
+  answers into it, pipe `y` or `n`, or nothing.**
+- `./update.sh` rolls back when transcribe.cpp can't be installed (MCC-260). It
+  used to go on, because there were other engines.
+- A model switch in the tray always unloads the current model first (MCC-260).
 - Lower RAM use on every engine (MCC-211): at startup the app pins glibc's
   mmap threshold at 128 KiB, so freed model memory goes back to the system
   instead of staying in the heap. In use after a dictation, Parakeet drops
@@ -470,8 +530,55 @@ below as MCC-NN).
   to opt back in to full transcript logging. A configured log file is also
   restricted to owner-only permissions (0600) (MCC-38).
 
+### Removed
+
+- The Moonshine engine ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)).
+  Parakeet replaces it. A config that selects it moves to the default engine,
+  with one notice, and `./update.sh` uninstalls its packages and offers to
+  delete its models. To keep using it, stay on the version before this change:
+  `git checkout 3a04346 && ./install.sh`.
+- The Vosk engine, and with it the installer's first menu
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). It was the least
+  accurate engine, by its own description. Live typing runs on the GPU engine or
+  on sherpa. **If you pipe answers into `./install.sh`, drop the first one:** it
+  now asks only for the model. To keep Vosk: `git checkout 3a04346 &&
+  ./install.sh`.
+- The sherpa-onnx engine ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)).
+  Live typing with `transcribe_cpp` replaces it: it types word by word instead
+  of after each pause, and got 4.0% of words wrong on the reference recordings
+  against sherpa Kroko's 7.6%. **Live typing now needs a Vulkan GPU.** To keep
+  sherpa: `git checkout 3a04346 && ./install.sh`.
+- The Whisper engine, with CTranslate2 and the NVIDIA CUDA path
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). Parakeet on
+  Vulkan runs on NVIDIA GPUs too, three to five times faster than Whisper
+  `large-v3-turbo` did on the reference GPU. Whisper typed slightly more
+  accurately there: 2.9% of words wrong against 3.4%. It was also the engine
+  with the most languages. To keep it:
+  `git checkout 3a04346 && ./install.sh`.
+- Parakeet on onnxruntime, the last engine besides transcribe.cpp
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)), with the
+  settings `stt.parakeet` and `stt.onnx`. **Verbal Code now understands English
+  only:** the multilingual v3 model went with it, and so did the small 110M
+  model. On a machine without a GPU, dictation gets slower for long clips: 165 /
+  617 ms for a 3.8 / 15 s clip against 185 / 458 ms, with 1.1 GB of RAM, but
+  fewer words wrong (3.2% against 4.7%). To keep it:
+  `git checkout 3a04346 && ./install.sh`.
+
 ### Fixed
 
+- `./uninstall.sh` really frees the space of the Hugging Face models it deletes
+  (MCC-260). Newer versions of the download library keep the data in a store
+  that all models share, so deleting a model's folder left its data behind.
+- Text typed while the hotkey is held no longer ends the recording
+  ([MCC-256](https://linear.app/mcclish-products/issue/MCC-256)). xdotool's
+  simulated keys looked like letting go of the hotkey. While live text is typed,
+  the app now reads the real keyboards' state (X11, transcribe_cpp engine).
+- The installer works on a new system whose package lists were never
+  refreshed: it no longer picks the old indicator package there, and it runs
+  `apt-get update` before installing. A package that was removed but not purged
+  counts as missing (MCC-258).
+- Switching to an engine your config had no section for no longer moves the
+  comments of the next section below the new one (MCC-255).
 - "hello new line" lost its line break in GTK editors and LibreOffice on Mint
   27, where `xdotool type` sends a line break as the Linefeed key, which they
   ignore. With `method: "auto"` a line break at the end is now the Return key

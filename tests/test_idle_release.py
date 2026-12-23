@@ -50,7 +50,7 @@ class _Engine:
 def _app(engine, seconds=60):
     app = _make_app(_speech(), engine)
     app.config = {"audio": {"sample_rate": 16000},
-                  "stt": {"engine": "parakeet",
+                  "stt": {"engine": "transcribe_cpp",
                           "release_after_idle_seconds": seconds}}
     app._idle_release_seconds = seconds
     app._model_switch_lock = threading.Lock()
@@ -91,7 +91,7 @@ class TestRelease:
         assert app.tray.device == "released"
         assert trims  # malloc_trim after the unload
         assert any(r.getMessage().startswith(
-                   "Memory after idle release: engine=parakeet")
+                   "Memory after idle release: engine=transcribe_cpp")
                    for r in caplog.records)
         app._on_idle_timeout()  # already released: nothing more
         assert engine.unloads == 1
@@ -232,7 +232,7 @@ class TestReload:
         app = _app(_Engine())
         app._model_switch_lock.acquire()  # an idle release is unloading
         try:
-            app._switch_model("whisper", "distil-small.en")
+            app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
         finally:
             app._model_switch_lock.release()
         assert any("try again" in msg for msg in app.tray.notifications)
@@ -248,7 +248,7 @@ class TestReload:
         app._on_idle_timeout()
         monkeypatch.setattr(transcriber_module, "create_transcriber",
                             lambda config: _Engine())
-        app._switch_model("whisper", "distil-small.en")
+        app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
         assert "error" not in app.tray.states
         assert app.transcriber is not old
         assert not app._released and app._model_ready.is_set()
@@ -260,6 +260,7 @@ class _LiveEngine(_Engine):
     """A streaming engine whose recognizer must be loaded before any chunk."""
 
     supports_live_streaming = True
+    stream_lost = False
 
     def __init__(self, load_gate=None):
         super().__init__(load_gate)
@@ -339,14 +340,14 @@ def test_failed_live_reload_fails_the_dictation_visibly(trims, caplog):
 class TestConfig:
     @pytest.mark.parametrize("value", [-1, "soon", True, 10 * 86400])
     def test_bad_values_exit(self, value, caplog):
-        cfg = {"stt": {"engine": "whisper", "release_after_idle_seconds": value}}
+        cfg = {"stt": {"engine": "transcribe_cpp", "release_after_idle_seconds": value}}
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(cfg)
         assert "stt.release_after_idle_seconds" in caplog.text
 
     @pytest.mark.parametrize("value", [None, 0, 300, 90.5])
     def test_valid_values_load(self, value):
-        validate_config({"stt": {"engine": "whisper",
+        validate_config({"stt": {"engine": "transcribe_cpp",
                                  "release_after_idle_seconds": value}})
 
 
@@ -357,24 +358,21 @@ def test_trim_runs_after_a_switch_unload(trims, monkeypatch, tmp_path):
     app._config_path = str(tmp_path / "config.yaml")
     monkeypatch.setattr(transcriber_module, "create_transcriber",
                         lambda config: _Engine())
-    app._switch_model("whisper", "distil-small.en")
+    app._switch_model("transcribe_cpp", "parakeet-unified-en-0.6b")
     assert trims
 
 
 class TestAutoDefault:
-    """MCC-236: 60 s for transcribe_cpp unless the config says otherwise."""
+    """MCC-236: 60 s unless the config says otherwise."""
 
     @pytest.mark.parametrize(("stt", "expected"), [
         ({"engine": "transcribe_cpp"}, 60),
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": "auto"}, 60),
-        ({"engine": "parakeet"}, 0),
-        ({"engine": "whisper", "release_after_idle_seconds": "auto"}, 0),
-        ({}, 0),
+        ({}, 60),
         # An explicit value always wins, null and 0 included.
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": None}, 0),
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": 0}, 0),
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": 300}, 300),
-        ({"engine": "parakeet", "release_after_idle_seconds": 600}, 600),
     ])
     def test_seconds(self, stt, expected):
         from verbal_code.app import idle_release_seconds
@@ -382,7 +380,7 @@ class TestAutoDefault:
         assert idle_release_seconds({"stt": stt}) == expected
 
     def test_auto_is_valid(self):
-        validate_config({"stt": {"engine": "whisper",
+        validate_config({"stt": {"engine": "transcribe_cpp",
                                  "release_after_idle_seconds": "auto"}})
 
     def test_the_template_says_auto(self):
@@ -394,17 +392,3 @@ class TestAutoDefault:
                             "config.yaml")
         with open(path) as f:
             assert yaml.safe_load(f)["stt"]["release_after_idle_seconds"] == "auto"
-
-    def test_a_switch_follows_the_engine(self, monkeypatch, tmp_path):
-        import verbal_code.transcriber as transcriber_module
-
-        app = _app(_Engine(), seconds=0)
-        app.config["stt"]["release_after_idle_seconds"] = "auto"
-        app._config_path = str(tmp_path / "config.yaml")
-        monkeypatch.setattr(transcriber_module, "create_transcriber",
-                            lambda config: _Engine())
-        app._switch_model("transcribe_cpp", "parakeet-tdt-0.6b-v2")
-        assert app._idle_release_seconds == 60 and app._idle_timer is not None
-        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
-        assert app._idle_release_seconds == 0
-        app._cancel_idle_timer()

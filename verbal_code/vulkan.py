@@ -9,9 +9,8 @@ exactly that device, or reports "Vulkan device <uuid> not found".
 
 Listing devices needs the native library, which starts the Vulkan runtime.
 :func:`detect` therefore runs ``python -m verbal_code.tcpp_engine
---list-devices`` in a child process with a timeout. Like ``gpu.detect()``,
-it never raises, and every probe is injectable. Nothing here imports
-``transcribe_cpp``.
+--list-devices`` in a child process with a timeout. It never raises, and every
+probe is injectable. Nothing here imports ``transcribe_cpp``.
 
 :func:`choose` works on anything with the attributes of
 ``transcribe_cpp.BackendDevice`` (``kind``, ``device_type``,
@@ -23,20 +22,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from verbal_code import gpu
-
 DETECT_TIMEOUT_S = 15.0
 _PROBE_TIMEOUT_S = 5.0
 
-#: The installed-version stamp (same file as gpu.STAMP_FILE; tests point
-#: this one at a scratch path).
-STAMP_FILE = gpu.STAMP_FILE
+#: The installed-version stamp install.sh and update.sh write
+#: (scripts/install-lib.sh STAMP_FILE; tests point this at a scratch path).
+STAMP_FILE = os.path.expanduser("~/.local/share/verbal-code/installed-version")
 logger = logging.getLogger(__name__)
 #: Where free_vram reads the card's memory counters (tests point it away).
 SYSFS_ROOT = "/sys"
@@ -44,6 +42,9 @@ STAMP_KEY = "vulkan_device"
 
 #: Debian packages the engine needs: the loader and Mesa's drivers (RADV).
 REQUIRED_PACKAGES = ("libvulkan1", "mesa-vulkan-drivers")
+
+# Where Vulkan loaders find installable client drivers (ICDs).
+VULKAN_ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
 
 _SOFTWARE_RENDERERS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader")
 
@@ -189,14 +190,25 @@ def missing_packages(run: Runner | None = None) -> list[str]:
             if "install ok installed" not in _dpkg_lines(p, "${Status}", run)]
 
 
+def driver_present(icd_dirs: tuple[str, ...] | None = None) -> bool:
+    """A Vulkan driver is installed (an ICD manifest exists). Reads files
+    only: whether it drives a usable GPU is known once a model loads."""
+    for directory in icd_dirs if icd_dirs is not None else VULKAN_ICD_DIRS:
+        try:
+            # lavapipe (lvp_icd) is Mesa's software rasterizer: the CPU.
+            if any(name.endswith(".json") and not name.startswith("lvp_icd")
+                   for name in os.listdir(directory)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def free_vram(pci_address: str | None,
               sysfs_root: str | None = None) -> int | None:
     """Free VRAM on the card at ``pci_address`` (``0000:12:00.0``) from the
-    amdgpu driver's sysfs counters, the same figures gpu.free_vram reads
-    for Whisper (MCC-241). It counts every process's use, Ollama's
+    amdgpu driver's sysfs counters (MCC-241). It counts every process's use, Ollama's
     included. None when the address is unknown or the card isn't amdgpu."""
-    import os
-
     if not pci_address:
         return None
     base = os.path.join(sysfs_root or SYSFS_ROOT, "bus/pci/devices", pci_address)
@@ -216,6 +228,12 @@ def stamp_device(stamp_file: str | None = None) -> str | None:
     return value if value != "none" else None
 
 
+def no_gpu_recorded(stamp_file: str | None = None) -> bool:
+    """The installer looked for a Vulkan GPU and there was none. False when
+    it found one, or couldn't tell (:func:`machine_field`)."""
+    return stamp_field(STAMP_KEY, stamp_file) == "none"
+
+
 def stamp_field(name: str, stamp_file: str | None = None) -> str | None:
     """A ``name=value`` line of the installed-version stamp, or None."""
     try:
@@ -233,7 +251,6 @@ def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> boo
     """Write ``name=value`` into an existing stamp, replacing the line if
     there is one; atomic (a temp file, then rename). False when there is no
     stamp (a run from a source checkout) or it can't be written."""
-    import os
     import tempfile
 
     path = stamp_file or STAMP_FILE
@@ -251,10 +268,16 @@ def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> boo
     return True
 
 
-def machine_field(report: VulkanReport) -> str:
-    """``vulkan_device=<uuid>`` (or ``none``) for --gpu-detect's line."""
+def machine_field(report: VulkanReport, missing: list[str]) -> str:
+    """``vulkan_device=…`` for :func:`main`'s line: the GPU's UUID, ``none``
+    when there is no GPU, or ``unknown`` when that can't be told: the listing
+    failed, a driver package is missing, or the GPU has no UUID."""
     chosen = report.chosen
-    return f"{STAMP_KEY}={(chosen.device_uuid if chosen else None) or 'none'}"
+    if chosen is not None:
+        value = chosen.device_uuid or "unknown"
+    else:
+        value = "unknown" if report.error or missing else "none"
+    return f"{STAMP_KEY}={value}"
 
 
 def install_hint(missing: list[str]) -> str:
@@ -265,11 +288,11 @@ def install_hint(missing: list[str]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     """``python -m verbal_code.vulkan``: one line for the install scripts,
-    ``vulkan_device=<uuid|none> missing=<packages|none>``. Exits 0 even
+    ``vulkan_device=<uuid|none|unknown> missing=<packages|none>``. Exits 0 even
     when nothing is found."""
     del argv
     missing = missing_packages()
-    print(machine_field(detect()), f"missing={','.join(missing) or 'none'}")
+    print(machine_field(detect(), missing), f"missing={','.join(missing) or 'none'}")
     return 0
 
 

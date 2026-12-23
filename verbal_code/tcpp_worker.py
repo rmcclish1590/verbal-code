@@ -49,6 +49,10 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _HEADER = struct.Struct(">II")
+#: In a CPU worker's environment (MCC-260): the Vulkan loader finds no
+#: driver. The library starts every back end when it is imported, so a driver
+#: that crashes there would take the CPU fallback down with the GPU worker.
+_NO_VULKAN = {"VK_DRIVER_FILES": os.devnull, "VK_ICD_FILENAMES": os.devnull}
 #: How long a worker may take to start, import the library and load.
 LOAD_TIMEOUT_S = 120
 #: How long close() waits for the worker to exit before killing it.
@@ -112,11 +116,13 @@ class WorkerEngine:
 
     def __init__(self, path: str, n_threads: int = 2,
                  device_uuid: str | None = None, vram_need: int | None = None,
+                 backend: str = "vulkan",
                  python: str | None = None, env: dict[str, str] | None = None):
         self.path = path
         self.n_threads = n_threads
         self.device_uuid = device_uuid
         self.vram_need = vram_need
+        self.backend = backend
         self._python = python or sys.executable
         self._env = env
         self._proc: subprocess.Popen | None = None
@@ -142,17 +148,21 @@ class WorkerEngine:
     def load(self) -> None:
         """Start the worker and load the model in it."""
         level = logging.getLogger("verbal_code").getEffectiveLevel()
+        env = self._env
+        if self.backend == "cpu":
+            env = {**(os.environ if env is None else env), **_NO_VULKAN}
         self._proc = subprocess.Popen(
             [self._python, "-m", "verbal_code.tcpp_worker",
              "--parent", str(os.getpid()), "--log-level", str(level)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            cwd="/", env=self._env, close_fds=True,
+            cwd="/", env=env, close_fds=True,
         )
         logger.info("transcribe.cpp worker started (pid %d)", self._proc.pid)
         try:
             reply, _ = self._call({
                 "op": "load", "path": self.path, "n_threads": self.n_threads,
                 "device_uuid": self.device_uuid, "vram_need": self.vram_need,
+                "backend": self.backend,
             })
         except BaseException:
             self.close()
@@ -163,6 +173,22 @@ class WorkerEngine:
         """Text for mono 16 kHz float32 ``pcm``, from the worker."""
         data = np.ascontiguousarray(pcm, dtype=np.float32).tobytes()
         _, text = self._call({"op": "transcribe"}, data)
+        return text.decode()
+
+    def stream_reset(self) -> None:
+        """Drop an open stream (MCC-256)."""
+        self._call({"op": "stream_reset"})
+
+    def stream_feed(self, pcm: np.ndarray) -> str:
+        """Add audio to the live stream; the text committed since the last
+        call (tcpp_engine.Engine.stream_feed)."""
+        data = np.ascontiguousarray(pcm, dtype=np.float32).tobytes()
+        _, text = self._call({"op": "stream_feed"}, data)
+        return text.decode()
+
+    def stream_finish(self) -> str:
+        """End the live stream; the rest of its text."""
+        _, text = self._call({"op": "stream_finish"})
         return text.decode()
 
     def close(self) -> None:
@@ -296,12 +322,21 @@ def worker_main(argv: list[str] | None = None) -> int:
                     engine = tcpp_engine.Engine(
                         request["path"], n_threads=request["n_threads"],
                         device_uuid=request.get("device_uuid"),
-                        vram_need=request.get("vram_need"))
+                        vram_need=request.get("vram_need"),
+                        backend=request.get("backend", "vulkan"))
                     engine.load()
                     send({"device": vulkan.describe(engine.device)})
                 elif op == "transcribe":
                     pcm = np.frombuffer(payload, dtype=np.float32)
                     send({}, engine.transcribe(pcm).encode())
+                elif op == "stream_feed":
+                    pcm = np.frombuffer(payload, dtype=np.float32)
+                    send({}, engine.stream_feed(pcm).encode())
+                elif op == "stream_finish":
+                    send({}, engine.stream_finish().encode())
+                elif op == "stream_reset":
+                    engine.stream_reset()
+                    send({})
                 else:
                     send({"error": f"unknown request {op!r}", "kind": "ValueError"})
             except Exception as exc:  # noqa: BLE001 — reported to the daemon

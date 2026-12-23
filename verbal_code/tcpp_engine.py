@@ -1,11 +1,12 @@
-"""transcribe.cpp on Vulkan (MCC-231): the only module that imports
+"""transcribe.cpp (MCC-231): the only module that imports
 ``transcribe_cpp``.
 
 :class:`Engine` loads one verified GGUF on an explicitly chosen Vulkan GPU,
 runs one warm-up transcription, and then transcribes mono 16 kHz float32
 PCM. Without an explicit device the library can quietly run on the CPU, so
 a machine with no Vulkan GPU raises :class:`NoVulkanDevice` instead, and a
-model that ends up anywhere but Vulkan is refused.
+model that ends up anywhere but Vulkan is refused. ``backend="cpu"`` runs
+the same file on the CPU, for the fallback (MCC-260).
 
 The library's own log lines go to the ``verbal_code.transcribe_cpp`` logger
 at DEBUG. They describe devices and buffers, never transcripts (the
@@ -79,6 +80,9 @@ SAMPLE_RATE = 16000
 #: The library copies the weights instead of mapping them when this is set.
 NO_MMAP_ENV = "TRANSCRIBE_NO_MMAP"
 _WARMUP_SECONDS = 1.0
+#: Live typing (MCC-256): left context, chunk and right context in ms, the
+#: setting the MCC-254 spike chose (docs/live-typing-spike.md).
+STREAM_LEFT_MS, STREAM_CHUNK_MS, STREAM_RIGHT_MS = 5600, 560, 560
 
 
 class NoVulkanDevice(RuntimeError):
@@ -106,7 +110,7 @@ def free_vram(device: Any) -> int | None:
 
 def check_vram(device: Any, need: int | None) -> None:
     """Raise NotEnoughVram when ``device`` has less than ``need`` bytes
-    free. An unknown figure lets the load go ahead, as for Whisper."""
+    free. An unknown figure lets the load go ahead."""
     if not need:
         return
     free = free_vram(device)
@@ -154,11 +158,14 @@ def list_devices() -> list[dict]:
 
 
 class Engine:
-    """One model on one Vulkan device, with one session."""
+    """One model on one Vulkan device, or on the CPU, with one session."""
 
     def __init__(self, path: str, n_threads: int = DEFAULT_THREADS,
-                 device_uuid: str | None = None, vram_need: int | None = None):
+                 device_uuid: str | None = None, vram_need: int | None = None,
+                 backend: str = "vulkan"):
         self.path = path
+        #: "vulkan", or "cpu" (device_uuid and vram_need don't apply).
+        self.backend = backend
         #: Free VRAM the device must have before the model loads (MCC-241).
         self.vram_need = vram_need
         self.n_threads = n_threads
@@ -166,6 +173,8 @@ class Engine:
         self.device_uuid = device_uuid
         self._model: Any = None
         self._session: Any = None
+        self._stream: Any = None
+        self._committed = ""  # what the open stream has returned so far
         #: The device the model runs on, once loaded.
         self.device: Any = None
 
@@ -174,9 +183,11 @@ class Engine:
         return self._session is not None
 
     def load(self) -> None:
-        """Load the model on the selected Vulkan device, then warm it up."""
-        device = select_device(self.device_uuid)
-        check_vram(device, self.vram_need)
+        """Load the model on the selected device, then warm it up."""
+        device = None
+        if self.backend == "vulkan":
+            device = select_device(self.device_uuid)
+            check_vram(device, self.vram_need)
         if os.environ.get(NO_MMAP_ENV, "") not in ("", "0"):
             _log.warning("%s is set: the model's weights are copied into RAM "
                          "instead of memory-mapped (about 730 MB more). Unset "
@@ -184,10 +195,10 @@ class Engine:
         # Memory-mapped (MCC-239): never no_mmap=True. The weights go to
         # VRAM through the shared page cache, so with the model on the GPU
         # the app holds ~140 MB, not the 730 MB file a second time.
-        model = tc.Model(self.path, backend="vulkan", device=device,
+        model = tc.Model(self.path, backend=self.backend, device=device,
                          no_mmap=False)
         try:
-            if model.device.kind != "vulkan":
+            if self.backend == "vulkan" and model.device.kind != "vulkan":
                 raise NoVulkanDevice(
                     f"the model loaded on {model.device.kind}, not Vulkan")
             session = model.session(n_threads=self.n_threads)
@@ -204,16 +215,63 @@ class Engine:
         """One throwaway transcription: compiles the Vulkan pipelines and
         sizes the compute buffers, so the first dictation doesn't pay for
         it (about 50 ms in the spike)."""
-        self._session.run(np.zeros(int(SAMPLE_RATE * _WARMUP_SECONDS),
-                                   dtype=np.float32))
+        silence = np.zeros(int(SAMPLE_RATE * _WARMUP_SECONDS), dtype=np.float32)
+        self._session.run(silence)
+        capabilities = getattr(self._model, "capabilities", None)
+        if (self.backend == "vulkan"  # live typing is GPU only
+                and getattr(capabilities, "supports_streaming", False)):
+            self.stream_feed(np.concatenate([silence, silence]))
+            self.stream_finish()
 
     def transcribe(self, pcm: np.ndarray) -> str:
         """Text for mono 16 kHz float32 ``pcm``."""
         result = self._session.run(np.ascontiguousarray(pcm, dtype=np.float32))
         return result.text.strip()
 
+    # ── Live typing (MCC-256) ──
+
+    def stream_reset(self) -> None:
+        """Drop an open stream and its audio."""
+        stream, self._stream = self._stream, None
+        self._committed = ""
+        if stream is not None:
+            stream.reset()
+
+    def stream_feed(self, pcm: np.ndarray) -> str:
+        """Add audio to the stream, opening one if needed. Returns the text
+        committed since the last call: never revised, but it can end inside
+        a word."""
+        if self._stream is None:
+            self._committed = ""
+            self._stream = self._session.stream(
+                family=tc.ParakeetBufferedStreamOptions(
+                    left_ms=STREAM_LEFT_MS, chunk_ms=STREAM_CHUNK_MS,
+                    right_ms=STREAM_RIGHT_MS))
+        self._stream.feed(np.ascontiguousarray(pcm, dtype=np.float32))
+        return self._new_text(self._stream.text().committed)
+
+    def stream_finish(self) -> str:
+        """End the stream. Returns the rest of its text."""
+        if self._stream is None:
+            return ""
+        try:
+            self._stream.finalize()
+            text = self._stream.text()
+            return self._new_text(text.committed or text.full)
+        finally:
+            self.stream_reset()
+
+    def _new_text(self, committed: str) -> str:
+        if not committed.startswith(self._committed):
+            raise RuntimeError("the engine revised committed text")
+        new = committed[len(self._committed):]
+        self._committed = committed
+        return new
+
     def close(self) -> None:
         """Free the session and the model (VRAM and the mapped file)."""
+        with contextlib.suppress(Exception):
+            self.stream_reset()
         session, model = self._session, self._model
         self._session = self._model = self.device = None
         if session is not None:
