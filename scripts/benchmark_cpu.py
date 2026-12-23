@@ -33,9 +33,8 @@ configured microphone; ``--set-dir DIR`` scores engines on those recordings,
 on raw engine output and after Verbal Code's own text processing.
 
 Batch engines (parakeet, whisper) are timed on ``transcribe_batch``
-— the work done after hotkey release.  Live engines (sherpa,
-transcribe_cpp typing live) are fed
-the clip in capture-sized chunks like a real dictation; ``latency`` is then
+— the work done after hotkey release.  transcribe_cpp typing live is
+fed the clip in capture-sized chunks like a real dictation; ``latency`` is then
 the ``stream_finalize`` flush at release and ``RTF`` covers all streaming
 compute.
 
@@ -494,15 +493,7 @@ def _stream_once(transcriber, clip: Clip) -> str:
         chunk = clip.audio[start : start + CHUNK_SAMPLES]
         parts.extend(transcriber.transcribe_stream(chunk))
     parts.append(transcriber.stream_finalize())
-    return _join_stream(transcriber, parts)
-
-
-def _join_stream(transcriber, parts: list[str]) -> str:
-    """Whole utterances get a space between them; fragments (transcribe_cpp,
-    MCC-256) bring their own."""
-    if getattr(transcriber, "stream_yields_fragments", False):
-        return "".join(parts).strip()
-    return " ".join(p for p in parts if p)
+    return "".join(parts).strip()
 
 
 def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = None,
@@ -531,7 +522,7 @@ def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = No
         finalize_times.append(t2 - t1)
         cpus.append(cpu_s)
         gpus.append(gpu_ms)
-        text = _join_stream(transcriber, parts)
+        text = "".join(parts).strip()
     finalize = statistics.median(finalize_times[1:])
     rtf = statistics.median(compute_times[1:]) / clip.seconds
     return finalize * 1000, rtf, text, _median(cpus[1:]), _median(gpus[1:])

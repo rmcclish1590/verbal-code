@@ -26,7 +26,7 @@ class TestLoadConfig:
         cfg1 = tmp_path / "first.yaml"
         cfg1.write_text("stt:\n  engine: whisper\n")
         cfg2 = tmp_path / "second.yaml"
-        cfg2.write_text("stt:\n  engine: sherpa\n")
+        cfg2.write_text("stt:\n  engine: parakeet\n")
         config = load_config(str(cfg1))
         assert config["stt"]["engine"] == "whisper"
 
@@ -57,7 +57,7 @@ class TestValidateConfig:
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
         assert "stt.engine" in caplog.text
-        assert "'whisper', 'parakeet', 'sherpa', 'transcribe_cpp'" in caplog.text
+        assert "'whisper', 'parakeet', 'transcribe_cpp'" in caplog.text
         assert "wisper" in caplog.text
 
     def test_whisper_rejects_non_16k_sample_rate(self):
@@ -69,7 +69,7 @@ class TestValidateConfig:
         with pytest.raises(SystemExit):
             validate_config(config)
 
-    @pytest.mark.parametrize("engine", ["parakeet", "sherpa"])
+    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
     def test_new_engines_are_accepted(self, engine):
         validate_config({"hotkey": {}, "stt": {"engine": engine}, "audio": {}})
 
@@ -79,15 +79,15 @@ class TestValidateConfig:
         real_import = importlib.import_module
 
         def fake_import(name, *args, **kwargs):
-            if name == "sherpa_onnx":
+            if name == "onnx_asr":
                 raise ImportError(name)
             return real_import(name, *args, **kwargs)
 
         monkeypatch.setattr(importlib, "import_module", fake_import)
-        config = {"hotkey": {}, "stt": {"engine": "sherpa"}, "audio": {}}
+        config = {"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}}
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
-        assert "pip install sherpa-onnx" in caplog.text
+        assert "pip install onnx-asr" in caplog.text
 
     def test_parakeet_accepts_resampled_capture_rates(self):
         config = {
@@ -328,14 +328,13 @@ class TestTemplatePresets:
         assert config["stt"]["streaming_enabled"] is False
         assert "cpu_threads" not in config["stt"]  # unset = physical cores
 
-    def test_live_streaming_preset_validates(self):
+    def test_live_streaming_preset_validates(self, monkeypatch):
+        # The transcribe-cpp wheels aren't installed on CI.
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
         config = self._template()
-        config["stt"]["engine"] = "sherpa"
+        config["stt"]["engine"] = "transcribe_cpp"
         config["stt"]["streaming_enabled"] = True
         config["stt"]["cpu_threads"] = 6
-        config["stt"]["sherpa"]["model"] = (
-            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-        )
         validate_config(config)
 
 

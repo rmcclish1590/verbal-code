@@ -379,7 +379,7 @@ class TestSwitchFits:
 
         probes["engines"] = frozenset()
         assert switch_fits({}, "whisper", "large-v3-turbo")[0]
-        assert switch_fits({}, "sherpa", "x")[0]
+        assert switch_fits({}, "whisper", "x")[0]
         assert probes["detect_calls"] == 0
 
     def test_unknown_figures_count_as_fitting(self, probes, monkeypatch):

@@ -111,7 +111,7 @@ class TestGpuSuggestion:
     """An engine on the CPU beside a Vulkan GPU gets a switch suggestion
     (MCC-210, MCC-257)."""
 
-    @pytest.mark.parametrize("engine", ["parakeet", "sherpa", "whisper"])
+    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
     def test_an_engine_on_the_cpu_gets_the_command(self, engine):
         code, out = _run({"stt": {"engine": engine}}, vulkan_report=WITH_RX)
         assert code == 0

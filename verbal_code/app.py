@@ -45,14 +45,13 @@ _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 # Engines create_transcriber() can actually build; anything else would
 # silently fall through to the whisper branch there.
 _KNOWN_STT_ENGINES = (
-    "whisper", "parakeet", "sherpa", "transcribe_cpp",
+    "whisper", "parakeet", "transcribe_cpp",
 )
 
 # engine -> (importable module, pip package to suggest when it's missing)
 _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
     "whisper": ("faster_whisper", "faster-whisper"),
     "parakeet": ("onnx_asr", "onnx-asr[cpu,hub]"),
-    "sherpa": ("sherpa_onnx", "sherpa-onnx"),
     # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
     "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
 }
@@ -755,9 +754,9 @@ class VerbalCode:
         self._trim_silence_enabled: bool = vad_cfg.get("trim_silence", True)
         self._trim_threshold_db: float = vad_cfg.get("trim_threshold_db", -40.0)
 
-        # Live typing: transcribe_cpp types while the user speaks (MCC-256),
-        # sherpa after each pause. Off by default: batch
-        # transcription on hotkey release costs nothing while recording.
+        # Live typing: transcribe_cpp types while the user speaks (MCC-256).
+        # Off by default: batch transcription on hotkey release costs
+        # nothing while recording.
         self._streaming_enabled: bool = stt_cfg.get("streaming_enabled", False)
 
         self.capture = AudioCapture(
@@ -885,8 +884,7 @@ class VerbalCode:
         # Set by the streaming thread when the engine raised; reported by
         # _finish_live_dictation.
         self._stream_failure: Exception | None = None
-        # This dictation's text, for engines that stream fragments; None for
-        # those that stream whole utterances.
+        # The text of this dictation, when it is typed live.
         self._live_text: LiveText | None = None
         # Typing isn't possible until the release (this dictation).
         self._live_blocked = False
@@ -899,7 +897,7 @@ class VerbalCode:
         if self._streaming_enabled and not self._live_injection:
             logger.info(
                 "stt.streaming_enabled is on, but the configured engine can't "
-                "type while you speak (transcribe_cpp on a GPU and sherpa "
+                "type while you speak (transcribe_cpp on a GPU "
                 "can); text is typed in one batch on hotkey release."
             )
 
@@ -1309,10 +1307,7 @@ class VerbalCode:
         if self._live_injection:
             self._stream_failure = None
             self._live_blocked = False
-            self._live_text = (
-                self._new_live_text()
-                if getattr(self.transcriber, "stream_yields_fragments", False)
-                else None)
+            self._live_text = self._new_live_text()
             self._stream_stop.clear()
             self._stream_thread = threading.Thread(
                 target=self._streaming_loop, daemon=True
@@ -1378,8 +1373,6 @@ class VerbalCode:
                 logger.debug("[stream] %d chars", len(text))
             if self._live_text is not None:
                 self._type_live(self._live_text, text)
-            elif self._live_injection:
-                self._inject_stream_text(text)
 
     def _new_live_text(self) -> LiveText:
         """The text of one live dictation, put through the same passes as
@@ -1440,17 +1433,6 @@ class VerbalCode:
         after_typing = getattr(self.hotkey, "after_typing", None)
         if after_typing is not None:
             after_typing()
-
-    def _inject_stream_text(self, text: str) -> None:
-        """Inject one finalised stream utterance into the focused window."""
-        try:
-            text = self._postprocess(text)
-            self.injector.inject(text)
-        except Exception as exc:
-            logger.error("Live injection failed: %s", exc)
-            if _is_ydotoold_missing(exc):
-                self.tray.set_state(self._TrayState.ERROR)
-                self.tray.notify(f"{APP_NAME}: can't type", str(exc))
 
     def _on_dictation_stop(self, tail: bool = True) -> None:
         """End a dictation: keep recording for the release tail (unless
@@ -1532,17 +1514,14 @@ class VerbalCode:
             return
         try:
             tail = self.transcriber.stream_finalize()
-            if self._live_text is not None:
-                stopped.live = self._live_text
-                stopped.stream_lost = self.transcriber.stream_lost
-                if stopped.stream_lost:
-                    stopped.live.raw += tail
-                else:
-                    stopped.live_tail = stopped.live.finish(tail)
+            if self._live_text is None:
                 return
-            # Post-processed here too: the next press resets the text
-            # processor, whose capitalization carries across segments.
-            stopped.live_tail = self._postprocess(tail) if tail.strip() else ""
+            stopped.live = self._live_text
+            stopped.stream_lost = self.transcriber.stream_lost
+            if stopped.stream_lost:
+                stopped.live.raw += tail
+            else:
+                stopped.live_tail = stopped.live.finish(tail)
         except Exception as exc:  # noqa: BLE001 — reported by the caller
             stopped.finalize_failure = exc
 
@@ -1565,8 +1544,6 @@ class VerbalCode:
             return False
         if stopped.live is not None:
             return self._finish_live_text(stopped, stopped.live)
-        if stopped.live_tail:
-            return self._inject_text(stopped.live_tail)
         self.tray.set_state(self._TrayState.IDLE)
         return True
 
@@ -2153,7 +2130,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--migrate-engine",
         action="store_true",
-        help="Offer again to move from Whisper, Parakeet on the CPU or sherpa "
+        help="Offer again to move from Whisper or Parakeet on the CPU "
         "to Parakeet on the GPU, and exit",
     )
     parser.add_argument(

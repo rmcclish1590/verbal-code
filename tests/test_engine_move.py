@@ -102,7 +102,7 @@ def test_yes_changes_only_the_engine_and_keeps_every_comment(
     assert len(move.prompts) == 1
 
 
-@pytest.mark.parametrize("engine", ["whisper", "parakeet", "sherpa"])
+@pytest.mark.parametrize("engine", ["whisper", "parakeet"])
 def test_offered_for_the_old_engines(move, engine):
     move.path.write_text(f"stt:\n  engine: {engine}\n")
     move.run("y")

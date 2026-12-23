@@ -22,13 +22,11 @@ from verbal_code.dictionary_corrector import DictionaryCorrector
 from verbal_code.injector import TextProcessor
 from verbal_code.transcriber import AVAILABLE_MODELS, create_transcriber
 
-ENGINES = ["parakeet", "sherpa", "whisper"]
-LIVE = {"sherpa"}
+ENGINES = ["parakeet", "whisper"]
 
 # The attribute(s) each engine's load_model fills and unload_model clears.
 _MODEL_ATTRS = {
     transcriber_module.ParakeetTranscriber: ("_model",),
-    transcriber_module.SherpaOnnxTranscriber: ("_recognizer", "_stream"),
     transcriber_module.WhisperTranscriber: ("_model", "_batched"),
 }
 
@@ -121,8 +119,7 @@ def _make_switch_app(tmp_path, engine="whisper", streaming=True):
 class TestHotSwapAcrossEngines:
     def test_cycle_through_every_engine(self, tmp_path, events):
         app = _make_switch_app(tmp_path)  # starts on whisper
-        # Visits every engine and crosses batch->live and live->batch.
-        for engine in ["parakeet", "sherpa", "whisper"]:
+        for engine in ["parakeet", "whisper"]:
             previous = app.transcriber
             model = AVAILABLE_MODELS[engine][-1]
             events.clear()
@@ -141,7 +138,7 @@ class TestHotSwapAcrossEngines:
             assert not any(
                 getattr(previous, attr) for attr in _MODEL_ATTRS[type(previous)]
             )
-            assert app._live_injection is (engine in LIVE)
+            assert app._live_injection is False  # neither types live
 
     def test_failed_load_unloads_partial_model_and_keeps_old(
         self, tmp_path, events, monkeypatch
@@ -177,18 +174,18 @@ class TestHotSwapAcrossEngines:
         app = _make_switch_app(tmp_path)
         old = app.transcriber
         events.clear()
-        real_load = transcriber_module.SherpaOnnxTranscriber.load_model
+        real_load = transcriber_module.ParakeetTranscriber.load_model
 
         def load_during_dictation(self):
             setattr(app, busy, True)
             real_load(self)
 
         monkeypatch.setattr(
-            transcriber_module.SherpaOnnxTranscriber,
+            transcriber_module.ParakeetTranscriber,
             "load_model",
             load_during_dictation,
         )
-        app._switch_model("sherpa", AVAILABLE_MODELS["sherpa"][0])
+        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][0])
 
         assert app.transcriber is old and _is_loaded(old)
         new = events[0][1]
@@ -262,6 +259,8 @@ class _ChunkedCapture:
 
 
 class _SpyTranscriber:
+    stream_lost = False
+
     def __init__(self, supports_live_streaming):
         self.supports_live_streaming = supports_live_streaming
         self.stream_chunks = 0
@@ -294,11 +293,11 @@ class _FakeInjector:
 
 
 def _make_dictation_app(engine, audio):
-    real_flag = type(create_transcriber({"stt": {"engine": engine}}))
+    real = create_transcriber({"stt": {"engine": engine, "streaming_enabled": True}})
     app = object.__new__(VerbalCode)
     app.config = {"audio": {"sample_rate": 16000}}
     app.capture = _ChunkedCapture(audio)
-    app.transcriber = _SpyTranscriber(real_flag.supports_live_streaming)
+    app.transcriber = _SpyTranscriber(real.supports_live_streaming)
     app.injector = _FakeInjector()
     app.text_processor = TextProcessor()
     app.tray = _FakeTray()
@@ -338,21 +337,23 @@ def _make_dictation_app(engine, audio):
     app._hotkey_mode = "hold"
     app._dictionary_enabled = False
     app.address_normalizer = AddressNormalizer()
-    app.dictionary_corrector = DictionaryCorrector(
-        DictionaryStore(os.path.join(tempfile.mkdtemp(), "dictionary.json"))
-    )
+    app.dictionary_store = DictionaryStore(
+        os.path.join(tempfile.mkdtemp(), "dictionary.json"))
+    app.dictionary_corrector = DictionaryCorrector(app.dictionary_store)
+    app.hotkey = object()  # can't tell typed keys apart: types on release
     return app
 
 
-@pytest.mark.parametrize("engine", ENGINES)
-def test_dictation_follows_engine_streaming_contract(engine):
+@pytest.mark.parametrize("engine, live", [
+    *((engine, False) for engine in ENGINES), ("transcribe_cpp", True)])
+def test_dictation_follows_engine_streaming_contract(engine, live):
     audio = np.concatenate([_SILENCE, _speech(), _SILENCE])
     app = _make_dictation_app(engine, audio)
     spy = app.transcriber
 
     app._on_dictation_start()
     thread = app._stream_thread
-    if engine in LIVE:
+    if live:
         assert thread is not None and thread.is_alive()
     else:
         assert thread is None  # MCC-42: no streaming loop for batch engines
@@ -364,7 +365,7 @@ def test_dictation_follows_engine_streaming_contract(engine):
     assert app._processing is False and app._recording is False
     assert spy.resets == 1
 
-    if engine in LIVE:
+    if live:
         assert spy.stream_chunks == app.capture.chunk_count  # every chunk fed
         assert spy.finalize_calls == 1
         assert spy.batch_audio == []

@@ -36,7 +36,7 @@ CI runs the test suite on Ubuntu 26.04, which Mint 27 is built on.
 
 The last version for Mint 22 is commit `5938b90`.
 
-The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
+The installer handles everything: system packages, Python venv, the speech engines, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
 The installer's model menu defaults to **Parakeet TDT 0.6B v2 on the GPU**
 when it finds a usable Vulkan GPU (English; ~730 MB download, ~180 MB of RAM
@@ -87,7 +87,7 @@ yet (their defaults apply; your config is never rewritten for them).
 
 #### Moving to Parakeet on the GPU
 
-If your config selects Whisper, Parakeet on the CPU or sherpa and the machine
+If your config selects Whisper or Parakeet on the CPU and the machine
 has a usable Vulkan GPU, an update run in a terminal offers once to move you
 to Parakeet on the GPU (`stt.engine: transcribe_cpp`), with the measured
 difference. On a yes it downloads and checks the model (730 MB) first, then
@@ -155,7 +155,7 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 
 ```yaml
 stt:
-  engine: "parakeet"   # or "sherpa", "whisper", "transcribe_cpp"
+  engine: "parakeet"   # or "whisper", "transcribe_cpp"
   streaming_enabled: false  # type while you speak (see Live typing below)
   cpu_threads: 6       # optional; default = one per physical CPU core
   whisper:
@@ -171,9 +171,6 @@ stt:
     model: "nemo-parakeet-tdt-0.6b-v2"  # or "nemo-parakeet-tdt-0.6b-v3" (multilingual),
                                         # "nemo-parakeet-tdt_ctc-110m" (small, fast)
     quantization: "int8"     # "" = full-precision model
-  sherpa:
-    model: "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
-    # or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   transcribe_cpp:
     model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
     n_threads: 2             # CPU threads per transcription (1-64)
@@ -192,7 +189,6 @@ it transcribes the whole time you are recording.
   stream. The 731 MB file is downloaded once. It is under the
   [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
   not CC-BY-4.0.
-- **sherpa** types each utterance after a pause, on the CPU.
 - **parakeet** and **whisper** can't, so the setting has no
   effect there.
 
@@ -231,11 +227,6 @@ app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
   capitalisation. Batch on release; recordings over 25s are split at pauses.
   The installer downloads it from Hugging Face (~660 MB; the 110M model is
   ~140 MB).
-- **sherpa** — sherpa-onnx streaming transducers for live dictation with
-  `streaming_enabled: true`: punctuated, capitalised text appears after each
-  pause. Models are downloaded from the sherpa-onnx GitHub releases and
-  verified against a pinned SHA-256 before use. sherpa runs on the CPU only. When memory matters,
-  use the Kroko model: at ~180 MB of RAM in use it is the lightest engine.
 - **transcribe_cpp** — Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
   The same model as the parakeet engine, about four times faster and with a
@@ -284,36 +275,27 @@ stt:
   streaming_enabled: true
 ```
 
-```yaml
-# Live typing on the CPU: each utterance is typed as soon as you pause.
-stt:
-  engine: "sherpa"
-  streaming_enabled: true
-  sherpa:
-    model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-```
-
 transcribe_cpp uses the GPU through Vulkan, and Whisper can use an NVIDIA GPU.
-The parakeet and sherpa engines always run on the CPU and in
+The parakeet engine always runs on the CPU and in
 system RAM. The tray's Model menu marks every model
 "(GPU)" or "(CPU)" to match. If you have a Vulkan GPU but an engine running on
 the CPU, `verbal-code --doctor` ends with the command to switch, and the tray
 says so once (it never changes your config by itself). An existing install
 keeps its engine across `./update.sh`.
 
-`stt.cpu_threads` (1–256) sets the inference threads for parakeet, sherpa, and
+`stt.cpu_threads` (1–256) sets the inference threads for parakeet and
 whisper; leave it unset to use one thread per physical CPU core.
 
 **Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
 host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
 
-| Setting | Parakeet (CPU) | sherpa Kroko (CPU) | Default |
-|---|---|---|---|
-| Before MCC-211 | 1371 MB, 186/489 ms | 181 MB, 67/74 ms | — |
-| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | 179 MB | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
-| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | — | off: +15% latency |
-| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | — | off: only −9% |
-| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | 181 MB | not set: no benefit |
+| Setting | Parakeet (CPU) | Default |
+|---|---|---|
+| Before MCC-211 | 1371 MB, 186/489 ms | — |
+| glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
+| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | off: +15% latency |
+| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | off: only −9% |
+| `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | not set: no benefit |
 
 The pinned mmap threshold stops glibc from moving large buffers into the
 heap, where freed model memory gets stuck. Whisper on an NVIDIA GPU uses 2 CPU
@@ -325,7 +307,7 @@ imported only when that engine is selected.
 **Idle release.** `stt.release_after_idle_seconds` unloads the model after
 that many seconds without a dictation, for every engine. The default,
 `"auto"`, means 60 s for transcribe_cpp and never for the other engines
-(MCC-236), whose reload takes 1.5–2.1 s. A number, `null` or `0` in your
+(MCC-236), whose reload takes 1.5 s. A number, `null` or `0` in your
 config always wins, so an existing config that says `null` keeps the model
 loaded. The memory goes back to the system and, on the GPU, to other apps
 such as Ollama. The tray's status line then says "released (reloads when you
@@ -336,7 +318,6 @@ recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
 | Engine / model | In use | Released | Reload to first text |
 |---|---|---|---|
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
-| sherpa Kroko (CPU) | 181 MB RAM | 52 MB RAM | 2.1 s |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (Vulkan, MCC-236) | 51 + 126 MB RAM, 705 MiB VRAM (app + worker) | **50 MB RAM, 0 MiB VRAM** | 0.35 s (0.58 s cold) |
 
 The transcribe_cpp row was measured on the running app, tray included,
@@ -403,8 +384,8 @@ there instead; see [GPU acceleration](#gpu-acceleration).
 The transcribe_cpp engine runs Parakeet on any GPU with a Vulkan driver: AMD,
 NVIDIA or Intel. It is what `./install.sh` sets up and selects when it finds
 such a GPU. Whisper can use an NVIDIA GPU, and nothing else: on an AMD GPU it
-runs on the CPU (see [below](#whisper-on-the-gpu)). The parakeet (onnx),
-sherpa-onnx engines run on the CPU. Without a usable GPU
+runs on the CPU (see [below](#whisper-on-the-gpu)). The parakeet (onnx)
+engine runs on the CPU. Without a usable GPU
 everything works on the CPU.
 
 **Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
@@ -786,7 +767,7 @@ second press in toggle mode) to the text being on screen, as one line:
 The latency covers everything after release: the release tail
 (`audio.release_tail_ms`, 300 ms by default), silence trimming, transcription,
 dictionary, address and punctuation processing, and typing or pasting the text. With a
-live-streaming engine (transcribe_cpp or sherpa and `streaming_enabled: true`) most text
+live-streaming engine (transcribe_cpp and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
 inject logs no latency line. A dictation that had to reload a released model
@@ -922,8 +903,7 @@ verbal-code/
     ├── hotkeys.py       # Global hotkey listener (pynput)
     ├── injector.py      # Text injection (xdotool/clipboard/ydotool)
     ├── address_itn.py   # Spoken email/URL to written form (inverse text normalization)
-    ├── transcriber.py   # STT engines (faster-whisper, parakeet, sherpa-onnx)
-    ├── sherpa_models.py # sherpa-onnx model download + checksum verification
+    ├── transcriber.py   # STT engines (faster-whisper, parakeet, transcribe.cpp)
     └── tray.py          # System tray indicator (GTK3, Ayatana/AppIndicator)
 ```
 
@@ -967,7 +947,7 @@ model has loaded and warmed up; the peaks are sampled through load and every
 run. `--json` writes every raw number. `--soak N` runs N more dictations per model
 after the timed runs and prints idle PSS and VRAM before and after,
 flagging growth over 5%. Measured with `--soak 50`: Parakeet +0.1% (1389 → 1390
-MB), sherpa Kroko 0.0% (180 MB).
+MB).
 
 *CPU s* is the CPU time of every thread of the benchmark process during
 one timed dictation, from `/proc/<pid>/stat`. *GPU ms* is GPU busy time over
@@ -985,8 +965,7 @@ is given explicitly.
 60 s (by default) as a percentage of one core.
 
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
-engines latency is the transcription on release; for live engines (sherpa,
-or transcribe_cpp with live typing) it is the final flush on release, and RTF covers all streaming compute.
+engines latency is the transcription on release; with live typing it is the final flush on release, and RTF covers all streaming compute.
 Each model runs in its own process, so memory is per model and an engine that
 isn't installed or fails to load is listed as skipped. Models download on
 first use.
@@ -994,7 +973,7 @@ first use.
 **Baseline** (Mint 27, MCC-224). Measured on 2026-12-19 on a Ryzen 5 5600G
 with an RX 9060 XT 16 GB (Linux Mint 27, kernel 7.0), 3 timed runs per clip, each after the default 5 s idle gap
 (`--idle-gap 5`, MCC-225). The clips are the
-3.8 s JFK sample that ships with the sherpa Kroko model (`test_wavs/0.wav`)
+3.8 s JFK sample that shipped with the sherpa Kroko model (`test_wavs/0.wav`)
 and a 15.3 s espeak-ng dictation, made with:
 
 ```bash
@@ -1012,7 +991,6 @@ between dictations.
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | Parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
-| sherpa Kroko Zipformer (live; latency = final flush) | cpu | 9.1 | 79 / 78 | 1.61 / 5.30 | 0 / 0 | 191 | 163 | 190 | 0 | 0 | 0% / 41% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2`, model in a worker process (MCC-235; benchmark process + worker) | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
 
@@ -1046,8 +1024,6 @@ What it shows:
 - **Parakeet on Vulkan is the fastest and nearly the lightest:** about four
   times faster than the same model on the CPU, for a fifth of its RAM and a
   twentieth of its CPU time.
-- **sherpa is the lightest engine** at 185 MB, on CPU only. It is also the
-  least accurate on the synthetic voice (41.5% WER on the espeak-ng clip).
 
 ### Personal dictation set
 
@@ -1196,7 +1172,7 @@ On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, check t
 The evdev listener needs read access to `/dev/input`. Add your user to the `input` group (`sudo usermod -aG input $USER`), log out and back in. The log says which listener is in use at startup.
 
 **"Model not found" error:**
-The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet), or `~/.cache/verbal-code/sherpa-onnx/` (sherpa).
+The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet) or `~/.cache/verbal-code/gguf/` (transcribe_cpp).
 
 **High latency:**
 Switch to a smaller model (`tiny` or `base`). With a GPU, switch to Parakeet on Vulkan (`transcribe_cpp`; see [GPU acceleration](#gpu-acceleration)).
