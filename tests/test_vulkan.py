@@ -61,7 +61,7 @@ class TestDetect:
                                "--list-devices"]
         assert seen["timeout"] == vulkan.DETECT_TIMEOUT_S
         assert report.devices == [RX, CPU] and report.chosen == RX
-        assert vulkan.machine_field(report) == (
+        assert vulkan.machine_field(report, []) == (
             "vulkan_device=00000000-1200-0000-0000-000000000000")
 
     def test_never_raises(self):
@@ -78,7 +78,15 @@ class TestDetect:
                           "ImportError: x")):
             report = vulkan.detect(run=run)
             assert report.devices == [] and why in report.error
-            assert vulkan.machine_field(report) == "vulkan_device=none"
+            assert vulkan.machine_field(report, []) == "vulkan_device=unknown"
+
+
+    def test_none_only_when_there_is_no_gpu(self):
+        """The app then runs on the CPU for good, so doubt isn't "none"."""
+        nothing = VulkanReport([LLVMPIPE])
+        assert vulkan.machine_field(nothing, []) == "vulkan_device=none"
+        assert vulkan.machine_field(nothing, ["libvulkan1"]) == \
+            "vulkan_device=unknown"
 
 
 class TestPackagesAndMesa:

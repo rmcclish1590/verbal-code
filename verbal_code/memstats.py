@@ -349,15 +349,6 @@ def tree_gpu_engine_ns(pid: int | None = None,
     return total
 
 
-def mem_available(meminfo: str = f"{PROC_ROOT}/meminfo") -> int | None:
-    """``MemAvailable`` from /proc/meminfo in bytes: what the kernel says can
-    be allocated without swapping (MCC-209). None when unreadable."""
-    text = _read(meminfo)
-    if text is None:
-        return None
-    return _parse_size(_fields(text).get("MemAvailable", ""))
-
-
 def trim_heap() -> bool:
     """Return freed heap to the OS with glibc's ``malloc_trim(0)``. Python
     and the inference libraries free a model's memory into the allocator,

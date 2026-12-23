@@ -4,8 +4,8 @@
 ``pip install -e .`` doesn't install that extra: install.sh and update.sh
 call ``python -m verbal_code.tcpp_wheels ensure``, which installs exactly
 these two files with ``pip --require-hashes``, so a swapped or corrupted
-wheel is refused before anything is unpacked. A failure leaves the rest of
-the install working; the engine then reports itself as not installed.
+wheel is refused before anything is unpacked. A failure stops the install,
+and rolls an update back: there is no other engine (MCC-260).
 
 The native wheel carries ggml with its Vulkan backend (22.9 MB); the Python
 wheel is the ctypes binding. Pin values from the MCC-227 spike
@@ -96,9 +96,7 @@ def install(run=subprocess.run) -> tuple[bool, str]:
     else:
         lines = [ln for ln in output.strip().splitlines() if ln.strip()]
         why = lines[-1] if lines else f"pip exited {result.returncode}"
-    return False, (f"transcribe.cpp {VERSION} was not installed: {why}. The "
-                   "rest of Verbal Code is unaffected; the transcribe_cpp "
-                   "engine stays unavailable until ./update.sh succeeds.")
+    return False, (f"transcribe.cpp {VERSION} was not installed: {why}.")
 
 
 def ensure(run=subprocess.run) -> tuple[bool, str]:

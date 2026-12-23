@@ -103,21 +103,21 @@ deploy_package "$SCRIPT_DIR"
 ok "verbal-code package installed"
 
 # ── GPU ──
-# Parakeet on Vulkan (MCC-231): two wheels, hash-checked; never fatal.
+# transcribe.cpp (MCC-231): two wheels, hash-checked.
 ensure_transcribe_cpp
 # The Vulkan device it opens, recorded in the stamp (MCC-232).
 detect_vulkan_device
-if [ -n "$VULKAN_DEVICE" ]; then
+if [ "$VULKAN_DEVICE" = none ]; then
+    info "No Vulkan GPU found: Verbal Code runs on the CPU"
+elif [ -n "$VULKAN_DEVICE" ]; then
     ok "Vulkan GPU for Parakeet: $VULKAN_DEVICE"
 fi
 
 # ── Config file ──
-CONFIG_CREATED=false
 if [ ! -f "$CONFIG_DIR/config.yaml" ]; then
     info "Copying default config to $CONFIG_DIR/config.yaml"
     mkdir -p "$CONFIG_DIR"
     cp "$SCRIPT_DIR/config.yaml" "$CONFIG_DIR/config.yaml"
-    CONFIG_CREATED=true
     ok "Config file created"
 else
     ok "Config file already exists at $CONFIG_DIR/config.yaml"
@@ -125,92 +125,34 @@ fi
 
 # ── Speech model ──
 # Download the model now so the first dictation doesn't wait on it (MCC-130).
-# A fresh install defaults to Parakeet on the GPU when a usable Vulkan GPU
-# was found (option 7, MCC-252), else to Parakeet v2 on the CPU; on a
-# re-run, Enter keeps whatever the config already selects. A skipped or
-# failed download happens on the app's first start instead.
-CURRENT_MODEL=$("$PYTHON" -c 'import sys
+# A skipped or failed download happens on the app's first start instead.
+MODEL=$("$PYTHON" -c 'import sys
 from verbal_code.app import load_config
-from verbal_code.transcriber import current_selection
-print(*current_selection(load_config(sys.argv[1])))' "$CONFIG_DIR/config.yaml")
-# Parakeet on the GPU through Vulkan (MCC-231): offered when a Vulkan GPU
-# was found with the loader and Mesa's drivers in place (MCC-232). With
-# either package missing it is offered on the CPU fallback only (MCC-233):
-# the engine runs Parakeet on the CPU until the package is installed.
-HAVE_TCPP=false
-if [ -n "$VULKAN_MISSING" ]; then
-    HAVE_TCPP=cpu
-elif [ -n "$VULKAN_DEVICE" ]; then
-    HAVE_TCPP=true
-fi
-if [ "$HAVE_TCPP" = true ]; then
-    RECOMMENDED=7
-    PARAKEET_NOTE="~660 MB"
+from verbal_code.retired import replace_engine
+from verbal_code.transcriber import create_transcriber, current_selection
+config = load_config(sys.argv[1])
+replace_engine(config)
+if not create_transcriber(config).is_model_downloaded():
+    print(current_selection(config)[1])' "$CONFIG_DIR/config.yaml" 2>/dev/null) || MODEL=""
+if [ -z "$MODEL" ]; then
+    ok "Speech model already downloaded"
 else
-    RECOMMENDED=1
-    PARAKEET_NOTE="~660 MB, recommended"
+    echo ""
+    # `|| true`: without a terminal, EOF takes the default.
+    read -rp "Download the speech model $MODEL now (about 730 MB)? [Y/n]: " ANSWER || true
+    case "${ANSWER:-y}" in
+        [nN]*) info "Skipped: Verbal Code downloads the model when it first starts." ;;
+        *)
+            if "$PYTHON" -m verbal_code --config "$CONFIG_DIR/config.yaml" --download-model; then
+                ok "Speech model ready"
+            else
+                warn "The model download did not finish; Verbal Code retries it on first start."
+                warn "To retry now: verbal-code --download-model"
+            fi
+            ;;
+    esac
 fi
-MODEL_DEFAULT=$RECOMMENDED
-if [ "$CONFIG_CREATED" != true ]; then
-    MODEL_DEFAULT=5
-fi
-
-echo ""
-info "Choose the speech-to-text model to download now:"
-echo "  1) Parakeet TDT 0.6B v2  - English, most accurate on the CPU ($PARAKEET_NOTE)"
-echo "  2) Parakeet TDT 0.6B v3  - English + 24 European languages (~670 MB)"
-echo "  3) Parakeet TDT-CTC 110M - English, featherweight for slower CPUs (~140 MB)"
-echo "  5) Keep the current selection ($CURRENT_MODEL)"
-echo "  6) Skip the download (it happens on the app's first start)"
-# 4 was the other engines; the numbers keep their meaning for piped installs.
-if [ "$HAVE_TCPP" = true ]; then
-    echo "  7) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB, recommended; uses ~180 MB RAM, ~0.7 GB VRAM)"
-elif [ "$HAVE_TCPP" = cpu ]; then
-    echo "  7) Parakeet TDT 0.6B v2 on the GPU (Vulkan) - runs on the CPU until you install $VULKAN_MISSING (~730 MB)"
-fi
-echo ""
-# `|| true`: a piped install (e.g. `echo 1 | ./install.sh`) hits EOF here
-# and takes the default rather than aborting under `set -e`.
-read -rp "Enter choice [$MODEL_DEFAULT]: " MODEL_CHOICE || true
-MODEL_CHOICE="${MODEL_CHOICE:-$MODEL_DEFAULT}"
-
-MODEL_ARGS=()
-DOWNLOAD=true
-case "$MODEL_CHOICE" in
-    1) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt-0.6b-v2) ;;
-    2) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt-0.6b-v3) ;;
-    3) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt_ctc-110m) ;;
-    5) ;;
-    6)
-        DOWNLOAD=false
-        # Nothing was chosen before: the recommended model downloads later.
-        if [ "$CONFIG_CREATED" = true ] && [ "$RECOMMENDED" = 7 ]; then
-            MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
-        fi
-        ;;
-    7)
-        if [ "$HAVE_TCPP" != false ]; then
-            MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
-            info "To type while you speak, set stt.streaming_enabled: true in $CONFIG_DIR/config.yaml (uses Parakeet Unified, another 731 MB, under the NVIDIA Open Model License)"
-        else
-            warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
-        fi
-        ;;
-    *) warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)" ;;
-esac
-
-if [ "$DOWNLOAD" != true ] && [ ${#MODEL_ARGS[@]} -gt 0 ]; then
-    "$PYTHON" -m verbal_code "${MODEL_ARGS[@]}" \
-        || warn "Could not save the model choice; pick one in the tray's Model menu."
-fi
-if [ "$DOWNLOAD" = true ]; then
-    if "$PYTHON" -m verbal_code "${MODEL_ARGS[@]}" --download-model; then
-        ok "Speech model ready"
-    else
-        warn "The model download did not finish; Verbal Code retries it on first start."
-        warn "To retry now: verbal-code --download-model"
-    fi
-fi
+info "To type while you speak (needs a GPU), set stt.streaming_enabled: true in $CONFIG_DIR/config.yaml"
 
 # ── Launcher, desktop entry and icon ──
 info "Installing the launcher, desktop entry and icon..."
@@ -253,7 +195,6 @@ if [ "$DICT_STATE" = ok ]; then
 elif [ "$DICT_STATE" = invalid ]; then
     warn "Dictionary: $DICT_NOTE; not in use until fixed"
 fi
-info "Switch models any time from the tray's Model menu (new ones download on first use)."
 if is_wayland_session; then
     wayland_hints
 else

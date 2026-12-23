@@ -230,25 +230,20 @@ source_commit() {
 # repo= is the checkout it was installed from ($SCRIPT_DIR, MCC-220). Fields
 # an earlier version wrote and this one doesn't know are dropped.
 write_stamp() {  # version commit
-    local engine_move
-    engine_move=$(read_stamp engine_move)
     mkdir -p "$VC_DATA_DIR"
     {
         printf 'version=%s\ncommit=%s\ninstalled=%s\n' "$1" "$2" "$(date -Is)"
         if [ -n "${SCRIPT_DIR:-}" ]; then
             printf 'repo=%s\n' "$SCRIPT_DIR"
         fi
-        # The Vulkan device transcribe_cpp opens (MCC-232), by UUID.
+        # The Vulkan device the app opens (MCC-232), by UUID, or "none":
+        # this machine has no GPU, so it runs on the CPU (MCC-260).
         if [ -n "${VULKAN_DEVICE:-}" ]; then
             printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"
         fi
         # The Mesa version the shaders were last warmed with (MCC-238).
         if [ -n "${MESA_VERSION:-}" ]; then
             printf 'mesa_version=%s\n' "$MESA_VERSION"
-        fi
-        # The answer to the engine move offer (MCC-255), from the old stamp.
-        if [ -n "$engine_move" ]; then
-            printf 'engine_move=%s\n' "$engine_move"
         fi
     } > "$STAMP_FILE.new"
     mv -f "$STAMP_FILE.new" "$STAMP_FILE"
@@ -480,15 +475,14 @@ remove_rocm_files() {
 }
 
 # The transcribe.cpp wheels (MCC-231): installed by file name and SHA-256
-# (pip --require-hashes), never through pip install -e. Never fatal: a
-# failure leaves the rest of the install or update working, and only the
-# transcribe_cpp engine stays unavailable.
+# (pip --require-hashes), never through pip install -e. The app has no other
+# engine, so a failure stops the install, and rolls an update back.
 ensure_transcribe_cpp() {
     local message
     if message=$(cd / && "$PYTHON" -m verbal_code.tcpp_wheels ensure 2>&1); then
         ok "$message"
     else
-        warn "${message:-transcribe.cpp was not installed}"
+        fail "${message:-transcribe.cpp was not installed}"
     fi
 }
 
@@ -499,6 +493,7 @@ ensure_transcribe_cpp() {
 # update. Skipped with a note without a Vulkan GPU or the model; never fatal.
 warm_shaders() {
     local line
+    [ "$(read_stamp vulkan_device)" = none ] && return 0
     info "Warming the GPU's shaders for Parakeet on Vulkan..."
     line=$(cd / && timeout 180 "$PYTHON" -m verbal_code.shader_warmup --record 2>/dev/null) \
         || line="failed: the warm-up did not finish"
@@ -513,13 +508,13 @@ warm_shaders() {
 # The Vulkan device transcribe_cpp should open (MCC-232), chosen by
 # verbal_code.vulkan in a child process with a timeout: a discrete GPU
 # first, never the CPU or a software renderer. Sets VULKAN_DEVICE (a UUID,
-# or empty) and VULKAN_MISSING (the Debian packages it lacks, or empty).
+# "none" when there is no GPU, or empty when that can't be told) and VULKAN_MISSING (the Debian packages it lacks, or empty).
 # Needs the transcribe.cpp wheels, so it runs after ensure_transcribe_cpp.
 detect_vulkan_device() {
     local line
     line=$(cd / && "$PYTHON" -m verbal_code.vulkan 2>/dev/null) || line=""
     VULKAN_DEVICE=$(sed -n 's/.*vulkan_device=\([^ ]*\).*/\1/p' <<< "$line")
-    [ "$VULKAN_DEVICE" = none ] && VULKAN_DEVICE=""
+    [ "$VULKAN_DEVICE" = unknown ] && VULKAN_DEVICE=""
     VULKAN_MISSING=$(sed -n 's/.*missing=\([^ ]*\).*/\1/p' <<< "$line")
     [ "$VULKAN_MISSING" = none ] && VULKAN_MISSING=""
     VULKAN_MISSING=${VULKAN_MISSING//,/ }
@@ -534,24 +529,20 @@ detect_vulkan_device() {
 # engine then reports it missing instead of moving to another card.
 record_vulkan_device() {
     detect_vulkan_device
+    local recorded
+    recorded=$(read_stamp vulkan_device)
     [ -n "$VULKAN_DEVICE" ] && [ -f "$STAMP_FILE" ] || return 0
-    if [ "$(read_stamp vulkan_device)" != "$VULKAN_DEVICE" ]; then
+    [ "$VULKAN_DEVICE" = none ] && [ -n "$recorded" ] && return 0
+    if [ "$recorded" != "$VULKAN_DEVICE" ]; then
         { grep -v '^vulkan_device=' "$STAMP_FILE"
           printf 'vulkan_device=%s\n' "$VULKAN_DEVICE"; } > "$STAMP_FILE.new"
         mv -f "$STAMP_FILE.new" "$STAMP_FILE"
-        ok "Vulkan device recorded: $VULKAN_DEVICE"
+        if [ "$VULKAN_DEVICE" = none ]; then
+            info "No Vulkan GPU found: Verbal Code runs on the CPU"
+        else
+            ok "Vulkan device recorded: $VULKAN_DEVICE"
+        fi
     fi
-}
-
-# Offers an install on Parakeet on the CPU the move to
-# Parakeet on the GPU, once (MCC-255). Runs after the update is complete, so
-# neither a no, a failed download nor Ctrl-C can undo it: the trap keeps
-# this shell alive while the child gets the signal. Never fatal.
-offer_engine_move() {
-    trap ':' INT
-    (cd / && "$PYTHON" -m verbal_code.engine_move --update \
-        --config "$CONFIG_DIR/config.yaml") || true
-    trap 'exit 130' INT
 }
 
 # Fetches the model of the engine that replaces a retired one now, not at a
@@ -569,7 +560,8 @@ settle_retired_engine() {
 }
 
 # Lists the models no engine can use any more and deletes them on a yes
-# (MCC-260). The trap: see offer_engine_move.
+# (MCC-260). The update is complete by now: the trap keeps this shell alive
+# when Ctrl-C ends the question.
 offer_unused_models() {
     trap ':' INT
     (cd / && "$PYTHON" -m verbal_code.retired caches) || true

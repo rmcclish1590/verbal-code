@@ -36,24 +36,20 @@ CI runs the test suite on Ubuntu 26.04, which Mint 27 is built on.
 
 The last version for Mint 22 is commit `5938b90`.
 
-The installer handles everything: system packages, Python venv, the speech engines, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
+The installer handles everything: system packages, Python venv, the speech engine, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
-The installer's model menu defaults to **Parakeet TDT 0.6B v2 on the GPU**
-when it finds a usable Vulkan GPU (English; ~730 MB download, ~180 MB of RAM
-and ~0.7 GB of VRAM; see [GPU acceleration](#gpu-acceleration)), and to the
-same model on the CPU (~660 MB) otherwise. An install without a terminal
-takes the same defaults. The
-alternatives are Parakeet v3 (English + 24 European
-languages, ~670 MB), Parakeet TDT-CTC 110M (English, ~140 MB, for slower
-CPUs), any other installed engine's model, keeping the current selection, or
-skipping the download until the app's first start. The choice is saved to
-your config; a model already in the cache isn't downloaded again. On a re-run
-the default keeps your current model. The same steps are available as
+The speech model is **Parakeet TDT 0.6B v2** (English). The installer asks once
+whether to download it now (~730 MB); an install without a terminal downloads
+it. A model that is already there isn't downloaded again. It runs on the GPU
+when the machine has one with a Vulkan driver (~180 MB of RAM and ~0.7 GB of
+VRAM; see [GPU acceleration](#gpu-acceleration)), and on the CPU otherwise
+(~1.1 GB of RAM, about three to six times slower). Which one is recorded at
+install time, and `./update.sh` looks again. The same steps are available as
 commands:
 
 ```bash
 verbal-code --list-models                     # selectable models, "ENGINE MODEL" per line
-verbal-code --set-model parakeet nemo-parakeet-tdt_ctc-110m
+verbal-code --set-model transcribe_cpp parakeet-tdt-0.6b-v2
 verbal-code --download-model                  # fetch the configured model if missing
 ```
 
@@ -78,35 +74,35 @@ the app. The update builds the code and stops a running Verbal Code, then
 replaces only the application files: the venv's packages, the launcher,
 the desktop entry and the icon. Then it restarts the app. Your config,
 saved hotkeys and model, dictionary, logs and downloaded models are never
-touched, except for the engine move below if you accept it; the script checksums them before and after and confirms they're
+touched, with one exception below; the script checksums them before and after and confirms they're
 unchanged. If the build fails, nothing changes. If the deploy fails or is
 interrupted, the script restores the previous version from a temporary
 backup. The summary shows the old and new version and commit. It also
 lists any options in the repo's `config.yaml` that your config doesn't set
 yet (their defaults apply; your config is never rewritten for them).
 
-#### Moving to Parakeet on the GPU
+#### Engines that were removed
 
-If your config selects Parakeet on the CPU and the machine
-has a usable Vulkan GPU, an update run in a terminal offers once to move you
-to Parakeet on the GPU (`stt.engine: transcribe_cpp`), with the measured
-difference. On a yes it downloads and checks the model (730 MB) first, then
-changes the engine in your config. Every other setting and comment stays, and
-a comment above the changed line records the old engine, model and date. If
-the download fails, the config isn't changed.
+Earlier versions also had Whisper, Moonshine, Vosk, sherpa-onnx and Parakeet
+on onnxruntime, which was the CPU engine and offered a multilingual model.
+Parakeet on transcribe.cpp replaced them all (MCC-260). It understands English
+only.
 
-Your answer is remembered. To be asked again, run `verbal-code
---migrate-engine`. To go back, choose the old model in the tray's Model menu.
-Without a terminal, the update only prints that the move is available. With
-live typing on (`stt.streaming_enabled: true`) it stays on, and the model that
-types live is downloaded instead (see [Live typing](#live-typing)).
+A config that selects one of them is changed to `transcribe_cpp` once, and a
+notification says so. Only the engine, and the sample rate if Parakeet can't
+use it, change. The update removes the engine's Python packages and downloads
+the new model. In a terminal it then offers to delete the old engine's models,
+with their size.
+
+To keep an old engine, stay on the last version that has it:
+`git checkout 3a04346 && ./install.sh`.
 
 ### After upgrading Linux Mint
 
 A major upgrade (such as Mint 22 → 27) replaces the system Python, and the app
 stops with "Verbal Code can't start: it was installed for Python …". Run
 `./update.sh` in the checkout you installed from. It rebuilds the app for the
-new Python and keeps your config, dictionary, optional engines and downloaded
+new Python and keeps your config, dictionary and downloaded
 models.
 
 To uninstall:
@@ -155,17 +151,13 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 
 ```yaml
 stt:
-  engine: "parakeet"   # or "transcribe_cpp"
+  engine: "transcribe_cpp"  # the only engine
   streaming_enabled: false  # type while you speak (see Live typing below)
   cpu_threads: 6       # optional; default = one per physical CPU core
-  parakeet:
-    model: "nemo-parakeet-tdt-0.6b-v2"  # or "nemo-parakeet-tdt-0.6b-v3" (multilingual),
-                                        # "nemo-parakeet-tdt_ctc-110m" (small, fast)
-    quantization: "int8"     # "" = full-precision model
   transcribe_cpp:
-    model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
-    n_threads: 2             # CPU threads per transcription (1-64)
-    device: "auto"           # auto|cpu: cpu = the same model on the CPU
+    model: "parakeet-tdt-0.6b-v2"
+    n_threads: 2             # CPU threads per transcription on the GPU (1-64)
+    device: "auto"           # auto|cpu: auto = the GPU if there is one
     gpu_required: false      # true = an error instead of the CPU fallback
 ```
 
@@ -174,15 +166,15 @@ stt:
 `streaming_enabled: true` types while you speak. It is off by default, because
 it transcribes the whole time you are recording.
 
-- **transcribe_cpp** (recommended) types on the GPU, word by word, without
-  waiting for a pause. It loads another model for this, Parakeet Unified EN
-  0.6B, whatever `transcribe_cpp.model` says: the default Parakeet can't
-  stream. The 731 MB file is downloaded once. It is under the
-  [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
-  not CC-BY-4.0.
-- **parakeet** can't, so the setting has no effect there.
+It needs a Vulkan GPU, and types word by word without waiting for a pause.
+Without a GPU the setting has no effect: text arrives on release. It loads
+another model, Parakeet Unified EN 0.6B, whatever `transcribe_cpp.model` says,
+because the default Parakeet can't stream. The 731 MB file is downloaded once.
+It is under the
+[NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
+not CC-BY-4.0.
 
-With transcribe_cpp the finished text is the same as if the dictation had been
+The finished text is the same as if the dictation had been
 processed in one piece: commands, dictionary terms and addresses work, also
 when the engine hears them in parts. Text that is typed is never changed, so
 the last word or two wait until the next words show that they won't change.
@@ -209,61 +201,30 @@ transcribed on the CPU after you release the hotkey.
 app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
 "toggle"` to see text while you speak; in hold mode it is typed on release.
 
-**Engines:**
+**The engine** is Parakeet TDT 0.6B v2 (Q8_0 GGUF), run by
+[transcribe.cpp](https://pypi.org/project/transcribe-cpp/): on the GPU through
+Vulkan, or on the CPU. It writes punctuation and capitals. Text arrives in one
+batch on release, or while you speak with [live typing](#live-typing).
+Its two wheels are installed by pinned SHA-256. The model file is downloaded
+into `~/.cache/verbal-code/gguf/` and checked (size and SHA-256) before its
+first load.
 
-- **parakeet** (default without a Vulkan GPU) — NVIDIA Parakeet TDT (INT8, onnxruntime): with
-  punctuation and capitalisation. Batch on release; recordings over 25s are split at pauses.
-  The installer downloads it from Hugging Face (~660 MB; the 110M model is
-  ~140 MB).
-- **transcribe_cpp** — Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
-  Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
-  The same model as the parakeet engine, about four times faster and with a
-  seventh of the RAM (see [GPU acceleration](#gpu-acceleration)). Batch on
-  release, or [live typing](#live-typing). Needs a Vulkan GPU driver (Mesa's RADV on AMD). When the GPU
-  can't be used (no device, a failed load, a failure in the middle of a
-  dictation), it runs the same model file on the CPU (165 / 617 ms for a
-  3.8 / 15 s dictation, 1.1 GB of RAM, the same accuracy), retries the dictation there so no text is lost, shows
-  one notification with the reason, and tries the GPU again after later
-  dictations. The tray then says "on CPU". `gpu_required: true` turns the
-  fallback into an error instead. With a Vulkan GPU it is the default
-  and installs its two wheels by pinned SHA-256; the 730 MB model file is
-  downloaded into `~/.cache/verbal-code/gguf/` and checked (size and
-  SHA-256) before its first load.
+| | Latency, 3.8 s / 15 s dictation | RAM | VRAM |
+|---|---|---|---|
+| On the GPU (RX 9060 XT) | 52 / 110 ms | ~180 MB | ~0.7 GB |
+| On the CPU (Ryzen 5 5600G) | 165 / 617 ms | ~1.1 GB | – |
 
-**Recommended presets.** The installer picks the first one when it finds a
-usable Vulkan GPU, and the second one otherwise.
+Both have the same accuracy.
 
-```yaml
-# GPU: ~180 MB of RAM and ~0.7 GB of VRAM, released when idle.
-stt:
-  engine: "transcribe_cpp"
-  transcribe_cpp:
-    model: "parakeet-tdt-0.6b-v2"
-```
-
-```yaml
-# Push-to-talk on the CPU: text arrives in one batch on hotkey release.
-stt:
-  engine: "parakeet"
-  streaming_enabled: false
-  parakeet:
-    model: "nemo-parakeet-tdt-0.6b-v2"
-```
-
-```yaml
-# Live typing on the GPU: words appear while you speak.
-stt:
-  engine: "transcribe_cpp"
-  streaming_enabled: true
-```
-
-transcribe_cpp uses the GPU through Vulkan.
-The parakeet engine always runs on the CPU and in
-system RAM. The tray's Model menu marks every model
-"(GPU)" or "(CPU)" to match. If you have a Vulkan GPU but an engine running on
-the CPU, `verbal-code --doctor` ends with the command to switch, and the tray
-says so once (it never changes your config by itself). An existing install
-keeps its engine across `./update.sh`.
+- **A machine without a Vulkan GPU** runs it on the CPU. The installer records
+  that there is none, so this isn't treated as a failure. After adding a GPU,
+  run `./update.sh`.
+- **A GPU that can't be used** (a failed load, or a failure in the middle of a
+  dictation) falls back to the CPU: it retries the dictation there so no text
+  is lost, shows one notification with the reason, and tries the GPU again
+  after later dictations. The tray then says "on CPU". `gpu_required: true`
+  turns the fallback into an error.
+- **`device: "cpu"`** never uses the GPU.
 
 `stt.cpu_threads` (1–256) sets the inference threads on
 the CPU; leave it unset to use one thread per physical CPU core.
@@ -271,26 +232,21 @@ the CPU; leave it unset to use one thread per physical CPU core.
 **Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
 host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
 
-| Setting | Parakeet (CPU) | Default |
+| Setting | Parakeet on onnxruntime (removed) | Default |
 |---|---|---|
 | Before MCC-211 | 1371 MB, 186/489 ms | — |
 | glibc mmap threshold pinned at 128 KiB | **946 MB**, 173/466 ms | **on** (exported `MALLOC_MMAP_THRESHOLD_` wins) |
-| `stt.onnx.cpu_mem_arena: false` | 959 MB, 207/520 ms | off: +15% latency |
-| `stt.onnx.mem_pattern: false` | 1234 MB, 178/463 ms | off: only −9% |
 | `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | not set: no benefit |
 
 The pinned mmap threshold stops glibc from moving large buffers into the
 heap, where freed model memory gets stuck.
 `verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX` and
-`MALLOC_MMAP_THRESHOLD_`. Each engine's library is
-imported only when that engine is selected.
+`MALLOC_MMAP_THRESHOLD_`.
 
 **Idle release.** `stt.release_after_idle_seconds` unloads the model after
-that many seconds without a dictation, for every engine. The default,
-`"auto"`, means 60 s for transcribe_cpp and never for the other engines
-(MCC-236), whose reload takes 1.5 s. A number, `null` or `0` in your
-config always wins, so an existing config that says `null` keeps the model
-loaded. The memory goes back to the system and, on the GPU, to other apps
+that many seconds without a dictation. The default, `"auto"`, means 60 s
+(MCC-236). A number, `null` or `0` in your config always wins, so an existing
+config that says `null` keeps the model loaded. The memory goes back to the system and, on the GPU, to other apps
 such as Ollama. The tray's status line then says "released (reloads when you
 dictate)". The next hotkey press starts the reload at once, while you speak,
 and no audio is lost: a live-streaming engine buffers it until the
@@ -298,7 +254,6 @@ recognizer is ready. Measured on a Ryzen 5 5600G with an RX 9060 XT:
 
 | Engine / model | In use | Released | Reload to first text |
 |---|---|---|---|
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` (CPU) | 1182 MB RAM | 82 MB RAM | 1.5 s |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (Vulkan, MCC-236) | 51 + 126 MB RAM, 705 MiB VRAM (app + worker) | **50 MB RAM, 0 MiB VRAM** | 0.35 s (0.58 s cold) |
 
 The transcribe_cpp row was measured on the running app, tray included,
@@ -336,7 +291,7 @@ from the end of speech to text against a warm run. For transcribe_cpp, 5
 runs each: 56 against 52 ms on the 3.8 s clip (+4 ms), and 129 against
 123 ms on a 21 s dictation (+6 ms). The budget is 300 ms. A dictation
 shorter than the reload waits for it and keeps all of its audio. A reload
-that fails falls back to Parakeet on the CPU, which transcribes that
+that fails falls back to the CPU, which transcribes that
 dictation.
 
 `600` (10 minutes) suits dictating in bursts. Every unload (idle release or
@@ -345,12 +300,10 @@ model switch) also hands freed heap back to the system with glibc's
 
 ## GPU acceleration
 
-The transcribe_cpp engine runs Parakeet on any GPU with a Vulkan driver: AMD,
-NVIDIA or Intel. It is what `./install.sh` sets up and selects when it finds
-such a GPU. The parakeet (onnx) engine runs on the CPU. Without a usable GPU
-everything works on the CPU.
+Parakeet runs on any GPU with a Vulkan driver: AMD, NVIDIA or Intel. Without a
+usable GPU it runs on the CPU.
 
-**Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
+**On Vulkan** (MCC-231). Measured
 with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
 5600G, RX 9060 XT, Mint 27) on 2026-12-20 (MCC-243), 3.8 s / 15.3 s clips
 ([Benchmarking](#benchmarking) explains the columns):
@@ -358,14 +311,14 @@ with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
-| parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
+| Parakeet on onnxruntime (removed) | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
 
 On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
 
 | Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
 | transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 7.0% | 3.2% | 14 of 50 |
-| parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 6.6% | 4.7% | 15 of 50 |
+| Parakeet on onnxruntime (removed) | cpu | 6.6% | 4.7% | 15 of 50 |
 
 Measured inside the running app, with the speech worker, idle release and
 reload while speaking, it types in 54 / 113 ms and holds 183 MiB of RAM
@@ -384,8 +337,8 @@ not found". `./update.sh` re-detects the device. `verbal-code --doctor`
 lists the Vulkan devices, the one in use (description, UUID, PCI address)
 and the Mesa version. The installer also checks for the Vulkan loader and
 Mesa's drivers (`libvulkan1`, `mesa-vulkan-drivers`): when one is missing it
-prints the `sudo apt install` command and offers the engine on the CPU
-fallback only, until the package is installed.
+prints the `sudo apt install` command, and the model runs on the CPU until
+the package is installed.
 
 Known driver bugs are worked around automatically (MCC-234). A table in
 `verbal_code/vulkan_workarounds.py` lists ggml settings by GPU (PCI IDs) and
@@ -404,7 +357,8 @@ installer never installs a GPU driver.
 the model files, your running app's memory (RSS, PSS and VRAM, the app and its
 speech worker apart). It ends with a verdict:
 `GPU OK`, `CPU (…)` with the reason, or `CPU (GPU problem: …, fix: …)`. It exits
-1 when the selected engine should use the GPU and can't. It prints "not
+1 when the app should use the GPU and can't. A machine without a GPU is fine
+on the CPU. It prints "not
 running" when the app isn't started and "unknown" for any figure it can't
 read. Watch `amdgpu_top` or `nvidia-smi` during a dictation to see the GPU
 work.
@@ -627,36 +581,23 @@ tray:
   notifications: true
 ```
 
-The tray menu shows the current status and active engine/model. The **Model**
-submenu switches between the models of every installed engine on the fly — the
-new model loads in the background and the choice is saved to the config file.
+The tray menu shows the current status and the active model. The **Model**
+submenu lists the models you can choose from, each with what it costs to run,
+for example `transcribe_cpp: parakeet-tdt-0.6b-v2 · ~160 MB RAM, ~1.1 GB VRAM
+(GPU)`. Today that is one model. A switch loads the new model in the background
+and saves the choice to the config file. It unloads the current model first, so
+two are never in memory, and loads it again if the new one fails or a dictation
+starts during the switch. That dictation waits and then finishes on the model
+it started with.
 
-A switch never holds two models when they wouldn't both fit (MCC-209). The
-app checks free VRAM (for a GPU model) and `MemAvailable` (for its RAM)
-first. If both fit, the new model loads beside the current one, which keeps
-working until the swap. If not, the current model is unloaded first, and
-it is reloaded if the new one fails to load or a dictation starts during
-the switch. That dictation waits and then finishes on the model it started
-with. Measured on an RX 9060 XT with only 2.2 GB of VRAM free, switching
-`large-v3-turbo` → `distil-large-v3.5` peaked at 2750 MiB of VRAM, one
-model's worth; with room for both it peaks at 4725 MiB.
-
-Each Model entry shows what that model costs to run, for example
-`parakeet: nemo-parakeet-tdt-0.6b-v2 · ~1.3 GB RAM (CPU)`. GPU models show
-RAM and VRAM.
-
-**transcribe_cpp** (MCC-241) needs ~160 MB of RAM and ~1.1 GB of free VRAM:
+**On the GPU** (MCC-241) it needs ~160 MB of RAM and ~1.1 GB of free VRAM:
 the 910 MiB it peaks at on a 30 s dictation (707 MiB in use, MCC-243) plus
 a 128 MiB margin, measured on an RX 9060 XT. Longer dictations are cut at
 quiet points into pieces of at most 30 s. It checks free VRAM on its card before it loads. With too
-little free, for example while Ollama holds a model, it uses Parakeet on
+little free, for example while Ollama holds a model, it uses
 the CPU, and the notification names how much was free and how much it
 needs. It tries the GPU again after each dictation until there is room,
-and when free VRAM can't be read the load goes ahead. A switch to or from
-it always unloads the current model first. Twenty switches between it and
-Parakeet on the CPU (`scripts/benchmark_cpu.py --wav clip.wav
---switch-soak 20`) moved host PSS from 138 to 140 MB (+1.6%), and VRAM went
-back to where it started.
+and when free VRAM can't be read the load goes ahead.
 
 ### Logging
 
@@ -775,8 +716,8 @@ full log, open the file itself or follow it with
 
 ### Using latency for tuning
 
-Use the latency lines to compare engines and settings on your real
-dictations. Switch engines from the tray's **Model** menu, dictate as you
+Use the latency lines to compare settings on your real
+dictations. Change one, dictate as you
 normally would for a while, then summarize the log:
 
 ```bash
@@ -830,7 +771,7 @@ verbal-code/
     ├── hotkeys.py       # Global hotkey listener (pynput)
     ├── injector.py      # Text injection (xdotool/clipboard/ydotool)
     ├── address_itn.py   # Spoken email/URL to written form (inverse text normalization)
-    ├── transcriber.py   # STT engines (parakeet, transcribe.cpp)
+    ├── transcriber.py   # The STT engine (transcribe.cpp) and model catalogue
     └── tray.py          # System tray indicator (GTK3, Ayatana/AppIndicator)
 ```
 
@@ -850,7 +791,7 @@ verbal-code --help               # Show all options
 
 ## Benchmarking engines
 
-`scripts/benchmark_cpu.py` compares every installed engine/model on your own
+`scripts/benchmark_cpu.py` measures the speech model on your own
 hardware: cold-load time, latency, real-time factor (RTF), CPU seconds and
 GPU busy time per dictation, memory (peak RSS, peak and idle host PSS, peak
 process VRAM), and, given a reference transcript, word error rate.
@@ -859,19 +800,19 @@ process VRAM), and, given a reference transcript, word error rate.
 VENV=~/.local/share/verbal-code/venv/bin
 $VENV/python scripts/benchmark_cpu.py --record                 # record a 5s + 15s clip
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --wav b.wav  # or use WAV files
-$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines parakeet
-$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines transcribe_cpp \
+$VENV/python scripts/benchmark_cpu.py --wav a.wav --device cpu
+$VENV/python scripts/benchmark_cpu.py --wav a.wav \
     --device vulkan,cpu --json results.json                   # on the GPU and the CPU
 ```
 
-`--device` takes `vulkan`, `cpu` or `vulkan,cpu`. The default runs transcribe_cpp
-on its GPU and parakeet on the CPU, the only place it runs. A GPU row whose
+`--device` takes `vulkan`, `cpu` or `vulkan,cpu`. The default is
+the GPU. A GPU row whose
 model fell back to the CPU is reported as skipped, never as a GPU result. Idle PSS is read after the
 model has loaded and warmed up; the peaks are sampled through load and every
 run. `--json` writes every raw number. `--soak N` runs N more dictations per model
 after the timed runs and prints idle PSS and VRAM before and after,
-flagging growth over 5%. Measured with `--soak 50`: Parakeet +0.1% (1389 → 1390
-MB).
+flagging growth over 5%. `--switch-soak N` switches between two
+models N times.
 
 *CPU s* is the CPU time of every thread of the benchmark process during
 one timed dictation, from `/proc/<pid>/stat`. *GPU ms* is GPU busy time over
@@ -914,7 +855,7 @@ between dictations.
 
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Parakeet `nemo-parakeet-tdt-0.6b-v2` | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
+| Parakeet on onnxruntime (removed) | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2`, model in a worker process (MCC-235; benchmark process + worker) | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
 
@@ -931,7 +872,7 @@ starts `python -m verbal_code.tcpp_worker` when the model loads and stops
 it when the model unloads, which hands back all of the worker's RAM and
 VRAM. An in-process unload left ~72 MB and 6 MiB behind. The app itself never loads
 the library, so a crash in it can't take the app down. A crashed worker
-counts as a GPU failure: the dictation is retried with Parakeet on the
+counts as a GPU failure: the dictation is retried on the
 CPU, and the GPU is tried again with a new worker after it. Audio and text
 pass over a pipe, never a file. The worker exits when the app does, even
 if the app is killed. On the 3.8 s clip it costs 0.5 ms (46.7 against
@@ -946,8 +887,9 @@ numbers are in [docs/phase-1-results.md](docs/phase-1-results.md).
 What it shows:
 
 - **Parakeet on Vulkan is the fastest and nearly the lightest:** about four
-  times faster than the same model on the CPU, for a fifth of its RAM and a
-  twentieth of its CPU time.
+  times faster than it was on onnxruntime, for a fifth of the RAM and a
+  twentieth of the CPU time.
+- **On the CPU** transcribe.cpp takes 165 / 617 ms and 1.1 GB (MCC-260).
 
 ### Personal dictation set
 
@@ -961,8 +903,7 @@ text Verbal Code should type (`expect`).
 
 ```bash
 $VENV/python scripts/benchmark_cpu.py --record-set     # record, or resume
-$VENV/python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
-    --engines parakeet --models nemo-parakeet-tdt-0.6b-v2    # score an engine on it
+$VENV/python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set
 ```
 
 `--record-set [DIR]` shows each prompt and records it from the microphone in
@@ -997,7 +938,8 @@ RX 9060 XT, Mint 27): one speaker, the 50 prompts, 5.8 minutes of audio.
 
 | Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
-| Parakeet TDT 0.6B v2 (`nemo-parakeet-tdt-0.6b-v2`) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
+| Parakeet TDT 0.6B v2, transcribe.cpp | Vulkan | 7.0% | 3.2% | 14 of 50 |
+| Parakeet TDT 0.6B v2, onnxruntime (removed) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
 
 Typed WER is what reaches the window. Whisper `large-v3-turbo` typed 2.9% wrong
 on the same GPU, before it was removed (MCC-257, MCC-260). The two Vulkan engines measured on the same recordings are in
@@ -1014,7 +956,7 @@ word, and the last three.
 
 ```bash
 $VENV/python scripts/last_words.py build    # once: find the word boundaries
-$VENV/python scripts/last_words.py score    # transcribe_cpp, parakeet
+$VENV/python scripts/last_words.py score
 ```
 
 The method, the baseline and each fix's numbers are in
@@ -1092,10 +1034,10 @@ On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, check t
 The evdev listener needs read access to `/dev/input`. Add your user to the `input` group (`sudo usermod -aG input $USER`), log out and back in. The log says which listener is in use at startup.
 
 **"Model not found" error:**
-The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Parakeet) or `~/.cache/verbal-code/gguf/` (transcribe_cpp).
+The installer downloads the model; if that was skipped or failed, the first run downloads it (~730 MB). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models are kept in `~/.cache/verbal-code/gguf/`.
 
 **High latency:**
-Switch to a smaller model (`tiny` or `base`). With a GPU, switch to Parakeet on Vulkan (`transcribe_cpp`; see [GPU acceleration](#gpu-acceleration)).
+See whether the tray says "on GPU". If it says "on CPU" and the machine has a GPU, `verbal-code --doctor` says why (see [GPU acceleration](#gpu-acceleration)).
 
 **Permission denied on hotkeys:**
 pynput needs access to `/dev/input/` devices. Add your user to the `input` group: `sudo usermod -aG input $USER` then log out/in.
@@ -1104,7 +1046,7 @@ pynput needs access to `/dev/input/` devices. Add your user to the `input` group
 Run `verbal-code --list-devices` to see available inputs. Set `audio.device` in config to your mic's device index.
 
 **STT engine not installed:**
-If the app says an engine's package isn't installed, run the installer again (it upgrades the existing venv). All engines are always installed.
+If the app says the engine's package isn't installed, run `./update.sh`.
 
 **`Python.h: No such file or directory` / "Failed building wheel for evdev" during install:**
 `pynput` pulls in `evdev`, which compiles from source on Python versions without a prebuilt wheel and needs the Python development headers. Install them and re-run the installer: `sudo apt install python3-dev gcc` (`install.sh` does this automatically).

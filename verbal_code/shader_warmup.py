@@ -69,6 +69,8 @@ def warm(model_name: str = "parakeet-tdt-0.6b-v2", create=None,
     if not gguf_models.is_downloaded(model_name):
         return WarmResult("skipped", "the transcribe_cpp model isn't downloaded",
                           mesa=mesa_version)
+    if vulkan.no_gpu_recorded():
+        return WarmResult("skipped", "no Vulkan GPU", mesa=mesa_version)
     if create is None:
         if importlib.util.find_spec("transcribe_cpp") is None:
             return WarmResult("skipped", "transcribe.cpp isn't installed",

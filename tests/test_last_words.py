@@ -222,15 +222,15 @@ class TestCaptured:
 
 class TestReport:
     def test_markdown_rows(self):
-        r = lw.EngineRecall("parakeet", "m", "cpu",
+        r = lw.EngineRecall("transcribe_cpp", "m", "cpu",
                             rows=[lw.Recall("b", 0.0, clips=4, last=3, last3=2)])
         text = lw.format_markdown([r, lw.EngineRecall("transcribe_cpp", "m", "vulkan",
                                                       error="boom")])
-        assert "| parakeet (cpu) | (b) released 100 ms early | 0 s | 3/4 (75%) | " \
-               "2/4 (50%) |" in text
+        assert ("| transcribe_cpp (cpu) | (b) released 100 ms early | 0 s "
+                "| 3/4 (75%) | 2/4 (50%) |") in text
         assert "| transcribe_cpp (vulkan) | error: boom |" in text
 
     def test_engine_spec(self):
-        assert lw._engine_spec("parakeet") == lw.DEFAULT_ENGINES[1]
+        assert lw._engine_spec("transcribe_cpp") == lw.DEFAULT_ENGINES[0]
         assert lw._engine_spec("transcribe_cpp:m:cpu") == (
             "transcribe_cpp", "m", "cpu")

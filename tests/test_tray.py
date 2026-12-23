@@ -1,4 +1,4 @@
-"""Tray Model menu with every engine (MCC-16 regression, MCC-125).
+"""Tray Model menu (MCC-16 regression, MCC-125).
 
 GTK is replaced by minimal fakes so the menu-building and check-mark logic
 runs without a display.
@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from verbal_code.transcriber import AVAILABLE_MODELS, footprint_label
+from verbal_code.transcriber import footprint_label
 from verbal_code.tray import SystemTray
 
 
@@ -62,15 +62,17 @@ class _ImmediateGLib:
         func(*args)
 
 
-_MODEL_MENU = [(engine, models) for engine, models in AVAILABLE_MODELS.items()]
+TDT, UNIFIED = "parakeet-tdt-0.6b-v2", "parakeet-unified-en-0.6b"
+# More than the app offers today, so choosing between models is covered.
+_MODEL_MENU = [("transcribe_cpp", [TDT, UNIFIED])]
 
 
-def _tray(current, selected, gpu_engines=frozenset()):
+def _tray(current, selected, on_gpu=False):
     tray = SystemTray(
         on_model_selected=lambda engine, model: selected.append((engine, model)),
         model_menu=_MODEL_MENU,
         current_model=current,
-        gpu_engines=gpu_engines,
+        on_gpu=on_gpu,
     )
     tray._gtk = _FakeGtk
     tray._glib = _ImmediateGLib
@@ -83,78 +85,51 @@ def _labels(root):
 
 
 class TestModelMenu:
-    def test_lists_every_engine_model_with_one_check_mark(self):
-        tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
-        root = tray._build_model_submenu()
-
-        expected = [
-            (engine, model) for engine, models in _MODEL_MENU for model in models
-        ]
+    def test_lists_every_model_with_one_check_mark(self):
+        root = _tray(("transcribe_cpp", TDT), [])._build_model_submenu()
         assert root.label == "Model"
-        for (engine, model), label in zip(expected, _labels(root), strict=True):
-            size = footprint_label(engine, model, False)
-            assert label.strip().endswith(f"{engine}: {model} · {size} (CPU)")
-        checked = [label for label in _labels(root) if label.startswith("✓")]
-        assert checked == ["✓ parakeet: nemo-parakeet-tdt-0.6b-v2 · ~1.3 GB RAM (CPU)"]
+        size = footprint_label(TDT, False)
+        assert _labels(root) == [
+            f"✓ transcribe_cpp: {TDT} · {size} (CPU)",
+            f"   transcribe_cpp: {UNIFIED} · {size} (CPU)"]
+        assert size == "~1.3 GB RAM"
+
+    def test_on_the_gpu_it_says_so(self):
+        """MCC-210."""
+        root = _tray(("transcribe_cpp", TDT), [], on_gpu=True)._build_model_submenu()
+        assert _labels(root)[0] == (
+            f"✓ transcribe_cpp: {TDT} · ~160 MB RAM, ~1.1 GB VRAM (GPU)")
 
     def test_set_model_moves_the_check_mark(self):
-        tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
+        tray = _tray(("transcribe_cpp", TDT), [])
         root = tray._build_model_submenu()
-        model = AVAILABLE_MODELS["parakeet"][1]
-
-        tray.set_model("parakeet", model)
-
-        checked = [label for label in _labels(root) if label.startswith("✓")]
-        size = footprint_label("parakeet", model, False)
-        assert checked == [f"✓ parakeet: {model} · {size} (CPU)"]
+        tray.set_model("transcribe_cpp", UNIFIED)
+        assert [label[0] for label in _labels(root)] == [" ", "✓"]
 
     def test_clicks_dispatch_except_on_the_current_model(self):
         selected: list[tuple[str, str]] = []
-        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), selected)
+        tray = _tray(("transcribe_cpp", TDT), selected)
         tray._build_model_submenu()
-        items = tray._model_items
-
-        items[("parakeet", "nemo-parakeet-tdt_ctc-110m")].activate()  # already active
-        items[("transcribe_cpp", "parakeet-tdt-0.6b-v2")].activate()
-        items[("parakeet", "nemo-parakeet-tdt-0.6b-v3")].activate()
-
-        assert selected == [
-            ("transcribe_cpp", "parakeet-tdt-0.6b-v2"),
-            ("parakeet", "nemo-parakeet-tdt-0.6b-v3"),
-        ]
+        tray._model_items[("transcribe_cpp", TDT)].activate()  # already active
+        tray._model_items[("transcribe_cpp", UNIFIED)].activate()
+        assert selected == [("transcribe_cpp", UNIFIED)]
 
 
-class TestGpuLabel:
-    @staticmethod
-    def _model_labels(root):
-        return [label for label in _labels(root) if ": " in label]
+@pytest.mark.parametrize(("stt", "stamp", "driver", "gpu"), [
+    ({}, "vulkan_device=u-1", False, True),
+    ({}, "vulkan_device=none", True, False),
+    ({}, "", True, True),  # nothing recorded: any hardware driver counts
+    ({}, "", False, False),
+    ({"transcribe_cpp": {"device": "cpu"}}, "vulkan_device=u-1", True, False),
+])
+def test_the_apps_gpu_label(stt, stamp, driver, gpu, monkeypatch):
+    from verbal_code import vulkan
+    from verbal_code.app import _uses_gpu
 
-    def test_every_entry_says_gpu_or_cpu(self):
-        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), [],
-                     gpu_engines=frozenset({"transcribe_cpp"}))
-        labels = self._model_labels(tray._build_model_submenu())
-        assert labels
-        for label in labels:
-            engine = label.split(": ")[0].strip().lstrip("✓ ")
-            suffix = " (GPU)" if engine == "transcribe_cpp" else " (CPU)"
-            assert label.endswith(suffix), label
-
-    def test_everything_is_cpu_without_gpu(self):
-        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), [])
-        root = tray._build_model_submenu()
-        labels = self._model_labels(root)
-        assert not any("(GPU)" in label for label in labels)
-        assert all(label.endswith(" (CPU)") for label in labels)
-
-    def test_labels_follow_the_engine_set(self):
-        """A future GPU engine (MCC-213) is labelled from the set alone."""
-        tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [],
-                     gpu_engines=frozenset({"parakeet"}))
-        labels = self._model_labels(tray._build_model_submenu())
-        assert any(label.startswith("✓ parakeet") and label.endswith("(GPU)")
-                   for label in labels)
-        assert all(label.endswith("(CPU)") for label in labels
-                   if "transcribe_cpp:" in label)
+    with open(vulkan.STAMP_FILE, "w") as f:
+        f.write(stamp + "\n")
+    monkeypatch.setattr(vulkan, "driver_present", lambda: driver)
+    assert _uses_gpu({"stt": stt}) is gpu
 
 
 class TestDeviceIndicator:
@@ -166,7 +141,7 @@ class TestDeviceIndicator:
         assert _model_label("transcribe_cpp", "parakeet-tdt-0.6b-v2") == \
             "Engine: transcribe_cpp · parakeet-tdt-0.6b-v2"
         assert _model_label("transcribe_cpp", "x", "GPU").endswith("· on GPU")
-        assert _model_label("parakeet", "x", "CPU").endswith("· on CPU")
+        assert _model_label("transcribe_cpp", "x", "CPU").endswith("· on CPU")
         assert _model_label("transcribe_cpp", "x", "none").endswith("· not loaded")
 
     def test_set_device_updates_the_model_item(self):
@@ -177,8 +152,8 @@ class TestDeviceIndicator:
             "Engine: transcribe_cpp · parakeet-tdt-0.6b-v2 · on GPU")
         tray.set_device("CPU")
         assert tray._model_item.label.endswith("· on CPU")
-        tray.set_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")
-        assert tray._model_item.label.endswith("tdt-0.6b-v2 · on CPU")
+        tray.set_model("transcribe_cpp", UNIFIED)
+        assert tray._model_item.label.endswith("unified-en-0.6b · on CPU")
 
 
 class TestApplicationName:

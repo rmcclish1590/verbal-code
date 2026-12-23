@@ -399,7 +399,6 @@ class TestWheels:
         ok, message = tcpp_wheels.install(run)
         assert not ok
         assert "did not match its pinned SHA-256" in message
-        assert "rest of Verbal Code is unaffected" in message
 
     def test_ensure_skips_when_current(self, monkeypatch):
         monkeypatch.setattr(tcpp_wheels, "installed_versions",
@@ -441,13 +440,11 @@ class TestAppIntegration:
     def test_requires_16_khz(self):
         from verbal_code.app import _assert_sample_rate_supported
 
-        _assert_sample_rate_supported("transcribe_cpp",
-                                      {"audio": {"sample_rate": 16000}})
+        _assert_sample_rate_supported({"audio": {"sample_rate": 16000}})
         with pytest.raises(SystemExit):
-            _assert_sample_rate_supported("transcribe_cpp",
-                                          {"audio": {"sample_rate": 48000}})
+            _assert_sample_rate_supported({"audio": {"sample_rate": 48000}})
 
-    def test_in_the_model_menu(self):
+    def test_the_model_menu_offers_pinned_files(self):
         from verbal_code.transcriber import AVAILABLE_MODELS
 
         assert AVAILABLE_MODELS["transcribe_cpp"] == ["parakeet-tdt-0.6b-v2"]
@@ -672,19 +669,16 @@ class TestFootprintAndVram:
     def test_footprint_is_the_measured_one(self):
         from verbal_code.transcriber import model_footprint
 
-        host, vram = model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                                     on_gpu=True)
+        host, vram = model_footprint("parakeet-tdt-0.6b-v2", on_gpu=True)
         assert host == 150 * MIB and vram == (910 + 128) * MIB
-        # Off the GPU it's the onnx Parakeet fallback.
-        assert model_footprint("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                               on_gpu=False) == \
-            model_footprint("parakeet", "nemo-parakeet-tdt-0.6b-v2", on_gpu=False)
+        assert model_footprint("parakeet-tdt-0.6b-v2", on_gpu=False) == (
+            1250 * MIB, 0)
 
     def test_tray_label(self):
         from verbal_code.transcriber import footprint_label
 
-        assert footprint_label("transcribe_cpp", "parakeet-tdt-0.6b-v2",
-                               True) == "~160 MB RAM, ~1.1 GB VRAM"
+        assert footprint_label("parakeet-tdt-0.6b-v2", True) == (
+            "~160 MB RAM, ~1.1 GB VRAM")
 
     def test_too_little_free_vram_falls_back_naming_both_amounts(
             self, fake_tc, model_file, fake_cpu):

@@ -19,7 +19,12 @@ from verbal_code import (
     vulkan,
     vulkan_workarounds,
 )
-from verbal_code.transcriber import AVAILABLE_MODELS, current_selection
+from verbal_code.transcriber import (
+    DEFAULT_ENGINE,
+    current_selection,
+    selected_engine,
+    tcpp_device,
+)
 
 # Allocator variables (MCC-211), printed with what applies when unset.
 MEMORY_ENV_VARS = (
@@ -35,10 +40,22 @@ class Verdict:
     exit_code: int
 
 
-def vulkan_verdict(report: vulkan.VulkanReport, missing: list[str]) -> Verdict:
-    """The final line when Parakeet on Vulkan is the engine (MCC-252): its
-    GPU is the Vulkan device. The recorded device counts, as it does for the
-    engine."""
+def verdict(config: dict, report: vulkan.VulkanReport,
+            missing: list[str]) -> Verdict:
+    """The final line. The recorded device counts, as it does for the
+    engine; running on the CPU is a problem only when a GPU was wanted."""
+    engine = selected_engine(config)
+    if engine != DEFAULT_ENGINE:
+        return Verdict(False, f"not running (unknown stt.engine {engine!r}, "
+                       f"fix: set it to {DEFAULT_ENGINE})", 1)
+    section = (config.get("stt") or {}).get("transcribe_cpp") or {}
+    if section.get("device") == "cpu":
+        return Verdict(False, "CPU (stt.transcribe_cpp.device is cpu)", 0)
+    if tcpp_device(config) == "cpu":
+        if report.chosen is None:
+            return Verdict(False, "CPU (no Vulkan GPU on this machine)", 0)
+        return Verdict(False, "CPU (GPU problem: found since the install, "
+                       "fix: ./update.sh records it)", 1)
     recorded = vulkan.stamp_device()
     if missing:
         reason, fix = f"{' '.join(missing)} not installed", vulkan.install_hint(missing)
@@ -103,14 +120,8 @@ def run_doctor(
     print("\nSpeech engine", file=out)
     line("Selected", f"{engine} ({model})")
     missing = vulkan.missing_packages(vulkan_run)
-    if engine == "transcribe_cpp":
-        result = vulkan_verdict(vulkan_report, missing)
-    else:
-        result = Verdict(False, f"CPU (the {engine} engine runs on the CPU only)", 0)
+    result = verdict(config, vulkan_report, missing)
     print(f"\nVerdict: {result.text}", file=out)
-    suggestion = gpu_suggestion(engine, vulkan_report, result, missing)
-    if suggestion:
-        print(f"Suggestion: {suggestion}", file=out)
     return result.exit_code
 
 
@@ -172,20 +183,6 @@ def _print_gguf_models(line: Callable[[str, object], None], out: TextIO) -> None
         line(name, "verified (size and SHA-256)" if problem is None
              else f"FAILED its check: {problem}; it is removed and downloaded "
                   "again on the next load")
-
-
-def gpu_suggestion(engine: str, report: vulkan.VulkanReport, result: Verdict,
-                   missing: list[str]) -> str | None:
-    """With a Vulkan GPU and an engine running on the CPU, the switch to
-    suggest (MCC-210). Existing installs are never changed silently, so this
-    only says how; it never alters the exit code."""
-    if (engine == "transcribe_cpp" or result.gpu_ok or missing
-            or report.chosen is None):
-        return None
-    return (f"the {engine} engine runs on the CPU, but your GPU can run "
-            "Parakeet. To switch: verbal-code --set-model transcribe_cpp "
-            f"{AVAILABLE_MODELS['transcribe_cpp'][0]} --download-model (or pick "
-            "it in the tray's Model menu)")
 
 
 def _print_app_memory(

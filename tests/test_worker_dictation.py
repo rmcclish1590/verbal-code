@@ -38,7 +38,7 @@ from verbal_code.transcriber import TranscribeCppTranscriber, create_transcriber
 RATE = 16000
 SECRET = "zebra"  # in every transcript; never in a log line
 TCPP_MODEL = transcriber_module.AVAILABLE_MODELS["transcribe_cpp"][0]
-CPU_MODEL = transcriber_module.AVAILABLE_MODELS["parakeet"][0]
+OTHER_MODEL = "parakeet-unified-en-0.6b"
 
 FAKE_LIBRARY = '''
 import os, sys, time, types
@@ -240,34 +240,6 @@ class _FakeHotkey:
         pass
 
 
-class _CpuParakeet:
-    """The onnx Parakeet engine: the "parakeet" entry in the tray.
-    ``load_gate``, when set, holds load_model until the test opens it."""
-
-    supports_live_streaming = False
-    made: list[_CpuParakeet] = []
-    load_gate: threading.Event | None = None
-
-    def __init__(self, model_name=CPU_MODEL, **kwargs):
-        self.model_name = model_name
-        self.loaded = False
-        _CpuParakeet.made.append(self)
-
-    def load_model(self):
-        if _CpuParakeet.load_gate is not None:
-            _CpuParakeet.load_gate.wait(10)
-        self.loaded = True
-
-    def transcribe_batch(self, audio):
-        return f"cpu {SECRET} heard {len(audio)} samples"
-
-    def reset(self):
-        pass
-
-    def unload_model(self):
-        self.loaded = False
-
-
 # ── Fixtures and helpers ──
 
 
@@ -323,9 +295,6 @@ def rig(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(gguf_models, "ensure_downloaded", lambda name: __file__)
     monkeypatch.setattr(TranscribeCppTranscriber, "engine_factory",
                         staticmethod(lambda *a, **k: WorkerEngine(*a, env=env, **k)))
-    monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", _CpuParakeet)
-    monkeypatch.setattr(_CpuParakeet, "made", [])
-    monkeypatch.setattr(_CpuParakeet, "load_gate", None)
     caplog.set_level("DEBUG")
     rig = _Rig(ctl)
     try:
@@ -346,13 +315,12 @@ def rig(tmp_path, monkeypatch, caplog):
     assert not leaked
 
 
-def _make_app(rig, engine="transcribe_cpp", idle_seconds=0, **tcpp) -> VerbalCode:
+def _make_app(rig, idle_seconds=0, **tcpp) -> VerbalCode:
     """A bare VerbalCode with the attributes the dictation, idle-release
     and switch paths read (CLAUDE.md → Testing conventions)."""
     app = object.__new__(VerbalCode)
-    model = TCPP_MODEL if engine == "transcribe_cpp" else CPU_MODEL
     app.config = {"audio": {"sample_rate": RATE},
-                  "stt": {"engine": engine, "model": model,
+                  "stt": {"engine": "transcribe_cpp",
                           "release_after_idle_seconds": idle_seconds,
                           "transcribe_cpp": dict(tcpp)}}
     app._config_path = str(rig.ctl.parent / "config.yaml")
@@ -375,7 +343,6 @@ def _make_app(rig, engine="transcribe_cpp", idle_seconds=0, **tcpp) -> VerbalCod
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
-    app._switch_fits = lambda config, engine, model: (True, "")
     app._recording = False
     app._processing = False
     app._record_start = 0.0
@@ -617,7 +584,7 @@ def test_9_switch_requested_during_a_dictation_is_refused(rig):
     app = _make_app(rig)
     app.capture.next_audio = _speech(1.0)
     app._on_hotkey_pressed()
-    app._switch_model("parakeet", CPU_MODEL)
+    app._switch_model("transcribe_cpp", OTHER_MODEL)
     assert app.tray.notifications[-1] == ("Finish the current dictation before "
                                           "switching models")
     app._on_hotkey_released()
@@ -625,48 +592,28 @@ def test_9_switch_requested_during_a_dictation_is_refused(rig):
     assert app.config["stt"]["engine"] == "transcribe_cpp"
 
 
-def test_9b_dictation_while_switching_to_the_worker_engine(rig):
-    app = _make_app(rig, engine="parakeet")
-    old = app.transcriber
-    assert not _workers()
+def test_9b_dictation_while_switching_models(rig):
+    app = _make_app(rig)
+    old, first = app.transcriber, _workers()
     rig.set("load_delay", 1.0)
     switch = threading.Thread(target=app._switch_model,
-                              args=("transcribe_cpp", TCPP_MODEL))
+                              args=("transcribe_cpp", OTHER_MODEL))
     switch.start()
-    assert _wait_for(lambda: len(_workers()) == 1)  # the new worker is loading
+    # The old worker ended first (MCC-241); the new one is loading.
+    assert _wait_for(lambda: _workers() and _workers() != first)
+    assert len(_workers()) == 1
     _dictate(app, 1.0)  # waits for the switch, then runs on the old model
     switch.join(10)
-    _assert_settled(app, [_cpu_text(1.0)], workers=0)
-    assert app.transcriber is old and old.loaded
-    assert app.config["stt"]["engine"] == "parakeet"
-    assert "model switch cancelled" in app.tray.notifications[-1]
-    # The switch works once nothing is in the way, and back again.
-    rig.clear("load_delay")
-    app._switch_model("transcribe_cpp", TCPP_MODEL)
-    assert len(_workers()) == 1 and not old.loaded
-    _dictate(app, 1.0)
-    app._switch_model("parakeet", CPU_MODEL)
-    _assert_settled(app, [_cpu_text(1.0), _gpu_text(1.0)], workers=0)
-    assert app.config["stt"]["engine"] == "parakeet"
-
-
-def test_9c_dictation_while_switching_away_from_the_worker(rig):
-    app = _make_app(rig)
-    tcpp = app.transcriber
-    gate = threading.Event()
-    _CpuParakeet.load_gate = gate
-    switch = threading.Thread(target=app._switch_model,
-                              args=("parakeet", CPU_MODEL))
-    switch.start()
-    assert _wait_for(lambda: not _workers())  # unloaded first (MCC-241)
-    app.capture.next_audio = _speech(1.0)
-    app._on_hotkey_pressed()
-    threading.Timer(0.2, gate.set).start()
-    app._on_hotkey_released()  # waits for the switch to give the model back
-    switch.join(10)
     _assert_settled(app, [_gpu_text(1.0)], workers=1, device="vulkan")
-    assert app.transcriber is tcpp
-    assert app.config["stt"]["engine"] == "transcribe_cpp"
+    assert app.transcriber is old
+    assert "model switch cancelled" in app.tray.notifications[-1]
+    # The switch works once nothing is in the way.
+    rig.clear("load_delay")
+    app._switch_model("transcribe_cpp", OTHER_MODEL)
+    _dictate(app, 0.5)
+    _assert_settled(app, [_gpu_text(1.0), _gpu_text(0.5)], workers=1,
+                    device="vulkan")
+    assert app.transcriber.model_name == OTHER_MODEL
 
 
 def test_10_twenty_dictations_with_idle_releases_between(rig):

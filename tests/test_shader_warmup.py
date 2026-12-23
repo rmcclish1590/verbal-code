@@ -76,6 +76,12 @@ class TestWarm:
         result = shader_warmup.warm(create=_Transcriber, mesa=lambda: None)
         assert result.describe() == "skipped: the transcribe_cpp model isn't downloaded"
 
+    def test_a_recorded_none_never_starts_a_worker(self, downloaded, stamp):
+        stamp.write_text("vulkan_device=none\n")
+        result = shader_warmup.warm(create=lambda: pytest.fail("started"),
+                                    mesa=lambda: "1")
+        assert result.describe() == "skipped: no Vulkan GPU"
+
     def test_no_vulkan_gpu_is_skipped_other_failures_fail(self, downloaded):
         from verbal_code.transcriber import GpuRequiredError
 

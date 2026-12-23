@@ -45,9 +45,6 @@ Examples::
     python scripts/benchmark_cpu.py --wav five.wav --wav fifteen.wav \\
         --reference "first clip text" --reference "second clip text"
 
-    # Just two engines:
-    python scripts/benchmark_cpu.py --wav five.wav --engines parakeet,transcribe_cpp
-
     # Memory soak (MCC-209): 50 dictations on one model, PSS/VRAM before
     # and after:
     python scripts/benchmark_cpu.py --wav five.wav --engines transcribe_cpp \
@@ -55,8 +52,7 @@ Examples::
 
     # Record the personal dictation set, then score engines on it:
     python scripts/benchmark_cpu.py --record-set
-    python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
-        --engines parakeet,transcribe_cpp
+    python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set
 
     # Idle CPU use of the running app over 60 s, as % of one core:
     python scripts/benchmark_cpu.py --app-idle-cpu
@@ -94,7 +90,7 @@ CHUNK_SAMPLES = 1024  # AudioCapture's default chunk size
 RECORD_SECONDS = (5, 15)
 DEVICES = ("cpu", "vulkan")
 # The devices an engine runs on; the first is what no --device means.
-ENGINE_DEVICES = {"parakeet": ("cpu",), "transcribe_cpp": ("vulkan", "cpu")}
+ENGINE_DEVICES = {"transcribe_cpp": ("vulkan", "cpu")}
 SAMPLE_INTERVAL_S = 0.05  # memory sampler period
 SETTLE_S = 0.5  # pause before the idle-memory reading
 APP_IDLE_SECONDS = 60
@@ -524,7 +520,7 @@ def _time_live(transcriber, clip: Clip, runs: int, meter: UsageMeter | None = No
 
 
 def apply_overrides(config: dict, overrides: list[str]) -> dict:
-    """``--set stt.onnx.cpu_mem_arena=false``: dotted key = YAML value, the
+    """``--set stt.transcribe_cpp.n_threads=4``: dotted key = YAML value, the
     way an A/B tuning run sets one config option (MCC-211)."""
     import yaml
 
@@ -551,7 +547,7 @@ def benchmark_config(
     if cpu_threads:
         config["stt"]["cpu_threads"] = cpu_threads
     apply_selection(config, engine, model)
-    if engine == "transcribe_cpp" and device == "cpu":
+    if device == "cpu":
         config["stt"][engine]["device"] = "cpu"
     return apply_overrides(config, overrides or [])
 
@@ -845,7 +841,7 @@ def format_soak_table(results: list[ModelResult]) -> str:
 
 
 DEFAULT_SWITCH_PAIR = (("transcribe_cpp", "parakeet-tdt-0.6b-v2"),
-                       ("parakeet", "nemo-parakeet-tdt-0.6b-v2"))
+                       ("transcribe_cpp", "parakeet-unified-en-0.6b"))
 
 
 @dataclass
@@ -871,9 +867,8 @@ class SwitchSoakResult:
 
 def switch_soak(pair, n: int, clip: Clip, cpu_threads: int | None,
                 snapshot=None, create=None) -> SwitchSoakResult:
-    """Switch between the two models ``n`` times the way a tray switch to
-    or from transcribe_cpp does: unload the old model, load the new one,
-    then one dictation on it."""
+    """Switch between the two models ``n`` times the way the app does: unload
+    the old model, load the new one, then one dictation on it."""
     from verbal_code.memstats import trim_heap
 
     if create is None:
@@ -1308,8 +1303,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cpu-threads", type=int, help="override stt.cpu_threads")
     parser.add_argument(
         "--device", type=_devices,
-        help="vulkan, cpu or vulkan,cpu (default: transcribe_cpp on the GPU, "
-             "parakeet on the CPU)",
+        help="vulkan, cpu or vulkan,cpu (default: vulkan)",
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument(
@@ -1317,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
         help="also print the results as the README's markdown table")
     parser.add_argument(
         "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
-        help="config override for every row, e.g. stt.onnx.cpu_mem_arena=false "
+        help="config override for every row, e.g. stt.transcribe_cpp.n_threads=4 "
              "(repeatable)",
     )
     parser.add_argument(
@@ -1345,7 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--switch-soak", type=int, default=0, metavar="N",
-        help="switch N times between transcribe_cpp and Parakeet on the CPU "
+        help="switch N times between the batch and the live-typing model "
              "(unload, load, one dictation on the first clip) and check that "
              "PSS grows under 5%% and VRAM returns to its start, then exit",
     )

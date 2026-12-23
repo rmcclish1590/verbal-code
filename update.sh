@@ -275,15 +275,13 @@ install_app_files "$SCRIPT_DIR"
 # Kept through the stamp rewrite below; re-detected after the deploy.
 VULKAN_DEVICE=$(read_stamp vulkan_device)
 MESA_VERSION=$(read_stamp mesa_version)
+ensure_transcribe_cpp
 health_check || fail "The updated Verbal Code failed its health check: it must start, list its models, and have consistent dependencies (see above)."
 write_stamp "$NEW_VERSION" "$NEW_COMMIT"
 DEPLOYED=true
 rm -rf "$UPDATE_BACKUP_DIR"
 ok "Deployed"
 remove_rocm_files
-# After the deploy, not before (MCC-231): a refused transcribe.cpp download
-# leaves the updated app working without that engine.
-ensure_transcribe_cpp
 record_vulkan_device
 warm_shaders
 
@@ -308,9 +306,7 @@ else
     diff "$WORK_DIR/user-data.before" "$WORK_DIR/user-data.after" >&2 || true
 fi
 
-# The one change to the user's config an update can make, and only on a yes
-# (MCC-255). After the check above, which proves the update itself made none.
-offer_engine_move
+# After the check above, which proves the update changed no user data.
 settle_retired_engine
 offer_unused_models
 

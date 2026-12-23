@@ -6,7 +6,7 @@ system's GTK bindings), so ``pip check`` and pip's post-install resolver
 check also see every distro Python package. Those can have unmet
 requirements of their own: Linux Mint 27's icalendar wants tzdata, which
 Mint leaves out, and its google-api-core and proto-plus want
-protobuf<6/<7, while the venv holds the 7.37 onnxruntime brought
+protobuf<6/<7, while the venv can hold a newer one
 (MCC-221). They run on the system's Python and its own protobuf, so none
 of this breaks them. It isn't Verbal Code's to fix and must not fail an
 install or an update.

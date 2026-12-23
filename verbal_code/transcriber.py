@@ -6,60 +6,21 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from typing import Any, NamedTuple
+from typing import Any
 
 import numpy as np
 
 logger = logging.getLogger("verbal_code")
 
 _DEFAULT_SAMPLE_RATE = 16000
-# Parakeet's FastConformer attention is tuned for segments up to ~25-30s;
-# longer recordings are cut at quiet points into windows of at most this.
-_PARAKEET_CHUNK_SECONDS = 25
 # transcribe_cpp takes audio of any length, with peak VRAM growing with it
 # (RX 9060 XT: 846 MiB at 25 s, 905 at 30 s, 1160 at 45 s, 1961 at 300 s).
 # Cutting a 26-27 s utterance at 25 s lost words: typed WER on the personal
 # set rose from 3.2% to 3.7% (MCC-243). 30 s keeps every utterance in that
 # set whole and the peak under 1000 MiB.
 TCPP_CHUNK_SECONDS = 30
-_PARAKEET_MIN_SECONDS = 0.1
+_MIN_SECONDS = 0.1
 
-
-class ParakeetExport(NamedTuple):
-    """An onnx-asr-format Parakeet export, pinned to one Hugging Face commit."""
-
-    onnx_asr_model: str  # the name or type load_model() gets with the path
-    repo: str
-    revision: str
-
-
-# Every catalog Parakeet model loads from a pinned commit (MCC-222), never
-# from "main": a model download must not change what the app runs. The two
-# 0.6B repos were re-exported on 2026-12-12..17, and onnx-asr 0.12 and 0.13
-# both decode the new int8 files to empty or garbled text; these are the
-# last revisions before that (2026-02-17). Move a revision only after a
-# real transcription test (scripts/benchmark_cpu.py with a reference text).
-# onnx-asr has no name for the 110M model, so it loads by type.
-PARAKEET_EXPORTS: dict[str, ParakeetExport] = {
-    "nemo-parakeet-tdt-0.6b-v2": ParakeetExport(
-        "nemo-parakeet-tdt-0.6b-v2", "istupakov/parakeet-tdt-0.6b-v2-onnx",
-        "adf8a747f5575a5305f17542fba5c695b2adea18"),
-    "nemo-parakeet-tdt-0.6b-v3": ParakeetExport(
-        "nemo-parakeet-tdt-0.6b-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "96a516af41686ac16739edcdf3f3292d8cab5789"),
-    "nemo-parakeet-tdt_ctc-110m": ParakeetExport(
-        "nemo-conformer-tdt", "OpenVoiceOS/nvidia-parakeet-tdt_ctc-110m-onnx",
-        "40cd0e28e787fc8a2635abf5258e0f886b5304a9"),
-}
-
-
-def parakeet_files(quantization: str | None) -> list[str]:
-    """The files one quantization of a Parakeet TDT export needs (onnx-asr's
-    names), as snapshot_download allow_patterns. ``?data`` matches a float
-    model's external weights, ``.onnx.data`` or ``.onnx_data``."""
-    suffix = f".{quantization}" if quantization else ""
-    models = [f"encoder-model{suffix}.onnx", f"decoder_joint-model{suffix}.onnx"]
-    return ["config.json", "vocab.txt", *models, *(f"{m}?data" for m in models)]
 
 _SYSFS_CPU_ROOT = "/sys/devices/system/cpu"
 
@@ -67,7 +28,7 @@ _SYSFS_CPU_ROOT = "/sys/devices/system/cpu"
 def physical_core_count(sysfs_root: str = _SYSFS_CPU_ROOT) -> int:
     """Return the number of physical CPU cores, ignoring SMT siblings.
 
-    ONNX Runtime and CTranslate2 inference saturates a core per thread, so
+    Inference saturates a core per thread, so
     running one thread per *physical* core is the sweet spot; SMT siblings
     share execution units and add contention rather than throughput.
     ``os.cpu_count()`` reports logical CPUs (12 on a 6-core Ryzen 5 5600G),
@@ -141,9 +102,8 @@ class TranscriberBase(ABC):
     def download_model(self) -> None:
         """Fetch the model files so the first dictation doesn't wait on them.
 
-        The default loads the model (every engine downloads on first load)
-        and releases it again; engines that can download without loading
-        override this.
+        The default loads the model, which downloads it, and releases it
+        again; engines that can download without loading override this.
         """
         self.load_model()
         self.unload_model()
@@ -152,16 +112,6 @@ class TranscriberBase(ABC):
 _DOCTOR_HINT = "Run 'verbal-code --doctor' for details."
 
 
-# Peak host RAM a model needs while it loads and first runs, in MiB, beyond
-# the app itself (MCC-209). From the MCC-207 baseline (peak PSS minus the
-# ~130 MiB a bare process uses) where measured, else scaled from model size.
-# Rough on purpose: the switch only has to tell "both fit" from "clearly not".
-_HOST_PEAK_MIB: dict[tuple[str, str], int] = {
-    ("parakeet", "nemo-parakeet-tdt-0.6b-v2"): 1250,  # measured: 1364 peak
-    ("parakeet", "nemo-parakeet-tdt-0.6b-v3"): 1250,
-    ("parakeet", "nemo-parakeet-tdt_ctc-110m"): 350,
-}
-_UNKNOWN_HOST_PEAK_MIB = 1500
 # transcribe_cpp on Vulkan (MCC-241), measured on the reference machine
 # (RX 9060 XT, Mint 27): Parakeet TDT 0.6B v2 Q8_0 holds 707 MiB of VRAM in
 # use, peaks at 905 MiB on a TCPP_CHUNK_SECONDS (30 s) piece (MCC-243; 770
@@ -183,22 +133,20 @@ def tcpp_vram_need(model: str) -> int:
     return (_TCPP_VRAM_PEAK_MIB.get(model, 1024) + _TCPP_VRAM_MARGIN_MIB) * 1024 * 1024
 
 
-def model_footprint(engine: str, model: str, on_gpu: bool) -> tuple[int, int]:
+def model_footprint(model: str, on_gpu: bool) -> tuple[int, int]:
     """(peak host RAM, VRAM) in bytes a model needs to load and run
     (MCC-209)."""
     mib = 1024 * 1024
-    if engine == "transcribe_cpp":
-        if on_gpu:
-            return (_TCPP_HOST_PEAK_MIB.get(model, 300) * mib,
-                    tcpp_vram_need(model))
-        return _TCPP_CPU_HOST_PEAK_MIB * mib, 0
-    return _HOST_PEAK_MIB.get((engine, model), _UNKNOWN_HOST_PEAK_MIB) * mib, 0
+    if on_gpu:
+        return (_TCPP_HOST_PEAK_MIB.get(model, 300) * mib,
+                tcpp_vram_need(model))
+    return _TCPP_CPU_HOST_PEAK_MIB * mib, 0
 
 
-def footprint_label(engine: str, model: str, on_gpu: bool) -> str:
+def footprint_label(model: str, on_gpu: bool) -> str:
     """``~1.3 GB RAM`` or ``~150 MB RAM, ~0.9 GB VRAM``: model_footprint
     as the tray's model menu shows it (MCC-241)."""
-    host, vram = model_footprint(engine, model, on_gpu)
+    host, vram = model_footprint(model, on_gpu)
     text = f"~{_size(host)} RAM"
     return f"{text}, ~{_size(vram)} VRAM" if vram else text
 
@@ -230,188 +178,6 @@ class GpuRequiredError(RuntimeError):
 def _first_line(exc: BaseException) -> str:
     text = str(exc).strip()
     return text.splitlines()[0] if text else type(exc).__name__
-
-
-# onnxruntime session memory options for Parakeet (stt.onnx, MCC-211). An
-# option is off by default only if that cuts host PSS by 15% or more for
-# under 10% more release-to-text latency. Measured (Parakeet v2, 3.8/15.4 s
-# clips): arena off -29% PSS but +15%/+6% latency; mem_pattern off -9% PSS.
-# Neither qualifies, so both stay on.
-ONNX_CPU_MEM_ARENA_DEFAULT = True
-ONNX_MEM_PATTERN_DEFAULT = True
-
-
-class ParakeetTranscriber(TranscriberBase):
-    """NVIDIA Parakeet TDT via onnx-asr — INT8 on onnxruntime, batch only.
-
-    Parakeet decodes a whole utterance in one pass (well under a second for a
-    typical dictation on a desktop CPU) and emits punctuated, capitalised text.
-    It has no incremental output, so it transcribes once on
-    hotkey release.  Recordings longer than ``_PARAKEET_CHUNK_SECONDS`` are cut
-    at quiet points and the pieces rejoined.
-    """
-
-    def __init__(
-        self,
-        model_name: str = "nemo-parakeet-tdt-0.6b-v2",
-        quantization: str | None = "int8",
-        cpu_threads: int | None = None,
-        sample_rate: int = _DEFAULT_SAMPLE_RATE,
-        cpu_mem_arena: bool = ONNX_CPU_MEM_ARENA_DEFAULT,
-        mem_pattern: bool = ONNX_MEM_PATTERN_DEFAULT,
-    ):
-        self.model_name = model_name
-        #: onnxruntime SessionOptions.enable_cpu_mem_arena / enable_mem_pattern
-        #: (stt.onnx, MCC-211).
-        self.cpu_mem_arena = cpu_mem_arena
-        self.mem_pattern = mem_pattern
-        # onnx-asr expects None (not "") for the unquantized float model.
-        self.quantization = quantization or None
-        self.cpu_threads = cpu_threads or physical_core_count()
-        self.sample_rate = sample_rate
-        self._model: Any = None
-        self._lock = threading.Lock()
-
-    def load_model(self) -> None:
-        """Download (if needed) and load the Parakeet model, then warm it up."""
-        import onnx_asr
-        import onnxruntime as ort
-
-        logger.info(
-            "Loading Parakeet model '%s' (quantization=%s, threads=%d)...",
-            self.model_name,
-            self.quantization,
-            self.cpu_threads,
-        )
-        t0 = time.monotonic()
-        sess_options = ort.SessionOptions()
-        sess_options.intra_op_num_threads = self.cpu_threads
-        # One utterance at a time: parallelism comes from intra-op threads.
-        sess_options.inter_op_num_threads = 1
-        sess_options.enable_cpu_mem_arena = self.cpu_mem_arena
-        sess_options.enable_mem_pattern = self.mem_pattern
-        export = PARAKEET_EXPORTS.get(self.model_name)
-        if export is None:
-            # A model outside the catalog, set by hand in config.yaml:
-            # whatever onnx-asr resolves for it.
-            source, path = self.model_name, None
-        else:
-            source, path = export.onnx_asr_model, self._snapshot_path()
-        self._model = onnx_asr.load_model(
-            source,
-            path,
-            quantization=self.quantization,
-            sess_options=sess_options,
-            providers=["CPUExecutionProvider"],
-        )
-        logger.info("Parakeet model loaded in %.2fs", time.monotonic() - t0)
-        self._warmup()
-
-    def _snapshot(self, *, local_files_only: bool) -> str:
-        """The pinned export's directory in the Hugging Face cache, with only
-        the selected quantization's files."""
-        from huggingface_hub import snapshot_download
-
-        export = PARAKEET_EXPORTS[self.model_name]
-        return snapshot_download(
-            export.repo,
-            revision=export.revision,
-            allow_patterns=parakeet_files(self.quantization),
-            local_files_only=local_files_only,
-        )
-
-    def _cached_snapshot(self) -> str | None:
-        """The pinned snapshot's directory when every model file is cached,
-        without touching the network; else None."""
-        try:
-            path = self._snapshot(local_files_only=True)
-        except FileNotFoundError:  # huggingface_hub's LocalEntryNotFoundError
-            return None
-        needed = [f for f in parakeet_files(self.quantization) if "?" not in f]
-        if all(os.path.isfile(os.path.join(path, f)) for f in needed):
-            return path
-        return None
-
-    def _snapshot_path(self) -> str:
-        """The pinned snapshot's directory, downloaded first if needed."""
-        return self._cached_snapshot() or self._snapshot(local_files_only=False)
-
-    def is_model_downloaded(self) -> bool:
-        """Check the Hugging Face cache for every file the model needs,
-        without touching the network."""
-        if self.model_name in PARAKEET_EXPORTS:
-            return self._cached_snapshot() is not None
-        from onnx_asr.loader import create_asr_resolver
-
-        try:
-            create_asr_resolver(self.model_name, offline=True).resolve_model(
-                quantization=self.quantization
-            )
-        except FileNotFoundError:
-            return False
-        return True
-
-    def download_model(self) -> None:
-        """Download the model files (only the selected quantization) into the
-        Hugging Face cache without loading them."""
-        if self.model_name in PARAKEET_EXPORTS:
-            self._snapshot_path()
-            return
-        from onnx_asr.loader import create_asr_resolver
-
-        create_asr_resolver(self.model_name).resolve_model(
-            quantization=self.quantization
-        )
-
-    def _warmup(self) -> None:
-        """Run one throwaway inference so the first dictation isn't penalised by
-        lazy init."""
-        try:
-            silence = np.zeros(self.sample_rate, dtype=np.float32)
-            with self._lock:
-                self._model.recognize(silence, sample_rate=self.sample_rate)
-            logger.info("Parakeet warmup complete")
-        except Exception as exc:  # noqa: BLE001 — warmup is best-effort
-            logger.debug("Warmup skipped: %s", exc)
-
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Transcribe ``audio``, splitting recordings longer than the model's
-        comfortable window at quiet points."""
-        from verbal_code.audio import split_at_quiet_points
-
-        if self._model is None:
-            self.load_model()
-
-        audio = np.asarray(audio, dtype=np.float32)
-        duration = len(audio) / self.sample_rate
-        logger.info("Transcribing %.2fs of audio (Parakeet)...", duration)
-        if duration < _PARAKEET_MIN_SECONDS:
-            return ""
-
-        t0 = time.monotonic()
-        parts: list[str] = []
-        with self._lock:
-            for segment in split_at_quiet_points(
-                audio, self.sample_rate, _PARAKEET_CHUNK_SECONDS
-            ):
-                if len(segment) / self.sample_rate < _PARAKEET_MIN_SECONDS:
-                    continue
-                text = self._model.recognize(segment, sample_rate=self.sample_rate)
-                if text and text.strip():
-                    parts.append(text.strip())
-
-        logger.info("Parakeet transcription done in %.2fs", time.monotonic() - t0)
-        return " ".join(parts)
-
-    def reset(self) -> None:
-        """No persistent per-session state; retained for interface compatibility."""
-        return
-
-    def unload_model(self) -> None:
-        """Drop the onnxruntime sessions so their memory can be reclaimed."""
-        with self._lock:
-            self._model = None
-        gc.collect()
 
 
 TCPP_DEFAULT_THREADS = 2  # mirrors tcpp_engine.DEFAULT_THREADS (no import)
@@ -796,7 +562,7 @@ class TranscribeCppTranscriber(TranscriberBase):
         audio = np.asarray(audio, dtype=np.float32)
         duration = len(audio) / self.sample_rate
         logger.info("Transcribing %.2fs of audio (transcribe.cpp)...", duration)
-        if duration < _PARAKEET_MIN_SECONDS:
+        if duration < _MIN_SECONDS:
             return ""
         t0 = time.monotonic()
         parts: list[str] = []
@@ -804,7 +570,7 @@ class TranscribeCppTranscriber(TranscriberBase):
             for segment in split_at_quiet_points(
                 audio, self.sample_rate, TCPP_CHUNK_SECONDS
             ):
-                if len(segment) / self.sample_rate < _PARAKEET_MIN_SECONDS:
+                if len(segment) / self.sample_rate < _MIN_SECONDS:
                     continue
                 text = engine.transcribe(segment)
                 if text:
@@ -891,29 +657,13 @@ class TranscribeCppTranscriber(TranscriberBase):
 # Model choices offered in the tray's quick-switch menu, per engine.  The
 # first entry of each list is that engine's default model.
 AVAILABLE_MODELS: dict[str, list[str]] = {
-    "parakeet": [
-        # Best English accuracy; punctuated and capitalised output.
-        "nemo-parakeet-tdt-0.6b-v2",
-        # Multilingual (25 European languages + English).
-        "nemo-parakeet-tdt-0.6b-v3",
-        # Featherweight English model (~140 MB INT8) for low-end CPUs.
-        "nemo-parakeet-tdt_ctc-110m",
-    ],
-    # Parakeet TDT 0.6B v2 Q8_0 on a Vulkan GPU (MCC-231); the names are
+    # Parakeet TDT 0.6B v2 Q8_0 (MCC-231); the names are
     # gguf_models.GGUF_MODELS keys.
     "transcribe_cpp": ["parakeet-tdt-0.6b-v2"],
 }
+DEFAULT_ENGINE = "transcribe_cpp"
 
-_ENGINE_PACKAGES: dict[str, str] = {
-    "parakeet": "onnx_asr",
-    "transcribe_cpp": "transcribe_cpp",
-}
-
-# Where each engine's model name lives in the config: stt.<section>.<key>.
-_MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
-    "parakeet": ("parakeet", "model"),
-    "transcribe_cpp": ("transcribe_cpp", "model"),
-}
+_ENGINE_PACKAGES: dict[str, str] = {"transcribe_cpp": "transcribe_cpp"}
 
 
 def installed_engines() -> list[str]:
@@ -927,59 +677,47 @@ def installed_engines() -> list[str]:
     ]
 
 
-def _model_key(engine: str) -> tuple[str, str, str]:
-    """Return (section, key, default model) for ``engine``; unknown engines
-    resolve like the default one."""
-    if engine not in _MODEL_CONFIG_KEYS:
-        engine = default_engine()
-    section, key = _MODEL_CONFIG_KEYS[engine]
-    return section, key, AVAILABLE_MODELS[engine][0]
+def selected_engine(config: dict) -> str:
+    """The config's ``stt.engine``, or :data:`DEFAULT_ENGINE`."""
+    engine: str = (config.get("stt") or {}).get("engine", DEFAULT_ENGINE)
+    return engine
 
 
-def default_engine() -> str:
-    """The engine of a config that sets none: what a fresh install picks
-    (MCC-252). ``transcribe_cpp`` when the installer recorded a Vulkan GPU
-    and its package is there, else Parakeet on the CPU."""
-    import importlib.util
-
+def tcpp_device(config: dict) -> str:
+    """Where transcribe_cpp should run: ``stt.transcribe_cpp.device``, and
+    ``cpu`` for ``auto`` when the installer found no Vulkan GPU, so such a
+    machine isn't told about a lost GPU at every load (MCC-260)."""
     from verbal_code import vulkan
 
-    if (vulkan.stamp_device() is not None
-            and importlib.util.find_spec("transcribe_cpp") is not None):
-        return "transcribe_cpp"
-    return "parakeet"
-
-
-def selected_engine(config: dict) -> str:
-    """The config's ``stt.engine``, or :func:`default_engine`."""
-    stt_cfg = config.get("stt") or {}
-    return stt_cfg["engine"] if "engine" in stt_cfg else default_engine()
+    section = (config.get("stt") or {}).get("transcribe_cpp") or {}
+    device: str = section.get("device", "auto")
+    if (device == "auto" and not section.get("gpu_required")
+            and vulkan.no_gpu_recorded()):
+        return "cpu"
+    return device
 
 
 def current_selection(config: dict) -> tuple[str, str]:
     """Return the (engine, model) pair the config currently selects."""
-    stt_cfg = config.get("stt", {})
     engine = selected_engine(config)
-    section, key, default = _model_key(engine)
-    model: str = (stt_cfg.get(section) or {}).get(key, default)
-    if _types_live(stt_cfg, engine):
-        model = TCPP_LIVE_MODEL
-    return engine, model
+    if _types_live(config):
+        return engine, TCPP_LIVE_MODEL
+    section = (config.get("stt") or {}).get("transcribe_cpp") or {}
+    return engine, section.get("model", AVAILABLE_MODELS["transcribe_cpp"][0])
 
 
-def _types_live(stt_cfg: dict, engine: str) -> bool:
-    """transcribe_cpp with live typing on, where TCPP_LIVE_MODEL replaces
-    the configured model (MCC-256)."""
-    return (engine == "transcribe_cpp"
-            and bool(stt_cfg.get("streaming_enabled"))
-            and (stt_cfg.get(engine) or {}).get("device") != "cpu")
+def _types_live(config: dict) -> bool:
+    """Live typing is on and the GPU it needs is there: TCPP_LIVE_MODEL then
+    replaces the configured model (MCC-256)."""
+    return (bool((config.get("stt") or {}).get("streaming_enabled"))
+            and tcpp_device(config) != "cpu")
 
 
 def available_models(config: dict) -> dict[str, list[str]]:
     """:data:`AVAILABLE_MODELS` as ``config`` can use them: with live typing
     on, transcribe_cpp offers the model that streams."""
-    if _types_live(config.get("stt") or {}, "transcribe_cpp"):
-        return {**AVAILABLE_MODELS, "transcribe_cpp": [TCPP_LIVE_MODEL]}
+    if _types_live(config):
+        return {"transcribe_cpp": [TCPP_LIVE_MODEL]}
     return AVAILABLE_MODELS
 
 
@@ -992,53 +730,32 @@ def apply_selection(config: dict, engine: str, model: str) -> None:
         stt_cfg["engine"] = engine
     else:
         add_key(stt_cfg, "engine", engine)
-    section, key, _ = _model_key(engine)
-    if engine == "transcribe_cpp" and model == TCPP_LIVE_MODEL \
-            and stt_cfg.get("streaming_enabled"):
+    if model == TCPP_LIVE_MODEL and stt_cfg.get("streaming_enabled"):
         return  # live typing chose it; ``model`` stays the batch choice
-    if stt_cfg.get(section) is None:
-        stt_cfg.pop(section, None)
-        add_key(stt_cfg, section, {key: model})
+    if stt_cfg.get(engine) is None:
+        stt_cfg.pop(engine, None)
+        add_key(stt_cfg, engine, {"model": model})
     else:
-        stt_cfg[section][key] = model
+        stt_cfg[engine]["model"] = model
 
 
 def create_transcriber(config: dict) -> TranscriberBase:
-    """Instantiate and return the transcriber specified by ``config['stt']['engine']``.
+    """The transcriber ``config['stt']['engine']`` names."""
+    from verbal_code import vulkan
 
-    Supported engines: ``"parakeet"`` and ``"transcribe_cpp"``.
-    """
-    stt_cfg = config.get("stt", {})
-    engine = selected_engine(config)
-    sample_rate: int = config.get("audio", {}).get("sample_rate", _DEFAULT_SAMPLE_RATE)
-    # Inference threads for the engines that expose it; None means one per
-    # physical core (see physical_core_count).
-    cpu_threads: int | None = stt_cfg.get("cpu_threads")
-    _, model = current_selection(config)
-
-    if engine == "parakeet":
-        onnx_cfg = stt_cfg.get("onnx") or {}
-        return ParakeetTranscriber(
-            model_name=model,
-            quantization=stt_cfg.get("parakeet", {}).get("quantization", "int8"),
-            cpu_threads=cpu_threads,
-            sample_rate=sample_rate,
-            cpu_mem_arena=onnx_cfg.get("cpu_mem_arena", ONNX_CPU_MEM_ARENA_DEFAULT),
-            mem_pattern=onnx_cfg.get("mem_pattern", ONNX_MEM_PATTERN_DEFAULT),
-        )
-
-    if engine == "transcribe_cpp":
-        from verbal_code import vulkan
-
-        tcpp_cfg = stt_cfg.get("transcribe_cpp") or {}
-        return TranscribeCppTranscriber(
-            model_name=model,
-            n_threads=tcpp_cfg.get("n_threads") or TCPP_DEFAULT_THREADS,
-            sample_rate=sample_rate,
-            device_uuid=vulkan.stamp_device(),
-            requested_device=tcpp_cfg.get("device", "auto"),
-            gpu_required=tcpp_cfg.get("gpu_required", False),
-            cpu_threads=cpu_threads,
-        )
-
-    raise ValueError(f"unknown stt.engine {engine!r}")
+    engine, model = current_selection(config)
+    if engine != "transcribe_cpp":
+        raise ValueError(f"unknown stt.engine {engine!r}")
+    stt_cfg = config.get("stt") or {}
+    tcpp_cfg = stt_cfg.get("transcribe_cpp") or {}
+    return TranscribeCppTranscriber(
+        model_name=model,
+        n_threads=tcpp_cfg.get("n_threads") or TCPP_DEFAULT_THREADS,
+        sample_rate=(config.get("audio") or {}).get(
+            "sample_rate", _DEFAULT_SAMPLE_RATE),
+        device_uuid=vulkan.stamp_device(),
+        requested_device=tcpp_device(config),
+        gpu_required=tcpp_cfg.get("gpu_required", False),
+        # On the CPU; None means one per physical core (physical_core_count).
+        cpu_threads=stt_cfg.get("cpu_threads"),
+    )

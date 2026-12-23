@@ -1,10 +1,6 @@
-"""Engine hot-swap and per-engine dictation flow (MCC-125).
-
-Swaps run through the real ``_switch_model`` with the real transcriber
-classes from ``create_transcriber`` — only ``load_model`` is stubbed (no
-downloads), so each engine's real ``unload_model`` runs.  The dictation
-tests drive ``_on_dictation_start``/``_on_dictation_stop`` with a spy
-transcriber that carries each engine's real ``supports_live_streaming``.
+"""Per-engine dictation flow (MCC-125): drives ``_on_dictation_start`` /
+``_on_dictation_stop`` with a spy transcriber that carries the engine's real
+``supports_live_streaming``.
 """
 
 import os
@@ -14,20 +10,12 @@ import threading
 import numpy as np
 import pytest
 
-import verbal_code.transcriber as transcriber_module
 from verbal_code.address_itn import AddressNormalizer
 from verbal_code.app import VerbalCode
 from verbal_code.dictionary import DictionaryStore
 from verbal_code.dictionary_corrector import DictionaryCorrector
 from verbal_code.injector import TextProcessor
-from verbal_code.transcriber import AVAILABLE_MODELS, create_transcriber
-
-ENGINES = ["parakeet"]
-
-# The attribute(s) each engine's load_model fills and unload_model clears.
-_MODEL_ATTRS = {
-    transcriber_module.ParakeetTranscriber: ("_model",),
-}
+from verbal_code.transcriber import create_transcriber
 
 
 class _State:
@@ -59,157 +47,6 @@ class _FakeTray:
 
     def set_model(self, engine, model):
         self.model = (engine, model)
-
-
-@pytest.fixture
-def events(monkeypatch):
-    """Stub every engine's load_model and record load/unload order."""
-    log: list[tuple[str, object]] = []
-
-    for cls, attrs in _MODEL_ATTRS.items():
-        real_unload = cls.unload_model
-
-        def fake_load(self, attrs=attrs):
-            for attr in attrs:
-                setattr(self, attr, object())
-            log.append(("load", self))
-
-        def spy_unload(self, real_unload=real_unload):
-            log.append(("unload", self))
-            real_unload(self)
-
-        monkeypatch.setattr(cls, "load_model", fake_load)
-        monkeypatch.setattr(cls, "unload_model", spy_unload)
-    return log
-
-
-def _is_loaded(transcriber) -> bool:
-    attrs = _MODEL_ATTRS[type(transcriber)]
-    return all(getattr(transcriber, attr) is not None for attr in attrs)
-
-
-def _make_switch_app(tmp_path, engine="parakeet", streaming=True):
-    app = object.__new__(VerbalCode)
-    app.config = {"stt": {"engine": engine, "streaming_enabled": streaming}}
-    app._config_path = str(tmp_path / "config.yaml")
-    app.tray = _FakeTray()
-    app._TrayState = _TrayState
-    app._recording = False
-    app._processing = False
-    app._streaming_enabled = streaming
-    app._model_switch_lock = threading.Lock()
-    app._dictation_lock = threading.Lock()
-    app._gpu_retry_lock = threading.Lock()
-    app._idle_release_seconds = 0
-    app._idle_timer = None
-    app._lifecycle_lock = threading.Lock()
-    app._model_ready = threading.Event()
-    app._model_ready.set()
-    app._released = False
-    app._reload_thread = None
-    app._dictation_reloaded = False
-    app._switch_fits = lambda config, engine, model: (True, "")
-    app.transcriber = create_transcriber(app.config)
-    app.transcriber.load_model()
-    app._live_injection = streaming and app.transcriber.supports_live_streaming
-    return app
-
-
-class TestHotSwapAcrossEngines:
-    def test_cycle_through_models(self, tmp_path, events):
-        app = _make_switch_app(tmp_path)  # starts on the first model
-        engine = "parakeet"
-        for model in reversed(AVAILABLE_MODELS[engine]):
-            previous = app.transcriber
-            events.clear()
-
-            app._switch_model(engine, model)
-
-            current = app.transcriber
-            assert current is not previous
-            assert app.tray.model == (engine, model)
-            assert app.config["stt"]["engine"] == engine
-            assert app.tray.states[-1] == "idle"
-            # New model loaded first; the old one unloaded only after commit,
-            # so a failed or cancelled switch would still have had it.
-            assert events == [("load", current), ("unload", previous)]
-            assert _is_loaded(current)
-            assert not any(
-                getattr(previous, attr) for attr in _MODEL_ATTRS[type(previous)]
-            )
-            assert app._live_injection is False
-
-    def test_failed_load_unloads_partial_model_and_keeps_old(
-        self, tmp_path, events, monkeypatch
-    ):
-        app = _make_switch_app(tmp_path)
-        old = app.transcriber
-        events.clear()
-
-        def failing_load(self):
-            self._model = object()  # something loaded before the failure
-            raise RuntimeError("download interrupted")
-
-        monkeypatch.setattr(
-            transcriber_module.ParakeetTranscriber, "load_model", failing_load
-        )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
-
-        assert app.transcriber is old and _is_loaded(old)
-        assert [kind for kind, _ in events] == ["unload"]
-        assert events[0][1] is not old
-        assert app.tray.states[-1] == "error"
-
-    @pytest.mark.parametrize(
-        "busy, tray_state",
-        [("_recording", "listening"), ("_processing", "processing")],
-    )
-    def test_dictation_during_load_cancels_and_unloads_new_model(
-        self, tmp_path, events, monkeypatch, busy, tray_state
-    ):
-        """A dictation that started — or is still being transcribed after
-        release — keeps its transcriber, which therefore must not be
-        unloaded (MCC-44, extended by MCC-125)."""
-        app = _make_switch_app(tmp_path)
-        old = app.transcriber
-        events.clear()
-        real_load = transcriber_module.ParakeetTranscriber.load_model
-
-        def load_during_dictation(self):
-            setattr(app, busy, True)
-            real_load(self)
-
-        monkeypatch.setattr(
-            transcriber_module.ParakeetTranscriber,
-            "load_model",
-            load_during_dictation,
-        )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
-
-        assert app.transcriber is old and _is_loaded(old)
-        new = events[0][1]
-        assert events == [("load", new), ("unload", new)]
-        assert not _is_loaded(new)
-        assert app.config["stt"]["engine"] == "parakeet"
-        assert not os.path.exists(app._config_path)
-        assert app.tray.states[-1] == tray_state
-        assert any("cancelled" in n for n in app.tray.notifications)
-
-    def test_unload_failure_does_not_fail_the_switch(
-        self, tmp_path, events, monkeypatch
-    ):
-        app = _make_switch_app(tmp_path)
-
-        def broken_unload(self):
-            raise RuntimeError("driver error")
-
-        monkeypatch.setattr(
-            transcriber_module.ParakeetTranscriber, "unload_model", broken_unload
-        )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
-
-        assert app.transcriber.model_name == AVAILABLE_MODELS["parakeet"][1]
-        assert app.tray.states[-1] == "idle"
 
 
 # --- Per-engine dictation flow ------------------------------------------------
@@ -291,8 +128,8 @@ class _FakeInjector:
         self.injected.append(text)
 
 
-def _make_dictation_app(engine, audio):
-    real = create_transcriber({"stt": {"engine": engine, "streaming_enabled": True}})
+def _make_dictation_app(live, audio):
+    real = create_transcriber({"stt": {"streaming_enabled": live}})
     app = object.__new__(VerbalCode)
     app.config = {"audio": {"sample_rate": 16000}}
     app.capture = _ChunkedCapture(audio)
@@ -311,7 +148,6 @@ def _make_dictation_app(engine, audio):
     app._released = False
     app._reload_thread = None
     app._dictation_reloaded = False
-    app._switch_fits = lambda config, engine, model: (True, "")
     app._recording = False
     app._processing = False
     app._record_start = 0.0
@@ -343,11 +179,10 @@ def _make_dictation_app(engine, audio):
     return app
 
 
-@pytest.mark.parametrize("engine, live", [
-    *((engine, False) for engine in ENGINES), ("transcribe_cpp", True)])
-def test_dictation_follows_engine_streaming_contract(engine, live):
+@pytest.mark.parametrize("live", [False, True])
+def test_dictation_follows_engine_streaming_contract(live):
     audio = np.concatenate([_SILENCE, _speech(), _SILENCE])
-    app = _make_dictation_app(engine, audio)
+    app = _make_dictation_app(live, audio)
     spy = app.transcriber
 
     app._on_dictation_start()
@@ -355,7 +190,7 @@ def test_dictation_follows_engine_streaming_contract(engine, live):
     if live:
         assert thread is not None and thread.is_alive()
     else:
-        assert thread is None  # MCC-42: no streaming loop for batch engines
+        assert thread is None  # MCC-42: no streaming loop for batch
     app._on_dictation_stop()
 
     # No orphaned streaming thread or busy state survives the dictation.
@@ -380,7 +215,7 @@ def test_dictation_follows_engine_streaming_contract(engine, live):
 
 
 def test_processing_flag_clears_when_transcription_fails():
-    app = _make_dictation_app("parakeet", _speech())
+    app = _make_dictation_app(False, _speech())
 
     def explode(audio):
         raise RuntimeError("engine exploded")

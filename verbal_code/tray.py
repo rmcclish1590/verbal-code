@@ -142,7 +142,7 @@ class SystemTray:
         on_model_selected: Callable[[str, str], None] | None = None,
         model_menu: list[tuple[str, list[str]]] | None = None,
         current_model: tuple[str, str] | None = None,
-        gpu_engines: frozenset[str] = frozenset(),
+        on_gpu: bool = False,
     ):
         self._on_quit = on_quit
         self._on_hotkeys = on_hotkeys
@@ -155,9 +155,8 @@ class SystemTray:
         # Where the loaded model runs; set by the app after every load,
         # switch and fallback (MCC-206).
         self._device: str | None = None
-        # Engines whose models run on the GPU here are labelled "(GPU)",
-        # every other entry "(CPU)" (MCC-210).
-        self._gpu_engines = gpu_engines
+        # The Model menu's "(GPU)" / "(CPU)" labels (MCC-210).
+        self._on_gpu = on_gpu
         self._indicator: Any = None
         self._status_item: Any = None
         self._model_item: Any = None
@@ -296,10 +295,9 @@ class SystemTray:
         from verbal_code.transcriber import footprint_label
 
         prefix = "✓ " if (engine, model) == self._current_model else "   "
-        on_gpu = engine in self._gpu_engines
-        suffix = " (GPU)" if on_gpu else " (CPU)"
+        suffix = " (GPU)" if self._on_gpu else " (CPU)"
         # What the model costs to run (MCC-241): RAM, and VRAM on the GPU.
-        size = footprint_label(engine, model, on_gpu)
+        size = footprint_label(model, self._on_gpu)
         return f"{prefix}{engine}: {model} · {size}{suffix}"
 
     def set_model(self, engine: str, model: str) -> None:

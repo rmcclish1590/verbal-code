@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
+import sys
+
 import pytest
 
 from verbal_code import gguf_models, vulkan
@@ -35,3 +39,17 @@ def _no_host_vulkan_probes(monkeypatch, tmp_path_factory):
                         str(tmp_path_factory.mktemp("sysfs")))
     monkeypatch.setattr(vulkan, "STAMP_FILE",
                         str(tmp_path_factory.mktemp("stamp") / "installed-version"))
+
+
+@pytest.fixture(autouse=True)
+def _transcribe_cpp_can_be_found(monkeypatch):
+    """The app only looks for the package. Its wheels aren't on CI, so tests
+    behave as if they were installed unless they say otherwise."""
+    find_spec = importlib.util.find_spec
+
+    def find(name, package=None):
+        if name == "transcribe_cpp" and name not in sys.modules:
+            return importlib.machinery.ModuleSpec(name, None)
+        return find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find)

@@ -29,8 +29,7 @@ audio:
 @pytest.mark.parametrize("engine", sorted(retired.RETIRED))
 class TestConfig:
     def test_moves_to_the_default_once_and_says_so(
-            self, engine, tmp_path, monkeypatch):
-        monkeypatch.setattr(transcriber, "default_engine", lambda: "transcribe_cpp")
+            self, engine, tmp_path):
         path = tmp_path / "config.yaml"
         path.write_text(CONFIG.format(engine=engine))
         config = yaml.safe_load(path.read_text())
