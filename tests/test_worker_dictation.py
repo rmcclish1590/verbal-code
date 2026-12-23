@@ -121,7 +121,7 @@ class _Session:
         _Session.busy = True
         return _Stream(family)
 
-    def run(self, pcm):
+    def run(self, pcm, vocabulary=None):
         if _Session.busy:
             raise RuntimeError("Busy")
         if pcm.any():  # the engine's per-load warm-up is silence
@@ -162,6 +162,9 @@ class Model:
         self.device = device
         self.capabilities = types.SimpleNamespace(
             supports_streaming=bool(_knob("streams")))
+
+    def supports(self, feature):
+        return feature == "vocabulary"
 
     def session(self, n_threads):
         return _Session(self.cpu)
@@ -600,8 +603,8 @@ def test_9b_dictation_while_switching_models(rig):
                               args=("transcribe_cpp", OTHER_MODEL))
     switch.start()
     # The old worker ended first (MCC-241); the new one is loading.
-    assert _wait_for(lambda: _workers() and _workers() != first)
-    assert len(_workers()) == 1
+    # One look per try: between the two there is a moment with no worker.
+    assert _wait_for(lambda: len(now := _workers()) == 1 and now != first)
     _dictate(app, 1.0)  # waits for the switch, then runs on the old model
     switch.join(10)
     _assert_settled(app, [_gpu_text(1.0)], workers=1, device="vulkan")

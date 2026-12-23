@@ -46,6 +46,8 @@ class FakeTc:
         #: Models loaded on the CPU, apart from the GPU's in ``loaded``.
         self.cpu: list[types.SimpleNamespace] = []
         self.fail_cpu: Exception | None = None
+        self.vocabulary: list[list[str] | None] = []  # per run, warm-up too
+        self.takes_vocabulary = True
         fake = self
 
         class CpuSession:
@@ -53,7 +55,8 @@ class FakeTc:
                 self.record = record
                 record.n_threads = n_threads
 
-            def run(self, pcm):
+            def run(self, pcm, vocabulary=None):
+                fake.vocabulary.append(vocabulary)
                 if pcm.any():
                     if fake.fail_cpu is not None:
                         raise fake.fail_cpu
@@ -67,7 +70,8 @@ class FakeTc:
             def __init__(self, n_threads):
                 fake.sessions.append({"n_threads": n_threads})
 
-            def run(self, pcm):
+            def run(self, pcm, vocabulary=None):
+                fake.vocabulary.append(vocabulary)
                 assert pcm.dtype == np.float32 and pcm.flags["C_CONTIGUOUS"]
                 warmup = not pcm.any()
                 if fake.fail_transcribe is not None and not warmup:
@@ -101,6 +105,9 @@ class FakeTc:
                     kind=fake.load_kind, description=device.description,
                     name=device.name, device_id=device.device_id,
                     device_uuid=device.device_uuid)
+
+            def supports(self, feature):
+                return feature == "vocabulary" and fake.takes_vocabulary
 
             def session(self, *, n_threads):
                 if self.cpu is not None:
@@ -182,6 +189,75 @@ def _transcriber(**kwargs):
     from verbal_code.transcriber import create_transcriber
 
     return create_transcriber({"stt": {"engine": "transcribe_cpp", **kwargs}})
+
+
+class TestVocabularyHints:
+    """The dictionary's terms as hints (MCC-253)."""
+
+    AUDIO = np.ones(16000, np.float32)
+
+    def _dictate(self, terms, **tcpp):
+        t = _transcriber(transcribe_cpp=tcpp)
+        t.vocabulary = lambda: list(terms)
+        t.transcribe_batch(self.AUDIO)
+        return t
+
+    def test_terms_are_passed(self, fake_tc, model_file):
+        self._dictate(["Liatrio", "Kubernetes"])
+        assert fake_tc.vocabulary[-1] == ["Liatrio", "Kubernetes"]
+
+    def test_an_edit_counts_on_the_next_dictation(self, fake_tc, model_file,
+                                                  tmp_path):
+        from verbal_code.app import dictionary_terms
+        from verbal_code.dictionary import DictionaryStore
+
+        store = DictionaryStore(str(tmp_path / "dictionary.json"))
+        store.add("Liatrio", variants=["lee at treo"])
+        t = _transcriber()
+        t.vocabulary = lambda: dictionary_terms(store)
+        t.transcribe_batch(self.AUDIO)
+        assert fake_tc.vocabulary[-1] == ["Liatrio"]  # not its variants
+        store.add("Kubernetes")
+        store.add("Candidate", enabled=False)
+        t.transcribe_batch(self.AUDIO)
+        assert fake_tc.vocabulary[-1] == ["Kubernetes", "Liatrio"]
+
+    def test_the_cpu_fallback_gets_them_too(self, fake_tc, model_file):
+        fake_tc.fail_transcribe = RuntimeError("vk::DeviceLostError")
+        t = self._dictate(["Liatrio"])
+        assert t.device == "cpu" and len(fake_tc.cpu) == 1
+        assert fake_tc.vocabulary[-1] == ["Liatrio"]
+
+    def test_the_setting_turns_them_off(self, fake_tc, model_file):
+        self._dictate(["Liatrio"], vocabulary_hints=False)
+        assert fake_tc.vocabulary[-1] is None
+
+    def test_unsupported_model_runs_without_and_says_so_once(
+            self, fake_tc, model_file, caplog):
+        fake_tc.takes_vocabulary = False
+        with caplog.at_level(logging.INFO):
+            t = self._dictate(["Liatrio"])
+            t.transcribe_batch(self.AUDIO)
+        assert fake_tc.vocabulary[-1] is None
+        assert t.device == "vulkan"
+        assert caplog.text.count("takes no vocabulary hints") == 1
+
+    def test_a_bad_term_or_dictionary_is_not_a_gpu_failure(
+            self, fake_tc, model_file, caplog):
+        t = self._dictate(["Good", "bad\0term", "  "])
+        assert fake_tc.vocabulary[-1] == ["Good"]
+        t.vocabulary = lambda: 1 / 0
+        assert t.transcribe_batch(self.AUDIO) == fake_tc.text
+        assert t.device == "vulkan"
+
+    def test_terms_are_never_logged(self, fake_tc, model_file, caplog):
+        with caplog.at_level(logging.DEBUG):
+            self._dictate(["Liatrio"])
+            # What transcribe.cpp 0.6.0 prints for a term it can't write.
+            fake_tc.log_handler(2, "parakeet: vocabulary term 'o'neil@example.com'"
+                                   " has characters the model cannot write; skipped")
+        assert "Liatrio" not in caplog.text and "neil" not in caplog.text
+        assert "vocabulary term '...' has characters" in caplog.text
 
 
 class TestLoad:

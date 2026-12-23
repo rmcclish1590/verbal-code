@@ -159,6 +159,7 @@ stt:
     n_threads: 2             # CPU threads per transcription on the GPU (1-64)
     device: "auto"           # auto|cpu: auto = the GPU if there is one
     gpu_required: false      # true = an error instead of the CPU fallback
+    vocabulary_hints: true   # give the engine your dictionary's terms
 ```
 
 #### Live typing
@@ -506,6 +507,18 @@ exactly; anything close enough (via fuzzy matching) is corrected too, so you
 don't have to anticipate every way a term gets mangled. Corrections happen
 before punctuation commands and capitalization. Empty until you add terms
 (no behavior change out of the box).
+
+With the **transcribe_cpp** engine, the enabled terms also go to the speech
+model as vocabulary hints before each dictation (MCC-253), so it can get a
+term right the first time. The correction above still runs afterwards. An
+edit counts from the next dictation. Terms with characters the model can't
+write, such as the `@` of an email address, are only corrected. Measured on
+18 slightly shifted copies of each recording in the personal set (900
+dictations): terms typed correctly went from 158 to 180 of 180, typed WER
+from 3.48% to 3.37%, and no term was inserted where none was spoken. Latency
+is the same with 10, 100 and 500 terms (54–56 ms on the 3.8 s clip).
+`stt.transcribe_cpp.vocabulary_hints: false` turns the hints off. Live typing
+doesn't use them; there the correction alone applies.
 
 Manage entries from the tray menu (**Dictionary...**): search, add, edit,
 enable/disable, and delete terms. Auto-learned entries (none exist yet —

@@ -46,7 +46,7 @@ class _Session:
     def __init__(self, where):
         self.where = where
 
-    def run(self, pcm):
+    def run(self, pcm, vocabulary=None):
         if pcm.any():
             if os.environ.get("FAKE_TC_SLOW"):
                 time.sleep(30)
@@ -54,8 +54,9 @@ class _Session:
                 raise RuntimeError("vk::DeviceLostError")
         if _handler:
             _handler(2, "fake: ran %d samples" % len(pcm))
+        hints = " with " + ", ".join(vocabulary) if vocabulary else ""
         return types.SimpleNamespace(
-            text=" heard %d samples%s " % (len(pcm), self.where))
+            text=" heard %d samples%s%s " % (len(pcm), self.where, hints))
 
     def close(self):
         pass
@@ -68,6 +69,9 @@ class Model:
         self.device = device or types.SimpleNamespace(
             kind="cpu", description="CPU", device_uuid=None, device_id=None)
         self.where = " on the CPU" if backend == "cpu" else ""
+
+    def supports(self, feature):
+        return feature == "vocabulary"
 
     def session(self, n_threads):
         return _Session(self.where)
@@ -186,6 +190,22 @@ class TestWorkerEngine:
         finally:
             daemon.kill()
             daemon.stdout.close()
+
+
+class TestVocabularyHints:
+    """The dictionary's terms cross the pipe with each request (MCC-253)."""
+
+    def test_terms_reach_the_worker_per_call(self, worker_env):
+        engine = _engine(worker_env)
+        engine.load()
+        try:
+            assert engine.supports_vocabulary
+            pcm = np.ones(16000, np.float32)
+            assert engine.transcribe(pcm, ["Liatrio", "Zoë"]) == (
+                "heard 16000 samples with Liatrio, Zoë")
+            assert engine.transcribe(pcm) == "heard 16000 samples"
+        finally:
+            engine.close()
 
 
 class TestDaemonNeverImportsTheLibrary:
