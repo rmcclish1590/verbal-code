@@ -305,12 +305,13 @@ usable GPU it runs on the CPU.
 
 **On Vulkan** (MCC-231). Measured
 with `scripts/benchmark_cpu.py --markdown` on the reference machine (Ryzen 5
-5600G, RX 9060 XT, Mint 27) on 2026-12-20 (MCC-243), 3.8 s / 15.3 s clips
+5600G, RX 9060 XT, Mint 27) on 2026-12-22 (MCC-261), 3.8 s / 15.3 s clips
 ([Benchmarking](#benchmarking) explains the columns):
 
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 | 56 / 112 | 0.07 / 0.19 | 21 / 32 | 167 | 149 | 166 | 707 | 770 | 0% / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | cpu | 0.5 | 179 / 676 | 1.11 / 4.26 | 0 / 0 | 1194 | 1099 | 1131 | 0 | 0 | 0% / 0% |
 | Parakeet on onnxruntime (removed) | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
 
 On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
@@ -318,13 +319,15 @@ On the personal dictation set (`--set-dir`, 50 recordings of one speaker):
 | Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
 | transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 7.0% | 3.2% | 14 of 50 |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | cpu | 6.9% | 3.2% | 14 of 50 |
 | Parakeet on onnxruntime (removed) | cpu | 6.6% | 4.7% | 15 of 50 |
 
-Measured inside the running app, with the speech worker, idle release and
-reload while speaking, it types in 54 / 113 ms and holds 183 MiB of RAM
-(daemon and worker) and 707 MiB of VRAM; after idle release, 41 MiB and no
-VRAM. See [docs/phase-1-results.md](docs/phase-1-results.md) for Gate 1
-(MCC-243) and [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
+Measured inside the running app, it types 58 / 115 ms after the recording ends
+(the recording runs 300 ms past the hotkey release, `audio.release_tail_ms`).
+It holds 175 MiB of RAM (app and worker) and 707 MiB of VRAM; after idle
+release, 41 MiB and no VRAM. See [docs/phase-2-results.md](docs/phase-2-results.md)
+for Gate 2 (MCC-261), [docs/phase-1-results.md](docs/phase-1-results.md) for
+Gate 1 and [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md)
 for Gate 0 (MCC-227…229).
 
 The installer chooses the Vulkan device and records its UUID in
@@ -856,6 +859,8 @@ between dictations.
 | Engine / model | Device | Load s | Latency ms | CPU s | GPU ms | Peak PSS | Idle PSS | Used PSS | Used VRAM | Peak VRAM | WER |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | Parakeet on onnxruntime (removed) | cpu | 2.1 | 185 / 458 | 1.55 / 3.43 | 0 / 0 | 954 | 744 | 952 | 0 | 0 | 0% / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan (2026-12-22, MCC-261) | 0.5 | 56 / 112 | 0.07 / 0.19 | 21 / 32 | 167 | 149 | 166 | 707 | 770 | 0% / 0% |
+| transcribe_cpp `parakeet-tdt-0.6b-v2` | cpu (2026-12-22, MCC-261) | 0.5 | 179 / 676 | 1.11 / 4.26 | 0 / 0 | 1194 | 1099 | 1131 | 0 | 0 | 0% / 0% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2` (2026-12-20, MCC-239, in-process) | Vulkan Q8_0 | 0.7 | 52 / 121 | 0.07 / 0.20 | 19 / 32 | 138 | 123 | 131 | 707 | 770 | 0% / 0% |
 | transcribe_cpp `parakeet-tdt-0.6b-v2`, model in a worker process (MCC-235; benchmark process + worker) | vulkan | 0.5 | 52 / 110 | 0.07 / 0.18 | 20 / 33 | 176 | 158 | 176 | 707 | 770 | 0% / 0% |
 
@@ -939,6 +944,7 @@ RX 9060 XT, Mint 27): one speaker, the 50 prompts, 5.8 minutes of audio.
 | Engine / model | Device | Raw WER | Typed WER | Typed wrong |
 |---|---|---|---|---|
 | Parakeet TDT 0.6B v2, transcribe.cpp | Vulkan | 7.0% | 3.2% | 14 of 50 |
+| Parakeet TDT 0.6B v2, transcribe.cpp | CPU | 6.9% | 3.2% | 14 of 50 |
 | Parakeet TDT 0.6B v2, onnxruntime (removed) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
 
 Typed WER is what reaches the window. Whisper `large-v3-turbo` typed 2.9% wrong
