@@ -447,17 +447,15 @@ class TestAppIntegration:
             _assert_sample_rate_supported("transcribe_cpp",
                                           {"audio": {"sample_rate": 48000}})
 
-    def test_in_the_model_menu_and_gpu_capable(self):
-        from verbal_code import gpu
+    def test_in_the_model_menu(self):
         from verbal_code.transcriber import AVAILABLE_MODELS
 
         assert AVAILABLE_MODELS["transcribe_cpp"] == ["parakeet-tdt-0.6b-v2"]
-        assert "transcribe_cpp" in gpu.GPU_CAPABLE_ENGINES
         assert set(AVAILABLE_MODELS["transcribe_cpp"]) <= set(gguf_models.GGUF_MODELS)
 
 
 class TestCpuFallback:
-    """MCC-233: Whisper's fallback pattern, to the same model on the CPU."""
+    """MCC-233: the fallback, to the same model on the CPU."""
 
     def test_a_failed_load_falls_back_and_asks_for_one_notice(
             self, fake_tc, model_file, fake_cpu):

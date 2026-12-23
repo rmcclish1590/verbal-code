@@ -43,6 +43,12 @@ RETIRED: dict[str, Retired] = {
                                 "~/.cache/verbal-code/models")),
     "sherpa": Retired("sherpa-onnx", "sherpa-onnx",
                       cache_dirs=("~/.cache/verbal-code/sherpa-onnx",)),
+    # faster-whisper's model table spans these Hugging Face orgs.
+    "whisper": Retired("Whisper", "faster-whisper", hf_models=(
+        "models--Systran--faster-whisper-*",
+        "models--Systran--faster-distil-whisper-*",
+        "models--distil-whisper--distil-*-ct2",
+        "models--mobiuslabsgmbh--faster-whisper-*")),
 }
 
 

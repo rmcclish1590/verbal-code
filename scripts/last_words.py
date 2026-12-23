@@ -10,7 +10,7 @@ and the final three words, of each utterance.
 Every utterance ends in a word that matters. Most prompts end in a spoken
 command ("... is missing period"); the command is cut off and the content
 word before it ("missing") is the last word, so the set measures words,
-not punctuation that Whisper and transcribe_cpp add on their own.
+not punctuation that the engines add on their own.
 
 Variants, each built from the original recording:
 
@@ -92,7 +92,6 @@ SKIPPED_CATEGORIES = ("address",)  # their last "words" are dots and slashes
 DEFAULT_ENGINES = (
     ("transcribe_cpp", "parakeet-tdt-0.6b-v2", "vulkan"),
     ("parakeet", "nemo-parakeet-tdt-0.6b-v2", "cpu"),
-    ("whisper", "large-v3-turbo", "cuda"),
 )
 
 # Spoken commands (verbal_code.injector), dropped from both sides before
@@ -483,7 +482,7 @@ def score_engine(engine: str, model: str, device: str, set_dir: str,
         transcriber = create_transcriber(config)
         transcriber.load_model()
         ran_on = getattr(transcriber, "device", "cpu")
-        if device in ("cuda", "vulkan") and ran_on != device:
+        if device == "vulkan" and ran_on != device:
             raise RuntimeError("fell back to the CPU")
         audio = {b.id: load_wav(os.path.join(set_dir, f"{b.id}.wav"))
                  for b in boundaries}
@@ -530,8 +529,7 @@ def transcribe_set(engine: str, model: str, device: str, set_dir: str,
         config = benchmark_config(engine, model, device, None, overrides)
         transcriber = create_transcriber(config)
         transcriber.load_model()
-        if device in ("cuda", "vulkan") and getattr(transcriber, "device",
-                                                    "cpu") != device:
+        if device == "vulkan" and getattr(transcriber, "device", "cpu") != device:
             raise RuntimeError("fell back to the CPU")
         clips = [(p.id, load_wav(os.path.join(set_dir, f"{p.id}.wav")))
                  for p in load_prompts()
@@ -666,7 +664,7 @@ def format_markdown(results: list[EngineRecall]) -> str:
 
 
 def _engine_spec(value: str) -> tuple[str, str, str]:
-    """``parakeet`` or ``whisper:large-v3-turbo:cuda``."""
+    """``parakeet`` or ``transcribe_cpp:parakeet-tdt-0.6b-v2:cpu``."""
     parts = value.split(":")
     default = next((e for e in DEFAULT_ENGINES if e[0] == parts[0]), None)
     if default is None and len(parts) < 3:
@@ -683,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set-dir", default=DEFAULT_SET_DIR)
     parser.add_argument("--out", help="default: <set dir>/last-words")
     parser.add_argument("--engines", help="comma-separated ENGINE[:MODEL:DEVICE] "
-                        "(default: transcribe_cpp, parakeet, whisper)")
+                        "(default: transcribe_cpp, parakeet)")
     parser.add_argument("--variants", default=",".join(VARIANTS))
     parser.add_argument("--pad", default="0",
                         help="comma-separated seconds of silence to append")

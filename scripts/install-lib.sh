@@ -50,7 +50,7 @@ APP_FILES=("$LAUNCHER" "$DESKTOP_FILE" "$ICON_FILE" "$STAMP_FILE")
 #   a custom dictionary.path or logging.file set in config.yaml
 #   $CACHE_DIR    transcribe.cpp GGUF models
 #                 (gguf/, MCC-230), tray icons
-#   $HF_HUB_DIR   whisper and parakeet models
+#   $HF_HUB_DIR   parakeet models
 USER_DATA_DIRS=("$CONFIG_DIR" "$CACHE_DIR" "$HF_HUB_DIR")
 
 # ── The one supported release (MCC-259) ──
@@ -451,30 +451,10 @@ health_check() {
 # ── Leftovers of the ROCm path (MCC-257) ──
 # Until Parakeet on Vulkan replaced it, Whisper ran on AMD GPUs through a
 # ROCm build of CTranslate2 and, on some cards, 4.6 GB of AMD libraries.
-# This takes both off an install that still has them. It is the only ROCm
-# code left, finds nothing the second time, and touches nothing outside the
-# venv and $VC_DATA_DIR (its launcher line and stamp fields go because
-# install_app_files and write_stamp no longer write them).
+# CTranslate2 goes with Whisper (remove_retired_packages); this deletes the
+# rest. Its launcher line and stamp fields go because install_app_files and
+# write_stamp no longer write them.
 ROCM_LEFTOVERS=("$VC_DATA_DIR/rocm-sdk" "$VC_DATA_DIR/wheels")
-
-rocm_ct2_installed() {
-    grep -rqs --include='libctranslate2*' libamdhip64 \
-        "$VENV_DIR"/lib/python*/site-packages/ctranslate2*
-}
-
-# Puts PyPI's CTranslate2 of the same version back. Returns 1 when it can't
-# (update.sh then rolls back): the ROCm build doesn't import without the
-# libraries remove_rocm_files deletes.
-replace_rocm_ct2() {
-    local version
-    rocm_ct2_installed || return 0
-    version=$("$PYTHON" -m pip show ctranslate2 2>/dev/null \
-        | sed -n 's/^Version: //p') || true
-    info "Replacing the ROCm build of CTranslate2 with PyPI's..."
-    pip_install --quiet --force-reinstall --no-deps \
-        "ctranslate2${version:+==$version}" || return 1
-    ! rocm_ct2_installed
-}
 
 # Prints the size in MB of the directories remove_rocm_files deletes, or
 # nothing when there are none.
@@ -563,7 +543,7 @@ record_vulkan_device() {
     fi
 }
 
-# Offers an install on Whisper or Parakeet on the CPU the move to
+# Offers an install on Parakeet on the CPU the move to
 # Parakeet on the GPU, once (MCC-255). Runs after the update is complete, so
 # neither a no, a failed download nor Ctrl-C can undo it: the trap keeps
 # this shell alive while the child gets the signal. Never fatal.

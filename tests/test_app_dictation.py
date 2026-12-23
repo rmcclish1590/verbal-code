@@ -926,157 +926,26 @@ class TestAddressDictionaryIntegration:
         assert (entry.term, entry.source, entry.enabled) == ("McClish", "manual", True)
 
 
-class TestGpuFallbackMidSession:
-    """MCC-197: a GPU failure during a dictation must not lose it."""
+class _FallenBack(_FakeTranscriber):
+    """A transcriber on its CPU fallback that can go back to the GPU
+    (tests/test_transcribe_cpp.py covers the real one)."""
 
-    @pytest.fixture
-    def whisper_on_gpu(self, monkeypatch):
-        import sys
-        import types
+    device = "cpu"
+    gpu_retry_pending = True
 
-        from verbal_code.transcriber import WhisperTranscriber
+    def retry_gpu(self):
+        self.device = "vulkan"
+        return True
 
-        devices: list[str] = []
 
-        class WhisperModel:
-            def __init__(self, model_size, **kwargs):
-                self.device = kwargs["device"]
-                devices.append(self.device)
-
-        class BatchedInferencePipeline:
-            def __init__(self, model):
-                self.model = model
-
-            def transcribe(self, audio, **kwargs):
-                if self.model.device == "cuda" and kwargs.get("beam_size") != 1:
-                    raise RuntimeError("HIP error: an illegal memory access")
-                seg = types.SimpleNamespace(text="hello world")
-                info = types.SimpleNamespace(language="en", language_probability=1.0)
-                return [seg], info
-
-        module = types.SimpleNamespace(
-            WhisperModel=WhisperModel,
-            BatchedInferencePipeline=BatchedInferencePipeline,
-        )
-        monkeypatch.setitem(sys.modules, "faster_whisper", module)
-        monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
-                            lambda: (1, ""))
-        monkeypatch.setattr(WhisperTranscriber, "_gpu_label", lambda self: "idx 0")
-        monkeypatch.setattr(WhisperTranscriber, "_vram_shortfall", lambda self: None)
-        transcriber = WhisperTranscriber(cpu_threads=2)
-        transcriber.load_model()
-        assert transcriber.device == "cuda"
-        return transcriber, devices
-
-    def test_dictation_is_retried_on_cpu_and_later_ones_stay_there(
-        self, whisper_on_gpu
-    ):
-        transcriber, devices = whisper_on_gpu
-        app = _make_app(_speech(), transcriber)
-
-        app._on_dictation_stop()
-
-        assert app.injector.injected == ["Hello world "]
-        assert app.tray.states[-1] == "idle"
-        assert transcriber.device == "cpu"
-        # The notification names the cause (MCC-206), and the tray shows CPU.
-        assert app.tray.notifications == [
-            "Whisper is running on the CPU: GPU transcription failed "
-            "(RuntimeError: HIP error: an illegal memory access) "
-            "(run verbal-code --doctor)"
-        ]
-        assert app.tray.device == "CPU"
-        assert not transcriber.gpu_retry_pending  # not a low-VRAM cause
-
-        # The next dictation runs on the CPU model; no second notification.
-        app.capture = _FakeCapture(_speech())
-        app._recording = True
-        app._on_dictation_stop()
-        # (Capitalisation carries across dictations: no sentence end yet.)
-        assert app.injector.injected == ["Hello world ", "hello world "]
-        assert devices == ["cuda", "cpu"]
-        assert len(app.tray.notifications) == 1
-
+class TestGpuRetry:
     def test_engines_without_gpu_never_notify(self):
         app = _make_app(_speech(), _FakeTranscriber(text="hello world"))
         app._on_dictation_stop()
         assert app.tray.notifications == []
 
-
-class _InlineThread:
-    """threading.Thread stand-in that runs the target on start()."""
-
-    def __init__(self, target, args=(), daemon=None):
-        self._target, self._args = target, args
-
-    def start(self):
-        self._target(*self._args)
-
-
-class TestNoSilentCpuFallback:
-    """MCC-206: device indicator, notification under auto, GPU retry and
-    gpu_required, end to end through the app."""
-
-    LOW = 16 * 1024**3 - 200 * 1024**2
-
-    @pytest.fixture
-    def gpu(self, monkeypatch):
-        import sys
-
-        from tests.test_transcriber import _fake_detect, _GpuFakeWhisper
-        from verbal_code.transcriber import WhisperTranscriber
-
-        fake = _GpuFakeWhisper()
-        monkeypatch.setitem(sys.modules, "faster_whisper", fake.module)
-        monkeypatch.setattr("verbal_code.transcriber.cuda_device_count",
-                            lambda: (1, ""))
-        monkeypatch.setattr(WhisperTranscriber, "_gpu_label", lambda self: "idx 0")
-        fake.vram = {"total": 16 * 1024**3, "used": 1024**3}
-        _fake_detect(monkeypatch, fake.vram)
-        monkeypatch.setattr("verbal_code.app.threading.Thread", _InlineThread)
-        return fake
-
-    def test_low_vram_under_auto_notifies_once_then_returns_to_gpu(self, gpu):
-        from verbal_code.transcriber import WhisperTranscriber
-
-        gpu.vram["used"] = self.LOW
-        transcriber = WhisperTranscriber(cpu_threads=2)
-        transcriber.load_model()
-        app = _make_app(_speech(), transcriber)
-        app._refresh_device()
-        app._report_gpu_fallback()  # what start() does after the load
-        assert app.tray.device == "CPU"
-        assert len(app.tray.notifications) == 1
-        assert app.tray.notifications[0].startswith(
-            "Whisper is running on the CPU: not enough free GPU memory")
-
-        # Still short after a dictation: stays on CPU, no new notification.
-        app._on_dictation_stop()
-        assert app.injector.injected == ["Heard on cpu "]
-        assert transcriber.device == "cpu" and len(app.tray.notifications) == 1
-
-        # VRAM frees up: the retry after the next dictation moves to the GPU.
-        gpu.vram["used"] = 1024**3
-        app.capture = _FakeCapture(_speech())
-        app._recording = True
-        app._on_dictation_stop()
-        assert app.injector.injected[-1] == "heard on cpu "  # this one: CPU
-        assert transcriber.device == "cuda"
-        assert app.tray.device == "GPU"
-        assert app.tray.notifications[-1] == "Whisper is back on the GPU"
-
-        app.capture = _FakeCapture(_speech())
-        app._recording = True
-        app._on_dictation_stop()
-        assert app.injector.injected[-1] == "heard on cuda "
-
-    def test_no_retry_while_a_dictation_is_in_flight(self, gpu):
-        from verbal_code.transcriber import WhisperTranscriber
-
-        gpu.vram["used"] = self.LOW
-        transcriber = WhisperTranscriber(cpu_threads=2)
-        transcriber.load_model()
-        gpu.vram["used"] = 1024**3
+    def test_no_retry_while_a_dictation_is_in_flight(self):
+        transcriber = _FallenBack()
         app = _make_app(_speech(), transcriber)
         for flag in ("_recording", "_processing"):
             app._recording = app._processing = False
@@ -1085,55 +954,9 @@ class TestNoSilentCpuFallback:
             assert transcriber.device == "cpu"
         app._recording = app._processing = False
         app._retry_gpu()
-        assert transcriber.device == "cuda"
-
-    def test_gpu_required_dictation_ends_with_a_visible_error(self, gpu):
-        from verbal_code.transcriber import WhisperTranscriber
-
-        transcriber = WhisperTranscriber(cpu_threads=2, gpu_required=True)
-        transcriber.load_model()
-        gpu.fail_transcribe_on_cuda = True
-        app = _make_app(_speech(), transcriber)
-
-        app._on_dictation_stop()
-        assert app.injector.injected == []
-        assert app.tray.states[-1] == "error"
-        assert app.tray.device == "none"
-        assert app.tray.notifications[-1].startswith(
-            "GPU required but unavailable: GPU transcription failed")
-        assert "cpu" not in gpu.devices()
-
-        # The next dictation retries the GPU.
-        gpu.fail_transcribe_on_cuda = False
-        app.capture = _FakeCapture(_speech())
-        app._recording = True
-        app._on_dictation_stop()
-        assert app.injector.injected == ["Heard on cuda "]
+        assert transcriber.device == "vulkan"
         assert app.tray.device == "GPU"
-
-    def test_gpu_required_at_startup_keeps_the_app_running(self, gpu):
-        from verbal_code.transcriber import WhisperTranscriber
-
-        gpu.vram["used"] = self.LOW
-        app = _make_app(_speech(), WhisperTranscriber(gpu_required=True))
-        app.config = {"stt": {"engine": "whisper"}}
-        app._tray_enabled = True
-        app.tray.start = lambda: None
-
-        class Hotkey:
-            started = False
-
-            def start(self):
-                Hotkey.started = True
-
-        app.hotkey = Hotkey()
-        app._hotkey_modifiers, app._hotkey_key, app._hotkey_mode = (
-            ["ctrl"], "alt", "hold")
-        app.start()
-        assert Hotkey.started
-        assert app.tray.states[-1] == "error" and app.tray.device == "none"
-        assert "GPU required but unavailable" in app.tray.notifications[-1]
-        assert gpu.devices() == []
+        assert app.tray.notifications == ["Parakeet is back on the GPU"]
 
 
 class _BadFileTranscriber(_FakeTranscriber):

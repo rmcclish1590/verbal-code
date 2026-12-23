@@ -100,26 +100,26 @@ class TestModelMenu:
     def test_set_model_moves_the_check_mark(self):
         tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [])
         root = tray._build_model_submenu()
-        model = AVAILABLE_MODELS["whisper"][1]
+        model = AVAILABLE_MODELS["parakeet"][1]
 
-        tray.set_model("whisper", model)
+        tray.set_model("parakeet", model)
 
         checked = [label for label in _labels(root) if label.startswith("✓")]
-        size = footprint_label("whisper", model, False)
-        assert checked == [f"✓ whisper: {model} · {size} (CPU)"]
+        size = footprint_label("parakeet", model, False)
+        assert checked == [f"✓ parakeet: {model} · {size} (CPU)"]
 
     def test_clicks_dispatch_except_on_the_current_model(self):
         selected: list[tuple[str, str]] = []
-        tray = _tray(("whisper", "distil-small.en"), selected)
+        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), selected)
         tray._build_model_submenu()
         items = tray._model_items
 
-        items[("whisper", "distil-small.en")].activate()  # already active
-        items[("whisper", "small.en")].activate()
+        items[("parakeet", "nemo-parakeet-tdt_ctc-110m")].activate()  # already active
+        items[("transcribe_cpp", "parakeet-tdt-0.6b-v2")].activate()
         items[("parakeet", "nemo-parakeet-tdt-0.6b-v3")].activate()
 
         assert selected == [
-            ("whisper", "small.en"),
+            ("transcribe_cpp", "parakeet-tdt-0.6b-v2"),
             ("parakeet", "nemo-parakeet-tdt-0.6b-v3"),
         ]
 
@@ -130,22 +130,23 @@ class TestGpuLabel:
         return [label for label in _labels(root) if ": " in label]
 
     def test_every_entry_says_gpu_or_cpu(self):
-        tray = _tray(("whisper", "distil-small.en"), [],
-                     gpu_engines=frozenset({"whisper"}))
+        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), [],
+                     gpu_engines=frozenset({"transcribe_cpp"}))
         labels = self._model_labels(tray._build_model_submenu())
         assert labels
         for label in labels:
             engine = label.split(": ")[0].strip().lstrip("✓ ")
-            suffix = " (GPU)" if engine == "whisper" else " (CPU)"
+            suffix = " (GPU)" if engine == "transcribe_cpp" else " (CPU)"
             assert label.endswith(suffix), label
 
     def test_everything_is_cpu_without_gpu(self):
-        root = _tray(("whisper", "distil-small.en"), [])._build_model_submenu()
+        tray = _tray(("parakeet", "nemo-parakeet-tdt_ctc-110m"), [])
+        root = tray._build_model_submenu()
         labels = self._model_labels(root)
         assert not any("(GPU)" in label for label in labels)
         assert all(label.endswith(" (CPU)") for label in labels)
 
-    def test_labels_follow_the_engine_set_not_whisper(self):
+    def test_labels_follow_the_engine_set(self):
         """A future GPU engine (MCC-213) is labelled from the set alone."""
         tray = _tray(("parakeet", "nemo-parakeet-tdt-0.6b-v2"), [],
                      gpu_engines=frozenset({"parakeet"}))
@@ -153,7 +154,7 @@ class TestGpuLabel:
         assert any(label.startswith("✓ parakeet") and label.endswith("(GPU)")
                    for label in labels)
         assert all(label.endswith("(CPU)") for label in labels
-                   if "whisper:" in label)
+                   if "transcribe_cpp:" in label)
 
 
 class TestDeviceIndicator:
@@ -162,17 +163,18 @@ class TestDeviceIndicator:
     def test_status_line_follows_set_device(self):
         from verbal_code.tray import _model_label
 
-        assert _model_label("whisper", "large-v3-turbo") == \
-            "Engine: whisper · large-v3-turbo"
-        assert _model_label("whisper", "large-v3-turbo", "GPU").endswith("· on GPU")
+        assert _model_label("transcribe_cpp", "parakeet-tdt-0.6b-v2") == \
+            "Engine: transcribe_cpp · parakeet-tdt-0.6b-v2"
+        assert _model_label("transcribe_cpp", "x", "GPU").endswith("· on GPU")
         assert _model_label("parakeet", "x", "CPU").endswith("· on CPU")
-        assert _model_label("whisper", "x", "none").endswith("· not loaded")
+        assert _model_label("transcribe_cpp", "x", "none").endswith("· not loaded")
 
     def test_set_device_updates_the_model_item(self):
-        tray = _tray(("whisper", "large-v3-turbo"), [])
+        tray = _tray(("transcribe_cpp", "parakeet-tdt-0.6b-v2"), [])
         tray._model_item = _FakeMenuItem(label="")
         tray.set_device("GPU")
-        assert tray._model_item.label == "Engine: whisper · large-v3-turbo · on GPU"
+        assert tray._model_item.label == (
+            "Engine: transcribe_cpp · parakeet-tdt-0.6b-v2 · on GPU")
         tray.set_device("CPU")
         assert tray._model_item.label.endswith("· on CPU")
         tray.set_model("parakeet", "nemo-parakeet-tdt-0.6b-v2")

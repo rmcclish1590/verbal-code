@@ -549,6 +549,16 @@ below as MCC-NN).
   of after each pause, and got 4.0% of words wrong on the reference recordings
   against sherpa Kroko's 7.6%. **Live typing now needs a Vulkan GPU.** To keep
   sherpa: `git checkout 3a04346 && ./install.sh`.
+- The Whisper engine, with CTranslate2 and the NVIDIA CUDA path
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). Parakeet on
+  Vulkan runs on NVIDIA GPUs too, three to five times faster than Whisper
+  `large-v3-turbo` did on the reference GPU. Whisper typed slightly more
+  accurately there: 2.9% of words wrong against 3.4%. It was also the engine
+  with the most languages; what is left is English, plus the 24 European
+  languages of `nemo-parakeet-tdt-0.6b-v3`. To keep it:
+  `git checkout 3a04346 && ./install.sh`.
+- `./install.sh`'s menu option 4 ("another engine or model"). The other numbers
+  are unchanged.
 
 ### Fixed
 

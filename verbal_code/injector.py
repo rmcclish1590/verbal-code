@@ -405,7 +405,7 @@ _COMMAND_PHRASES: list[tuple[str, str]] = [
 
 _MARKS = ".,!?;:"
 # A command word, plus whatever the engine wrote around it, typed as the
-# command's own mark (MCC-245). Engines that punctuate (Parakeet, Whisper)
+# command's own mark (MCC-245). Engines that punctuate (Parakeet)
 # often hear "comma" and write "base, comma, run": one mark the engine put
 # directly before the word (with the space after it) and one directly after
 # it belong to the command. A mark that is part of a run, such as an

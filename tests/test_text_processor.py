@@ -99,7 +99,7 @@ class TestPunctuationCommands:
 
     def test_stt_punctuation_on_command_word_not_doubled(self):
         tp = TextProcessor()
-        # Whisper often emits "period." with its own punctuation attached.
+        # Engines often emit "period." with its own punctuation attached.
         assert tp.process("hello period.") == "Hello. "
 
     def test_commands_case_insensitive(self):

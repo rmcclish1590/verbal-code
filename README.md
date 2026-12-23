@@ -87,7 +87,7 @@ yet (their defaults apply; your config is never rewritten for them).
 
 #### Moving to Parakeet on the GPU
 
-If your config selects Whisper or Parakeet on the CPU and the machine
+If your config selects Parakeet on the CPU and the machine
 has a usable Vulkan GPU, an update run in a terminal offers once to move you
 to Parakeet on the GPU (`stt.engine: transcribe_cpp`), with the measured
 difference. On a yes it downloads and checks the model (730 MB) first, then
@@ -155,18 +155,9 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 
 ```yaml
 stt:
-  engine: "parakeet"   # or "whisper", "transcribe_cpp"
+  engine: "parakeet"   # or "transcribe_cpp"
   streaming_enabled: false  # type while you speak (see Live typing below)
   cpu_threads: 6       # optional; default = one per physical CPU core
-  whisper:
-    model: "distil-small.en" # see table below
-    device: "auto"           # auto|cpu|cuda — "cuda" is an NVIDIA GPU
-    compute_type: "auto"     # auto = float16 on GPU, int8 on CPU
-    device_index: 0          # which GPU, when there are several
-    language: "en"
-    beam_size: 2          # 2 = fast; 5 = slightly more accurate, ~2x slower on CPU
-    batch_size: 8            # parallel-decode batch for the batched pipeline
-    initial_prompt: ""       # vocabulary hint, e.g. names/jargon to spell
   parakeet:
     model: "nemo-parakeet-tdt-0.6b-v2"  # or "nemo-parakeet-tdt-0.6b-v3" (multilingual),
                                         # "nemo-parakeet-tdt_ctc-110m" (small, fast)
@@ -189,8 +180,7 @@ it transcribes the whole time you are recording.
   stream. The 731 MB file is downloaded once. It is under the
   [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
   not CC-BY-4.0.
-- **parakeet** and **whisper** can't, so the setting has no
-  effect there.
+- **parakeet** can't, so the setting has no effect there.
 
 With transcribe_cpp the finished text is the same as if the dictation had been
 processed in one piece: commands, dictionary terms and addresses work, also
@@ -219,12 +209,10 @@ transcribed on the CPU after you release the hotkey.
 app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
 "toggle"` to see text while you speak; in hold mode it is typed on release.
 
-**Whisper models** (accuracy vs speed):
+**Engines:**
 
-- **whisper** — batched single-pass on release; widest model choice.
-- **parakeet** (default without a Vulkan GPU) — NVIDIA Parakeet TDT (INT8, onnxruntime): faster and more
-  accurate than Whisper's distil models on CPU, with punctuation and
-  capitalisation. Batch on release; recordings over 25s are split at pauses.
+- **parakeet** (default without a Vulkan GPU) — NVIDIA Parakeet TDT (INT8, onnxruntime): with
+  punctuation and capitalisation. Batch on release; recordings over 25s are split at pauses.
   The installer downloads it from Hugging Face (~660 MB; the 110M model is
   ~140 MB).
 - **transcribe_cpp** — Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
@@ -237,16 +225,10 @@ app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
   3.8 / 15 s dictation, 1.1 GB of RAM, the same accuracy), retries the dictation there so no text is lost, shows
   one notification with the reason, and tries the GPU again after later
   dictations. The tray then says "on CPU". `gpu_required: true` turns the
-  fallback into an error instead, as for Whisper. With a Vulkan GPU it is the default
+  fallback into an error instead. With a Vulkan GPU it is the default
   and installs its two wheels by pinned SHA-256; the 730 MB model file is
   downloaded into `~/.cache/verbal-code/gguf/` and checked (size and
   SHA-256) before its first load.
-
-With whisper, transcription runs as a single batched pass on release via faster-whisper's
-`BatchedInferencePipeline`, which segments the audio with Silero VAD and decodes
-segments in parallel — several times faster than a sequential pass on multi-segment
-audio. `condition_on_previous_text` is disabled to avoid repetition/hallucination
-loops on short dictations.
 
 **Recommended presets.** The installer picks the first one when it finds a
 usable Vulkan GPU, and the second one otherwise.
@@ -275,7 +257,7 @@ stt:
   streaming_enabled: true
 ```
 
-transcribe_cpp uses the GPU through Vulkan, and Whisper can use an NVIDIA GPU.
+transcribe_cpp uses the GPU through Vulkan.
 The parakeet engine always runs on the CPU and in
 system RAM. The tray's Model menu marks every model
 "(GPU)" or "(CPU)" to match. If you have a Vulkan GPU but an engine running on
@@ -283,8 +265,8 @@ the CPU, `verbal-code --doctor` ends with the command to switch, and the tray
 says so once (it never changes your config by itself). An existing install
 keeps its engine across `./update.sh`.
 
-`stt.cpu_threads` (1–256) sets the inference threads for parakeet and
-whisper; leave it unset to use one thread per physical CPU core.
+`stt.cpu_threads` (1–256) sets the inference threads on
+the CPU; leave it unset to use one thread per physical CPU core.
 
 **Memory tuning** (MCC-211). Measured on a Ryzen 5 5600G with an RX 9060 XT,
 host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
@@ -298,8 +280,7 @@ host PSS in use after a dictation, latency for 3.8 s / 15.4 s clips:
 | `MALLOC_ARENA_MAX=2` | 1378 MB, 176/456 ms | not set: no benefit |
 
 The pinned mmap threshold stops glibc from moving large buffers into the
-heap, where freed model memory gets stuck. Whisper on an NVIDIA GPU uses 2 CPU
-threads unless `stt.cpu_threads` is set.
+heap, where freed model memory gets stuck.
 `verbal-code --doctor` prints the effective `MALLOC_ARENA_MAX` and
 `MALLOC_MMAP_THRESHOLD_`. Each engine's library is
 imported only when that engine is selected.
@@ -362,30 +343,11 @@ dictation.
 model switch) also hands freed heap back to the system with glibc's
 `malloc_trim`.
 
-**Whisper models** (accuracy vs speed). For English the `.en` / `distil` variants
-are more accurate than the multilingual models at the same size:
-
-| Model             | Size   | Speed   | Accuracy | Best for                     |
-|-------------------|--------|---------|----------|------------------------------|
-| tiny.en           | ~75MB  | Fastest | Fair     | Quick notes, weak CPUs       |
-| base.en           | ~140MB | Fast    | Good     | General use                  |
-| distil-small.en   | ~330MB | Medium  | Better   | Default — balanced on CPU    |
-| small.en          | ~460MB | Medium  | Better+  | Emails, messages             |
-| distil-medium.en  | ~790MB | Slower  | Better+  | More accuracy on CPU         |
-| distil-large-v3.5 | ~1.5GB | Slow    | Great    | Best Whisper accuracy on CPU |
-| large-v3-turbo    | ~1.6GB | Slow    | Great    | An NVIDIA GPU, or patience   |
-
-Whisper runs one CTranslate2 thread per physical CPU core (6 on a Ryzen 5
-5600G) instead of CTranslate2's default of 4. With an NVIDIA GPU it runs
-there instead; see [GPU acceleration](#gpu-acceleration).
-
 ## GPU acceleration
 
 The transcribe_cpp engine runs Parakeet on any GPU with a Vulkan driver: AMD,
 NVIDIA or Intel. It is what `./install.sh` sets up and selects when it finds
-such a GPU. Whisper can use an NVIDIA GPU, and nothing else: on an AMD GPU it
-runs on the CPU (see [below](#whisper-on-the-gpu)). The parakeet (onnx)
-engine runs on the CPU. Without a usable GPU
+such a GPU. The parakeet (onnx) engine runs on the CPU. Without a usable GPU
 everything works on the CPU.
 
 **Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
@@ -440,71 +402,38 @@ installer never installs a GPU driver.
 
 **Checking it.** `verbal-code --doctor` lists the Vulkan devices, the driver,
 the model files, your running app's memory (RSS, PSS and VRAM, the app and its
-speech worker apart) and the device Whisper would use. It ends with a verdict:
+speech worker apart). It ends with a verdict:
 `GPU OK`, `CPU (…)` with the reason, or `CPU (GPU problem: …, fix: …)`. It exits
 1 when the selected engine should use the GPU and can't. It prints "not
 running" when the app isn't started and "unknown" for any figure it can't
 read. Watch `amdgpu_top` or `nvidia-smi` during a dictation to see the GPU
 work.
 
-### Whisper on the GPU
-
-Whisper runs on CTranslate2, from PyPI. That build uses the CPU or an NVIDIA
-GPU. For an NVIDIA GPU it needs the driver (`nvidia-smi` works) and the CUDA 12
-cuBLAS and cuDNN 9 libraries, either system-wide or as the
-`nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip packages (see
-[faster-whisper's GPU notes](https://github.com/SYSTRAN/faster-whisper#gpu)).
-
-**On an AMD GPU, Whisper runs on the CPU** (MCC-257). With `device: "auto"` the
-app says so once per start and names Parakeet on Vulkan as the engine that uses
-the GPU; `device: "cpu"` silences that. `./update.sh` removes what earlier
-versions installed to run Whisper on AMD GPUs, and prints the space it freed.
-Whisper's models stay selectable in the tray and the installer.
-
-**Config.** `auto` (the default) uses an NVIDIA GPU when there is a usable one
-and the CPU otherwise. `cuda` insists on the GPU: if it can't be used, Whisper
-still falls back to CPU so dictation works, but it logs an error. **To never
-run on the CPU,** set `gpu_required: true` (with `device` `auto` or `cuda`): a
-GPU problem then loads no CPU model at all, the tray goes to the error state
-with the reason, and the next dictation tries the GPU again.
-`compute_type: auto` picks float16 on GPU (fastest) and int8 on CPU; an
-explicit value is always used as given. `device_index` picks a GPU when there
-are several. **To force the CPU,** set `device: "cpu"`.
-
-**When something goes wrong** Whisper falls back to CPU, logs one line
-saying why, and shows one tray notification naming the cause, under
-`device: auto` too (MCC-206). A machine with no GPU at all stays silent.
-The causes: the GPU failed to load or warm up, it ran out of memory during
-a dictation (that dictation is retried on CPU, then the session stays on
-CPU), or not enough VRAM is free. The tray menu's status line always shows
-where the model runs ("on GPU" or "on CPU"). When the cause was too little
-free VRAM, Whisper re-checks after each dictation and moves back to the GPU
-once there is room ("Whisper is back on the GPU"). There's no need to restart.
-If the GPU then fails to load with the VRAM free, Whisper stays on CPU until
-the model next reloads (a model switch or a restart). Any other cause keeps the
-session on CPU.
+**When something goes wrong** the app transcribes on the CPU, logs one line
+saying why, and shows one notification naming the cause. The tray menu's status
+line always shows where the model runs ("on GPU" or "on CPU"). The GPU is tried
+again after later dictations. There's no need to restart.
 
 - *Not enough free GPU memory:* another GPU app is holding VRAM, often
   Ollama, which keeps models loaded for a while. Free it with
   `ollama stop <model>`, or set a shorter `OLLAMA_KEEP_ALIVE`.
-- *Garbage output or memory faults:* export another CTranslate2 allocator,
-  `CT2_CUDA_ALLOCATOR=cuda_malloc_async` or `cub_caching`.
-- *Several GPUs:* `stt.whisper.device_index` or `CUDA_VISIBLE_DEVICES` chooses
-  which one.
+- *Never run on the CPU:* set `stt.transcribe_cpp.gpu_required: true`. A GPU
+  problem then loads no CPU model, the tray goes to the error state with the
+  reason, and the next dictation tries the GPU again.
+- *Always run on the CPU:* set `stt.transcribe_cpp.device: "cpu"`.
 
 ### Audio
 
 ```yaml
 audio:
-  sample_rate: 16000   # must stay 16000 for the whisper engine
+  sample_rate: 16000   # must stay 16000 for transcribe_cpp
   channels: 1
   chunk_size: 1024
   device: null         # null = default mic, or device index
   release_tail_ms: 300 # keep recording this long after the release (0-2000)
 ```
 
-The whisper engine requires 16 kHz input (faster-whisper does not resample raw
-audio); the app refuses to start with another rate.
+The transcribe_cpp engine requires 16 kHz input; the app refuses to start with another rate.
 
 `release_tail_ms` keeps the microphone recording for a moment after you
 release the hotkey (or press it again in toggle mode). Most people let go
@@ -589,8 +518,7 @@ vad:
 ```
 
 Before batch transcription, leading and trailing silence is trimmed with a
-lightweight energy-based detector (no extra dependencies). Whisper additionally
-segments speech internally with faster-whisper's built-in Silero VAD. A
+lightweight energy-based detector (no extra dependencies). A
 recording with no frame louder than `trim_threshold_db` skips transcription
 entirely, and the start is cut 150 ms before the first such frame. Raise the
 threshold towards `-30` in noisy environments, or lower it towards `-50` if
@@ -798,7 +726,6 @@ starts and when it crashes. Use the line to see where memory goes, for
 example when switching models from the tray:
 
 ```
-2026-11-29 09:48:36,695 [INFO] verbal_code: Memory at startup: engine=whisper model=large-v3-turbo device=cuda daemon pss=301 MiB rss=316 MiB vram=2287 MiB | worker none
 2026-12-20 10:12:03,114 [INFO] verbal_code: Memory after worker start: engine=transcribe_cpp model=parakeet-tdt-0.6b-v2 device=vulkan daemon pss=28 MiB rss=40 MiB vram=0 MiB | worker pid 899248 pss=127 MiB rss=160 MiB vram=705 MiB
 2026-12-20 10:13:03,201 [INFO] verbal_code: Memory after idle release: engine=transcribe_cpp model=parakeet-tdt-0.6b-v2 device=vulkan daemon pss=30 MiB rss=39 MiB vram=0 MiB | worker none
 ```
@@ -903,7 +830,7 @@ verbal-code/
     ├── hotkeys.py       # Global hotkey listener (pynput)
     ├── injector.py      # Text injection (xdotool/clipboard/ydotool)
     ├── address_itn.py   # Spoken email/URL to written form (inverse text normalization)
-    ├── transcriber.py   # STT engines (faster-whisper, parakeet, transcribe.cpp)
+    ├── transcriber.py   # STT engines (parakeet, transcribe.cpp)
     └── tray.py          # System tray indicator (GTK3, Ayatana/AppIndicator)
 ```
 
@@ -932,17 +859,14 @@ process VRAM), and, given a reference transcript, word error rate.
 VENV=~/.local/share/verbal-code/venv/bin
 $VENV/python scripts/benchmark_cpu.py --record                 # record a 5s + 15s clip
 $VENV/python scripts/benchmark_cpu.py --wav a.wav --wav b.wav  # or use WAV files
-$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines parakeet,whisper
-$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines whisper \
-    --device cpu,cuda --json results.json                     # Whisper on CPU and GPU
+$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines parakeet
+$VENV/python scripts/benchmark_cpu.py --wav a.wav --engines transcribe_cpp \
+    --device vulkan,cpu --json results.json                   # on the GPU and the CPU
 ```
 
-`--device` takes `cpu`, `cuda` or `cpu,cuda` (default `cpu`). `cuda` runs
-Whisper on an NVIDIA GPU; the other engines
-are CPU-only and run when `cpu` is listed, except transcribe_cpp, which
-always runs once on its Vulkan GPU. Without a usable GPU the GPU rows
-are skipped with the reason, and a GPU row whose model fell back to the CPU
-is reported as skipped, never as a GPU result. Idle PSS is read after the
+`--device` takes `vulkan`, `cpu` or `vulkan,cpu`. The default runs transcribe_cpp
+on its GPU and parakeet on the CPU, the only place it runs. A GPU row whose
+model fell back to the CPU is reported as skipped, never as a GPU result. Idle PSS is read after the
 model has loaded and warmed up; the peaks are sampled through load and every
 run. `--json` writes every raw number. `--soak N` runs N more dictations per model
 after the timed runs and prints idle PSS and VRAM before and after,
@@ -1041,9 +965,6 @@ $VENV/python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dicta
     --engines parakeet --models nemo-parakeet-tdt-0.6b-v2    # score an engine on it
 ```
 
-Score GPU Whisper in a separate run with `--device cuda` (`--device cpu,cuda`
-would also run every Whisper model on the CPU, which takes about 15 minutes).
-
 `--record-set [DIR]` shows each prompt and records it from the microphone in
 `audio.device` of your config, at 16 kHz mono. You can play a take back and
 redo it before keeping it. Too-short, silent and clipped takes get a warning.
@@ -1079,7 +1000,7 @@ RX 9060 XT, Mint 27): one speaker, the 50 prompts, 5.8 minutes of audio.
 | Parakeet TDT 0.6B v2 (`nemo-parakeet-tdt-0.6b-v2`) | CPU (INT8) | 6.6% | 4.7% | 15 of 50 |
 
 Typed WER is what reaches the window. Whisper `large-v3-turbo` typed 2.9% wrong
-when it still ran on this GPU (removed in MCC-257). The two Vulkan engines measured on the same recordings are in
+on the same GPU, before it was removed (MCC-257, MCC-260). The two Vulkan engines measured on the same recordings are in
 [docs/transcribe-cpp-vulkan-spike.md](docs/transcribe-cpp-vulkan-spike.md).
 
 ### Last-word recall
@@ -1093,7 +1014,7 @@ word, and the last three.
 
 ```bash
 $VENV/python scripts/last_words.py build    # once: find the word boundaries
-$VENV/python scripts/last_words.py score    # transcribe_cpp, parakeet, whisper
+$VENV/python scripts/last_words.py score    # transcribe_cpp, parakeet
 ```
 
 The method, the baseline and each fix's numbers are in
@@ -1106,8 +1027,7 @@ The method, the baseline and each fix's numbers are in
 - Python 3.14
 - A working microphone
 - The [system packages](#system-packages) below (`install.sh` installs them)
-- Optional GPU acceleration: a GPU with a Vulkan driver, or for Whisper an
-  NVIDIA GPU with the CUDA 12 libraries (see [GPU acceleration](#gpu-acceleration))
+- Optional GPU acceleration: a GPU with a Vulkan driver (see [GPU acceleration](#gpu-acceleration))
 
 ### Wayland
 
@@ -1172,7 +1092,7 @@ On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, check t
 The evdev listener needs read access to `/dev/input`. Add your user to the `input` group (`sudo usermod -aG input $USER`), log out and back in. The log says which listener is in use at startup.
 
 **"Model not found" error:**
-The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet) or `~/.cache/verbal-code/gguf/` (transcribe_cpp).
+The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Parakeet) or `~/.cache/verbal-code/gguf/` (transcribe_cpp).
 
 **High latency:**
 Switch to a smaller model (`tiny` or `base`). With a GPU, switch to Parakeet on Vulkan (`transcribe_cpp`; see [GPU acceleration](#gpu-acceleration)).

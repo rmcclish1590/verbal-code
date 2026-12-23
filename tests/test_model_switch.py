@@ -56,7 +56,8 @@ class _FakeTranscriber:
 
 def _make_app(tmp_path, fail_load=False, recording=False, monkeypatch=None):
     app = object.__new__(VerbalCode)
-    app.config = {"stt": {"engine": "whisper", "whisper": {"model": "distil-small.en"}}}
+    app.config = {"stt": {"engine": "parakeet",
+                          "parakeet": {"model": "nemo-parakeet-tdt_ctc-110m"}}}
     app._config_path = str(tmp_path / "config.yaml")
     app.tray = _FakeTray()
     app._TrayState = _FakeTrayState
@@ -92,23 +93,23 @@ class TestModelSwitch:
     def test_switch_swaps_transcriber_and_persists(self, tmp_path, monkeypatch):
         app = _make_app(tmp_path, monkeypatch=monkeypatch)
         old = app.transcriber
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         assert app.transcriber is not old
         assert app.transcriber.loaded
-        assert app.config["stt"]["whisper"]["model"] == "small.en"
-        assert app.tray.model == ("whisper", "small.en")
+        assert app.config["stt"]["parakeet"]["model"] == "nemo-parakeet-tdt-0.6b-v3"
+        assert app.tray.model == ("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert app.tray.states[-1] == "idle"
 
         with open(app._config_path) as f:
             saved = yaml.safe_load(f)
-        assert saved["stt"]["engine"] == "whisper"
-        assert saved["stt"]["whisper"]["model"] == "small.en"
+        assert saved["stt"]["engine"] == "parakeet"
+        assert saved["stt"]["parakeet"]["model"] == "nemo-parakeet-tdt-0.6b-v3"
 
     def test_failed_load_keeps_old_transcriber(self, tmp_path, monkeypatch):
         app = _make_app(tmp_path, fail_load=True, monkeypatch=monkeypatch)
         old = app.transcriber
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         assert app.transcriber is old
         assert app.tray.states[-1] == "error"
@@ -133,10 +134,10 @@ class TestModelSwitch:
             "create_transcriber",
             lambda config: _RacingTranscriber(),
         )
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         assert app.transcriber is old
-        assert app.config["stt"]["whisper"]["model"] == "distil-small.en"
+        assert app.config["stt"]["parakeet"]["model"] == "nemo-parakeet-tdt_ctc-110m"
         assert not os.path.isfile(app._config_path)  # nothing persisted
         assert app.tray.model is None
         assert app.tray.states[-1] == "listening"
@@ -145,7 +146,7 @@ class TestModelSwitch:
     def test_switch_refused_while_recording(self, tmp_path, monkeypatch):
         app = _make_app(tmp_path, recording=True, monkeypatch=monkeypatch)
         old = app.transcriber
-        app._switch_model("whisper", "small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
 
         assert app.transcriber is old
         assert any("Finish" in n for n in app.tray.notifications)
@@ -165,7 +166,7 @@ class TestMemoryLogging:
             "device=cpu daemon pss=")
         assert lines[0].endswith(" | worker none")  # MCC-240
         assert lines[1].startswith(
-            "Memory after unload: engine=whisper model=distil-small.en")
+            "Memory after unload: engine=parakeet model=nemo-parakeet-tdt_ctc-110m")
         assert all("vram=" in line for line in lines)
 
     def test_failed_load_logs_the_unload(self, tmp_path, monkeypatch, caplog):
@@ -175,17 +176,6 @@ class TestMemoryLogging:
         lines = [r.getMessage() for r in caplog.records
                  if r.getMessage().startswith("Memory ")]
         assert [line.split(":")[0] for line in lines] == ["Memory after unload"]
-
-    def test_whisper_reports_its_resolved_device(self, caplog):
-        from verbal_code.app import log_memory
-
-        caplog.set_level("INFO", logger="verbal_code")
-
-        class Whisper:
-            device = "cuda"
-
-        log_memory("at startup", ("whisper", "large-v3-turbo"), Whisper())
-        assert "device=cuda" in caplog.records[-1].getMessage()
 
 
 class _Tracked:
@@ -228,7 +218,7 @@ class TestSwitchOrdering:
 
     def test_fitting_models_load_beside_the_old_one(self, tmp_path, monkeypatch):
         app, new, events = _switch_app(tmp_path, monkeypatch, fits=True)
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == ["load new", "unload old"]
         assert app.transcriber is new
 
@@ -260,17 +250,18 @@ class TestSwitchOrdering:
         app._switch_model("transcribe_cpp", "parakeet-tdt-0.6b-v2")
         assert app.transcriber is old and old.loaded
         assert events == ["unload old", "load new", "unload new", "load old"]
-        assert app.config["stt"]["engine"] == "whisper"
+        assert app.config["stt"]["engine"] == "parakeet"
 
     def test_not_fitting_unloads_the_old_one_first(self, tmp_path, monkeypatch, caplog):
         caplog.set_level("INFO", logger="verbal_code")
         app, new, events = _switch_app(tmp_path, monkeypatch, fits=False)
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == ["unload old", "load new"]
         assert app.transcriber is new
-        assert app.config["stt"]["whisper"]["model"] == "large-v3-turbo"
+        assert app.config["stt"]["parakeet"]["model"] == "nemo-parakeet-tdt-0.6b-v3"
         assert app._model_ready.is_set()
-        assert app.tray.notifications[-1] == "Now using whisper (large-v3-turbo)"
+        assert app.tray.notifications[-1] == (
+            "Now using parakeet (nemo-parakeet-tdt-0.6b-v3)")
         assert any("unloading the current model first" in r.getMessage()
                    for r in caplog.records)
         memory = [r.getMessage().split(":")[0] for r in caplog.records
@@ -281,7 +272,7 @@ class TestSwitchOrdering:
         app, new, events = _switch_app(tmp_path, monkeypatch, fits=False, fail=True)
         old = app.transcriber
         before = yaml.safe_dump(app.config)
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == ["unload old", "load new", "unload new", "load old"]
         assert app.transcriber is old and old.loaded
         assert yaml.safe_dump(app.config) == before  # config unchanged
@@ -304,10 +295,10 @@ class TestSwitchOrdering:
                                        on_load=dictation_starts)
         holder["app"] = app
         old = app.transcriber
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == ["unload old", "load new", "unload new", "load old"]
         assert app.transcriber is old and old.loaded
-        assert app.config["stt"]["whisper"]["model"] == "distil-small.en"
+        assert app.config["stt"]["parakeet"]["model"] == "nemo-parakeet-tdt_ctc-110m"
         assert app._model_ready.is_set()
         assert "cancelled" in app.tray.notifications[-1]
 
@@ -318,14 +309,14 @@ class TestSwitchOrdering:
         app.transcriber.loaded = False
         app._released = True
         app._model_ready.clear()
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == ["load new", "unload new"]
         assert app._released and not app._model_ready.is_set()
 
     def test_busy_at_start_never_unloads(self, tmp_path, monkeypatch):
         app, new, events = _switch_app(tmp_path, monkeypatch, fits=False)
         app._processing = True  # released, still transcribing
-        app._switch_model("whisper", "large-v3-turbo")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert events == []
         assert "cancelled" in app.tray.notifications[-1]
 
@@ -335,37 +326,16 @@ class TestSwitchFits:
 
     @pytest.fixture
     def probes(self, monkeypatch):
-        from verbal_code import app as app_module
-        from verbal_code import gpu, memstats
+        from verbal_code import memstats
 
-        state = {"engines": frozenset({"whisper"}), "free": 16 * self.GiB,
-                 "avail": 10 * self.GiB, "detect_calls": 0}
-
-        def detect():
-            state["detect_calls"] += 1
-            device = gpu.GpuDevice("nvidia", "RTX", "10de:2786",
-                                   vram_total=16 * self.GiB,
-                                   vram_used=16 * self.GiB - state["free"],
-                                   index=0, supported=True)
-            return gpu.GpuReport("nvidia", [device], True, "ok", "cuda",
-                                 chosen=device)
-
-        monkeypatch.setattr(app_module, "_gpu_engines", lambda c: state["engines"])
-        monkeypatch.setattr(gpu, "detect", detect)
+        state = {"avail": 10 * self.GiB}
         monkeypatch.setattr(memstats, "mem_available", lambda: state["avail"])
         return state
 
-    def test_plenty_of_both_fits(self, probes):
+    def test_enough_ram_fits(self, probes):
         from verbal_code.app import switch_fits
 
-        assert switch_fits({}, "whisper", "large-v3-turbo") == (True, "")
-
-    def test_short_vram_does_not_fit(self, probes):
-        from verbal_code.app import switch_fits
-
-        probes["free"] = 2 * self.GiB
-        fits, why = switch_fits({}, "whisper", "large-v3-turbo")
-        assert not fits and "VRAM free" in why
+        assert switch_fits({}, "parakeet", "nemo-parakeet-tdt-0.6b-v3") == (True, "")
 
     def test_short_ram_does_not_fit(self, probes):
         from verbal_code.app import switch_fits
@@ -374,34 +344,20 @@ class TestSwitchFits:
         fits, why = switch_fits({}, "parakeet", "nemo-parakeet-tdt-0.6b-v2")
         assert not fits and "RAM available" in why
 
-    def test_cpu_engine_never_probes_the_gpu(self, probes):
+    def test_unknown_figures_count_as_fitting(self, probes):
         from verbal_code.app import switch_fits
 
-        probes["engines"] = frozenset()
-        assert switch_fits({}, "whisper", "large-v3-turbo")[0]
-        assert switch_fits({}, "whisper", "x")[0]
-        assert probes["detect_calls"] == 0
-
-    def test_unknown_figures_count_as_fitting(self, probes, monkeypatch):
-        from verbal_code import memstats
-        from verbal_code.app import switch_fits
-
-        monkeypatch.setattr(memstats, "mem_available", lambda: None)
-        probes["free"] = None
+        probes["avail"] = None
         assert switch_fits({}, "parakeet", "nemo-parakeet-tdt-0.6b-v2")[0]
 
 
-def test_model_footprint_scales_with_device_and_size():
-    from verbal_code.transcriber import model_footprint, whisper_vram_estimate
+def test_model_footprint_scales_with_size():
+    from verbal_code.transcriber import model_footprint
 
-    host_gpu, vram = model_footprint("whisper", "large-v3-turbo", on_gpu=True)
-    assert vram == whisper_vram_estimate("large-v3-turbo", "float16")
-    host_cpu, no_vram = model_footprint("whisper", "large-v3-turbo", on_gpu=False)
-    assert no_vram == 0 and host_cpu > 0 and host_gpu > 0
-    small, _ = model_footprint("whisper", "distil-small.en", on_gpu=False)
-    assert small < host_cpu
-    parakeet, _ = model_footprint("parakeet", "nemo-parakeet-tdt-0.6b-v2", False)
-    assert 1000 * 1024**2 < parakeet < 1500 * 1024**2
+    small, _ = model_footprint("parakeet", "nemo-parakeet-tdt_ctc-110m", False)
+    parakeet, no_vram = model_footprint("parakeet", "nemo-parakeet-tdt-0.6b-v2", False)
+    assert 1000 * 1024**2 < parakeet < 1500 * 1024**2 and small < parakeet
+    assert no_vram == 0
 
 
 def test_mem_available_reads_meminfo(tmp_path):

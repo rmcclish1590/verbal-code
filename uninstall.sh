@@ -246,7 +246,7 @@ else
     SKIPPED+=("silero-vad cache (not found)")
 fi
 
-# ── Whisper / Moonshine / Parakeet models (separate prompt) ──
+# ── Parakeet models, and the ones of engines older versions had ──
 # One glob per Hugging Face org the engines download from: faster-whisper's
 # model table spans Systran (plain and distil), distil-whisper and
 # mobiuslabsgmbh (large-v3-turbo).
@@ -272,7 +272,7 @@ if [ "$HF_FOUND" = true ]; then
         REMOVE_HF="y"
     else
         echo ""
-        warn "Downloaded Whisper/Moonshine/Parakeet models found in ~/.cache/huggingface/"
+        warn "Downloaded speech models found in ~/.cache/huggingface/"
         warn "These are large and may be shared with other apps."
         read -rp "Remove model cache? [y/N] " REMOVE_HF || REMOVE_HF=""
     fi
@@ -290,12 +290,12 @@ if [ "$HF_FOUND" = true ]; then
         else
             warn "Could not remove every downloaded model (see above)"
         fi
-        REMOVED+=("whisper/moonshine/parakeet models")
+        REMOVED+=("speech models")
     else
-        SKIPPED+=("whisper/moonshine/parakeet models (kept)")
+        SKIPPED+=("speech models (kept)")
     fi
 else
-    SKIPPED+=("whisper/moonshine/parakeet models (not found)")
+    SKIPPED+=("speech models (not found)")
 fi
 
 # ── Summary ──

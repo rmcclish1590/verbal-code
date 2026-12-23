@@ -104,7 +104,7 @@ class TestDependencyTree:
     def test_real_environment_includes_core_dependencies(self):
         """This interpreter has verbal-code installed (editable)."""
         tree = depcheck.dependency_tree()
-        assert {"verbal-code", "faster-whisper", "numpy"} <= tree
+        assert {"verbal-code", "numpy"} <= tree
 
 
 class TestParse:

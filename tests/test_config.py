@@ -24,11 +24,11 @@ class TestLoadConfig:
 
     def test_explicit_path_takes_priority(self, tmp_path):
         cfg1 = tmp_path / "first.yaml"
-        cfg1.write_text("stt:\n  engine: whisper\n")
+        cfg1.write_text("stt:\n  engine: transcribe_cpp\n")
         cfg2 = tmp_path / "second.yaml"
-        cfg2.write_text("stt:\n  engine: parakeet\n")
+        cfg2.write_text("stt:\n  engine: other\n")
         config = load_config(str(cfg1))
-        assert config["stt"]["engine"] == "whisper"
+        assert config["stt"]["engine"] == "transcribe_cpp"
 
     def test_empty_yaml_returns_empty_dict(self, tmp_path):
         cfg_file = tmp_path / "empty.yaml"
@@ -39,39 +39,29 @@ class TestLoadConfig:
 
 class TestValidateConfig:
     def test_warns_on_unknown_sections(self, caplog):
-        config = {"hotkey": {}, "stt": {"engine": "whisper"}, "audio": {}, "bogus": {}}
+        config = {"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}, "bogus": {}}
         with caplog.at_level("WARNING"), contextlib.suppress(SystemExit):
             validate_config(config)
         assert "Unknown config sections" in caplog.text
         assert "bogus" in caplog.text
 
     def test_warns_on_missing_required_sections(self, caplog):
-        config = {"stt": {"engine": "whisper"}}
+        config = {"stt": {"engine": "parakeet"}}
         with caplog.at_level("WARNING"), contextlib.suppress(SystemExit):
             validate_config(config)
         assert "Missing config section" in caplog.text
 
     def test_unknown_engine_is_rejected(self, caplog):
-        """MCC-45: a typo'd engine must fail fast, not silently use whisper."""
+        """MCC-45: a typo'd engine must fail fast, not silently use another."""
         config = {"hotkey": {}, "stt": {"engine": "wisper"}, "audio": {}}
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
         assert "stt.engine" in caplog.text
-        assert "'whisper', 'parakeet', 'transcribe_cpp'" in caplog.text
+        assert "'parakeet', 'transcribe_cpp'" in caplog.text
         assert "wisper" in caplog.text
 
-    def test_whisper_rejects_non_16k_sample_rate(self):
-        config = {
-            "hotkey": {},
-            "stt": {"engine": "whisper"},
-            "audio": {"sample_rate": 48000},
-        }
-        with pytest.raises(SystemExit):
-            validate_config(config)
-
-    @pytest.mark.parametrize("engine", ["parakeet", "whisper"])
-    def test_new_engines_are_accepted(self, engine):
-        validate_config({"hotkey": {}, "stt": {"engine": engine}, "audio": {}})
+    def test_a_known_engine_is_accepted(self):
+        validate_config({"hotkey": {}, "stt": {"engine": "parakeet"}, "audio": {}})
 
     def test_missing_engine_package_names_the_pip_package(self, caplog, monkeypatch):
         import importlib
@@ -107,13 +97,6 @@ class TestValidateConfig:
             validate_config(config)
         assert "parakeet" in caplog.text
 
-    def test_whisper_accepts_16k_sample_rate(self):
-        config = {
-            "hotkey": {},
-            "stt": {"engine": "whisper"},
-            "audio": {"sample_rate": 16000},
-        }
-        validate_config(config)
 
 
 class TestNumericConfigValidation:
@@ -123,7 +106,7 @@ class TestNumericConfigValidation:
     def _config(**overrides):
         config = {
             "hotkey": {},
-            "stt": {"engine": "whisper", "whisper": {}},
+            "stt": {"engine": "parakeet", "transcribe_cpp": {}},
             "audio": {"sample_rate": 16000},
             "injection": {},
             "vad": {},
@@ -140,8 +123,7 @@ class TestNumericConfigValidation:
         validate_config(
             self._config(
                 audio__chunk_size=1024,
-                stt__whisper__beam_size=5,
-                stt__whisper__batch_size=8,
+                stt__transcribe_cpp__n_threads=2,
                 injection__delay_ms=0,
                 vad__trim_threshold_db=-40.0,
             )
@@ -165,9 +147,7 @@ class TestNumericConfigValidation:
             {"stt__cpu_threads": 0},
             {"stt__cpu_threads": 1000},
             {"stt__cpu_threads": 2.5},
-            {"stt__whisper__beam_size": 0},
-            {"stt__whisper__beam_size": 100},
-            {"stt__whisper__batch_size": 0},
+            {"stt__transcribe_cpp__n_threads": 0},
             {"injection__delay_ms": -1},
             {"injection__delay_ms": 5000},
             {"vad__trim_threshold_db": 3},  # positive dBFS is nonsense
@@ -206,12 +186,12 @@ class TestNumericConfigValidation:
         validate_config(self._config(stt__cpu_threads=6))
 
     def test_missing_values_use_defaults(self):
-        validate_config({"stt": {"engine": "whisper"}, "audio": {}, "hotkey": {}})
+        validate_config({"stt": {"engine": "parakeet"}, "audio": {}, "hotkey": {}})
 
     def test_error_names_the_offending_key(self, caplog):
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(self._config(stt__whisper__beam_size=100))
-        assert "stt.whisper.beam_size" in caplog.text
+            validate_config(self._config(stt__transcribe_cpp__n_threads=100))
+        assert "stt.transcribe_cpp.n_threads" in caplog.text
 
 
 class TestSetupLogging:
@@ -338,72 +318,6 @@ class TestTemplatePresets:
         validate_config(config)
 
 
-class TestWhisperDeviceConfig:
-    """MCC-197: stt.whisper.device / compute_type / device_index."""
-
-    def _config(self, **whisper):
-        return {"hotkey": {}, "stt": {"engine": "whisper", "whisper": whisper},
-                "audio": {}}
-
-    @pytest.mark.parametrize("device", ["auto", "cpu", "cuda"])
-    def test_known_devices_pass(self, device):
-        validate_config(self._config(device=device))
-
-    @pytest.mark.parametrize("device", ["gpu", "rocm", "CUDA", 0])
-    def test_unknown_device_is_rejected(self, device, caplog):
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(self._config(device=device))
-        assert "stt.whisper.device" in caplog.text
-        assert "'cuda' is an NVIDIA GPU" in caplog.text
-
-    def test_unknown_compute_type_is_rejected(self, caplog):
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(self._config(compute_type="fp16"))
-        assert "stt.whisper.compute_type" in caplog.text
-
-    @pytest.mark.parametrize("compute_type", ["auto", "int8", "float16"])
-    def test_known_compute_types_pass(self, compute_type):
-        validate_config(self._config(compute_type=compute_type))
-
-    @pytest.mark.parametrize("index", [-1, 64, "0", True])
-    def test_bad_device_index_is_rejected(self, index):
-        with pytest.raises(SystemExit):
-            validate_config(self._config(device_index=index))
-
-    def test_device_index_in_range_passes(self):
-        validate_config(self._config(device_index=1))
-
-
-def test_options_of_the_removed_gpu_path_are_ignored():
-    """MCC-257: a config written before it still loads."""
-    validate_config({"hotkey": {}, "audio": {}, "stt": {
-        "engine": "whisper",
-        "whisper": {"ct2_allocator": "cub_caching", "rocm_hipblaslt": False}}})
-
-
-class TestGpuRequired:
-    """stt.whisper.gpu_required (MCC-206)."""
-
-    @pytest.mark.parametrize("value", ["yes", 1, None, "true"])
-    def test_non_boolean_exits(self, value, caplog):
-        cfg = {"stt": {"engine": "whisper", "whisper": {"gpu_required": value}}}
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(cfg)
-        assert "stt.whisper.gpu_required must be true or false" in caplog.text
-
-    def test_contradicting_cpu_device_exits(self, caplog):
-        cfg = {"stt": {"engine": "whisper",
-                       "whisper": {"gpu_required": True, "device": "cpu"}}}
-        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config(cfg)
-        assert "device" in caplog.text
-
-    @pytest.mark.parametrize("whisper", [{}, {"gpu_required": False},
-                                         {"gpu_required": True, "device": "auto"}])
-    def test_valid_or_missing_loads(self, whisper):
-        validate_config({"stt": {"engine": "whisper", "whisper": whisper}})
-
-
 class TestOnnxOptions:
     """stt.onnx.cpu_mem_arena / mem_pattern (MCC-211)."""
 
@@ -411,13 +325,13 @@ class TestOnnxOptions:
                                       "off"])
     def test_non_boolean_exits(self, onnx, caplog):
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
-            validate_config({"stt": {"engine": "whisper", "onnx": onnx}})
+            validate_config({"stt": {"engine": "parakeet", "onnx": onnx}})
         assert "stt.onnx" in caplog.text
 
     @pytest.mark.parametrize("onnx", [None, {}, {"cpu_mem_arena": False},
                                       {"cpu_mem_arena": True, "mem_pattern": False}])
     def test_valid_or_missing_loads(self, onnx):
-        cfg = {"stt": {"engine": "whisper"}}
+        cfg = {"stt": {"engine": "parakeet"}}
         if onnx is not None:
             cfg["stt"]["onnx"] = onnx
         validate_config(cfg)

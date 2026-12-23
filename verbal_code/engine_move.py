@@ -26,9 +26,6 @@ ASK_AGAIN = "verbal-code --migrate-engine"
 _GAIN = ("Measured on an RX 9060 XT, for 3.8 / 15 s of speech: 54 / 113 ms and "
          "183 MiB of RAM.")
 _AGAINST = {
-    "whisper": ("Whisper large-v3-turbo on the same GPU took 293 / 361 ms and "
-                "1,100 MiB, but typed slightly more accurately: 2.9% of words "
-                "wrong, against 3.4%."),
     "parakeet": "The same model on the CPU took 177 / 440 ms and 958 MiB.",
 }
 #: With live typing on, for the engines that have it (the MCC-254 spike).

@@ -21,14 +21,12 @@ hotkey:
 
 stt:
   # Which engine to use
-  engine: "whisper"  # my favourite
+  engine: "parakeet"  # my favourite
   release_after_idle_seconds: 600  # mine
   parakeet:
-    model: nemo-parakeet-tdt-0.6b-v3
-  whisper:
-    model: large-v3-turbo  # big
-    beam_size: 5
-    # language: de
+    model: nemo-parakeet-tdt-0.6b-v3  # multilingual
+    quantization: int8
+    # note: mine
 
 # ── Audio ──
 audio:
@@ -79,12 +77,12 @@ def test_yes_changes_only_the_engine_and_keeps_every_comment(
     assert move.run("") == 0  # Enter is yes
     today = datetime.date.today().isoformat()
     expected = CONFIG.replace(
-        '  engine: "whisper"  # my favourite\n',
-        f"  # was: whisper, model large-v3-turbo (moved to Parakeet on the GPU "
-        f'on {today})\n  engine: "transcribe_cpp" # my favourite\n'
+        '  engine: "parakeet"  # my favourite\n',
+        f"  # was: parakeet, model nemo-parakeet-tdt-0.6b-v3 (moved to "
+        f'Parakeet on the GPU on {today})\n  engine: "transcribe_cpp" # my favourite\n'
     ).replace(
-        "    # language: de\n",
-        "    # language: de\n  transcribe_cpp:\n    model: parakeet-tdt-0.6b-v2\n")
+        "    # note: mine\n",
+        "    # note: mine\n  transcribe_cpp:\n    model: parakeet-tdt-0.6b-v2\n")
     # ruamel may move an end-of-line comment by a space or two.
     assert ([" ".join(line.split()) for line in move.path.read_text().splitlines()]
             == [" ".join(line.split()) for line in expected.splitlines()])
@@ -95,16 +93,15 @@ def test_yes_changes_only_the_engine_and_keeps_every_comment(
     assert after == before
     assert machine == ["parakeet-tdt-0.6b-v2"]
     out = capsys.readouterr().out
-    assert "54 / 113 ms" in out and "more accurately" in out
+    assert "54 / 113 ms" in out and "177 / 440 ms" in out
     # Asked once, also after a switch back in the tray.
     move.path.write_text(CONFIG)
     move.run()
     assert len(move.prompts) == 1
 
 
-@pytest.mark.parametrize("engine", ["whisper", "parakeet"])
-def test_offered_for_the_old_engines(move, engine):
-    move.path.write_text(f"stt:\n  engine: {engine}\n")
+def test_offered_for_a_bare_config(move):
+    move.path.write_text("stt:\n  engine: parakeet\n")
     move.run("y")
     assert yaml.safe_load(move.path.read_text())["stt"]["engine"] == "transcribe_cpp"
 
@@ -139,7 +136,7 @@ def test_no_terminal_changes_nothing_and_prints_one_line(move, machine, capsys):
 
 def test_live_typing_moves_to_the_model_that_streams(move, capsys):
     """MCC-256: only the engine changes; live typing picks its own model."""
-    text = CONFIG.replace("  whisper:\n", "  streaming_enabled: true\n  whisper:\n")
+    text = CONFIG.replace("  parakeet:\n", "  streaming_enabled: true\n  parakeet:\n")
     move.path.write_text(text)
     move.run("y")
     out = capsys.readouterr().out
@@ -153,7 +150,7 @@ def test_live_typing_moves_to_the_model_that_streams(move, capsys):
 
 @pytest.mark.parametrize("problem", ["no gpu", "no package", "cpu", "rate"])
 def test_not_offered_where_it_cannot_run(move, monkeypatch, capsys, problem):
-    text = "stt:\n  engine: whisper\n"
+    text = "stt:\n  engine: parakeet\n"
     if problem == "no gpu":
         monkeypatch.setattr(vulkan, "detect", VulkanReport)
     elif problem == "no package":
@@ -179,7 +176,7 @@ def test_a_failed_download_changes_nothing_and_is_offered_again(
     assert move.run("y") == 1
     assert move.path.read_text() == CONFIG
     err = capsys.readouterr().err
-    assert "SHA-256 mismatch" in err and "still selects whisper" in err
+    assert "SHA-256 mismatch" in err and "still selects parakeet" in err
     move.run("n")
     assert len(move.prompts) == 2
 

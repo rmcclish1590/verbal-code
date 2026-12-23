@@ -75,7 +75,7 @@ class TestFuzzyMatch:
         store.add("MCP")
         corrector = DictionaryCorrector(store)
 
-        # "map" is a plausible whisper mishearing distance-wise but is a
+        # "map" is a plausible mishearing distance-wise but is a
         # real, common word — the length floor keeps it from being clobbered.
         assert corrector.correct("look at the map") == "look at the map"
 

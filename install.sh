@@ -86,8 +86,7 @@ case "$VENV_STATE" in
         ;;
 esac
 
-# Older installs pulled in torch (~2 GB) for Silero VAD; faster-whisper's
-# bundled ONNX VAD replaced it, so reclaim the space on upgrade.
+# Older installs pulled in torch (~2 GB) for Silero VAD; nothing uses it now.
 if "$PYTHON" -m pip show torch &>/dev/null; then
     info "Removing obsolete torch dependency (~2 GB)..."
     "$PYTHON" -m pip uninstall --quiet -y torch torchaudio 2>/dev/null || true
@@ -101,8 +100,6 @@ fi
 build_package "$SCRIPT_DIR"
 info "Installing verbal-code and its dependencies in editable mode..."
 deploy_package "$SCRIPT_DIR"
-replace_rocm_ct2 \
-    || fail "Could not replace the ROCm build of CTranslate2 with PyPI's (see above). Run ./install.sh again."
 ok "verbal-code package installed"
 
 # ── GPU ──
@@ -163,10 +160,9 @@ info "Choose the speech-to-text model to download now:"
 echo "  1) Parakeet TDT 0.6B v2  - English, most accurate on the CPU ($PARAKEET_NOTE)"
 echo "  2) Parakeet TDT 0.6B v3  - English + 24 European languages (~670 MB)"
 echo "  3) Parakeet TDT-CTC 110M - English, featherweight for slower CPUs (~140 MB)"
-echo "  4) Another engine or model (whisper)"
 echo "  5) Keep the current selection ($CURRENT_MODEL)"
 echo "  6) Skip the download (it happens on the app's first start)"
-# Appended, so 1-6 keep their meaning for piped installs (MCC-197).
+# 4 was the other engines; the numbers keep their meaning for piped installs.
 if [ "$HAVE_TCPP" = true ]; then
     echo "  7) Parakeet TDT 0.6B v2 on your GPU (Vulkan) - English, fastest, least RAM (~730 MB, recommended; uses ~180 MB RAM, ~0.7 GB VRAM)"
 elif [ "$HAVE_TCPP" = cpu ]; then
@@ -184,22 +180,6 @@ case "$MODEL_CHOICE" in
     1) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt-0.6b-v2) ;;
     2) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt-0.6b-v3) ;;
     3) MODEL_ARGS=(--set-model parakeet nemo-parakeet-tdt_ctc-110m) ;;
-    4)
-        mapfile -t OTHER_MODELS < <("$PYTHON" -m verbal_code --list-models \
-            | grep -v -e '^parakeet ' -e '^transcribe_cpp ')
-        echo ""
-        for i in "${!OTHER_MODELS[@]}"; do
-            echo "  $((i + 1))) ${OTHER_MODELS[$i]}"
-        done
-        read -rp "Enter choice: " OTHER_CHOICE || true
-        if [[ "$OTHER_CHOICE" =~ ^[0-9]+$ ]] \
-            && [ "$OTHER_CHOICE" -ge 1 ] && [ "$OTHER_CHOICE" -le ${#OTHER_MODELS[@]} ]; then
-            read -r OTHER_ENGINE OTHER_MODEL <<< "${OTHER_MODELS[$((OTHER_CHOICE - 1))]}"
-            MODEL_ARGS=(--set-model "$OTHER_ENGINE" "$OTHER_MODEL")
-        else
-            warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
-        fi
-        ;;
     5) ;;
     6)
         DOWNLOAD=false

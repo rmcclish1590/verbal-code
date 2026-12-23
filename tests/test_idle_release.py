@@ -232,7 +232,7 @@ class TestReload:
         app = _app(_Engine())
         app._model_switch_lock.acquire()  # an idle release is unloading
         try:
-            app._switch_model("whisper", "distil-small.en")
+            app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         finally:
             app._model_switch_lock.release()
         assert any("try again" in msg for msg in app.tray.notifications)
@@ -248,7 +248,7 @@ class TestReload:
         app._on_idle_timeout()
         monkeypatch.setattr(transcriber_module, "create_transcriber",
                             lambda config: _Engine())
-        app._switch_model("whisper", "distil-small.en")
+        app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
         assert "error" not in app.tray.states
         assert app.transcriber is not old
         assert not app._released and app._model_ready.is_set()
@@ -340,14 +340,14 @@ def test_failed_live_reload_fails_the_dictation_visibly(trims, caplog):
 class TestConfig:
     @pytest.mark.parametrize("value", [-1, "soon", True, 10 * 86400])
     def test_bad_values_exit(self, value, caplog):
-        cfg = {"stt": {"engine": "whisper", "release_after_idle_seconds": value}}
+        cfg = {"stt": {"engine": "parakeet", "release_after_idle_seconds": value}}
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(cfg)
         assert "stt.release_after_idle_seconds" in caplog.text
 
     @pytest.mark.parametrize("value", [None, 0, 300, 90.5])
     def test_valid_values_load(self, value):
-        validate_config({"stt": {"engine": "whisper",
+        validate_config({"stt": {"engine": "parakeet",
                                  "release_after_idle_seconds": value}})
 
 
@@ -358,7 +358,7 @@ def test_trim_runs_after_a_switch_unload(trims, monkeypatch, tmp_path):
     app._config_path = str(tmp_path / "config.yaml")
     monkeypatch.setattr(transcriber_module, "create_transcriber",
                         lambda config: _Engine())
-    app._switch_model("whisper", "distil-small.en")
+    app._switch_model("parakeet", "nemo-parakeet-tdt-0.6b-v3")
     assert trims
 
 
@@ -369,7 +369,7 @@ class TestAutoDefault:
         ({"engine": "transcribe_cpp"}, 60),
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": "auto"}, 60),
         ({"engine": "parakeet"}, 0),
-        ({"engine": "whisper", "release_after_idle_seconds": "auto"}, 0),
+        ({"engine": "parakeet", "release_after_idle_seconds": "auto"}, 0),
         ({}, 0),
         # An explicit value always wins, null and 0 included.
         ({"engine": "transcribe_cpp", "release_after_idle_seconds": None}, 0),
@@ -383,7 +383,7 @@ class TestAutoDefault:
         assert idle_release_seconds({"stt": stt}) == expected
 
     def test_auto_is_valid(self):
-        validate_config({"stt": {"engine": "whisper",
+        validate_config({"stt": {"engine": "parakeet",
                                  "release_after_idle_seconds": "auto"}})
 
     def test_the_template_says_auto(self):

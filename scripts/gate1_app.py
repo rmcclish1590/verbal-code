@@ -154,7 +154,7 @@ def _int(value):
 
 
 def make_app(engine: str, model: str, scratch: str, tap: LogTap):
-    from verbal_code import gpu, vulkan
+    from verbal_code import vulkan
     from verbal_code.app import VerbalCode, load_config
     from verbal_code.memstats import pin_mmap_threshold
     from verbal_code.transcriber import apply_selection
@@ -173,9 +173,9 @@ def make_app(engine: str, model: str, scratch: str, tap: LogTap):
     if os.path.exists(source):
         shutil.copy(source, copy_path)
     dictionary["path"] = copy_path
-    if os.path.exists(gpu.STAMP_FILE):
+    if os.path.exists(vulkan.STAMP_FILE):
         stamp = os.path.join(scratch, "installed-version")
-        shutil.copy(gpu.STAMP_FILE, stamp)
+        shutil.copy(vulkan.STAMP_FILE, stamp)
         vulkan.STAMP_FILE = stamp
     pin_mmap_threshold()
 

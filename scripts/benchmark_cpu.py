@@ -10,11 +10,9 @@ Memory (MCC-207): peak RSS, peak host PSS and peak process VRAM are sampled
 through the whole run. Idle PSS/VRAM are read twice: once the model has
 loaded and warmed up, and again after the timed runs ("after use"), which is
 what a running app sits at between dictations.
-``--device cuda`` (or ``cpu,cuda``) also runs Whisper on an NVIDIA GPU; the other
-engines are CPU-only and run only when ``cpu`` is among the devices, except
-transcribe_cpp, which always runs once, on its Vulkan GPU (MCC-231). A GPU
-row whose model fell back to the CPU is reported as skipped, never as a GPU
-result.
+transcribe_cpp runs on its Vulkan GPU, or on the CPU with ``--device cpu``
+(``vulkan,cpu`` runs both). A GPU row whose model fell back to the CPU is
+reported as skipped, never as a GPU result.
 
 CPU and GPU time (MCC-224): every timed run also records the CPU seconds the
 child used (``/proc/self/stat``, all threads) and the GPU busy time. GPU time
@@ -32,7 +30,7 @@ prompts in ``scripts/dictation_prompts.json`` and records each from the
 configured microphone; ``--set-dir DIR`` scores engines on those recordings,
 on raw engine output and after Verbal Code's own text processing.
 
-Batch engines (parakeet, whisper) are timed on ``transcribe_batch``
+Batch transcription is timed on ``transcribe_batch``
 — the work done after hotkey release.  transcribe_cpp typing live is
 fed the clip in capture-sized chunks like a real dictation; ``latency`` is then
 the ``stream_finalize`` flush at release and ``RTF`` covers all streaming
@@ -48,24 +46,24 @@ Examples::
         --reference "first clip text" --reference "second clip text"
 
     # Just two engines:
-    python scripts/benchmark_cpu.py --wav five.wav --engines parakeet,whisper
+    python scripts/benchmark_cpu.py --wav five.wav --engines parakeet,transcribe_cpp
 
     # Memory soak (MCC-209): 50 dictations on one model, PSS/VRAM before
     # and after:
-    python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
-        --models large-v3-turbo --device cuda --soak 50
+    python scripts/benchmark_cpu.py --wav five.wav --engines transcribe_cpp \
+        --soak 50
 
     # Record the personal dictation set, then score engines on it:
     python scripts/benchmark_cpu.py --record-set
     python scripts/benchmark_cpu.py --set-dir ~/.local/share/verbal-code-dictation-set \
-        --engines parakeet,whisper --device cpu,cuda
+        --engines parakeet,transcribe_cpp
 
     # Idle CPU use of the running app over 60 s, as % of one core:
     python scripts/benchmark_cpu.py --app-idle-cpu
 
-    # Whisper on the GPU and the CPU, raw numbers saved as JSON:
-    python scripts/benchmark_cpu.py --wav five.wav --engines whisper \
-        --device cpu,cuda --json results.json
+    # Parakeet on the GPU and the CPU, raw numbers saved as JSON:
+    python scripts/benchmark_cpu.py --wav five.wav --engines transcribe_cpp \
+        --device vulkan,cpu --json results.json
 
 A ``<clip>.txt`` file next to a WAV is used as its reference automatically.
 Models download on first use, so the first run of a model is slow.
@@ -94,11 +92,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 1024  # AudioCapture's default chunk size
 RECORD_SECONDS = (5, 15)
-DEVICES = ("cpu", "cuda")
-GPU_ENGINES = frozenset({"whisper"})  # engines that can run on "cuda"
-# Engines with one device of their own, run once whatever --device says
-# (MCC-231: transcribe_cpp on a Vulkan GPU).
-FIXED_DEVICE_ENGINES = {"transcribe_cpp": "vulkan"}
+DEVICES = ("cpu", "vulkan")
+# The devices an engine runs on; the first is what no --device means.
+ENGINE_DEVICES = {"parakeet": ("cpu",), "transcribe_cpp": ("vulkan", "cpu")}
 SAMPLE_INTERVAL_S = 0.05  # memory sampler period
 SETTLE_S = 0.5  # pause before the idle-memory reading
 APP_IDLE_SECONDS = 60
@@ -153,7 +149,6 @@ class ModelResult:
     engine: str
     model: str
     device: str = "cpu"
-    compute_type: str | None = None  # Whisper only: what actually ran
     live: bool = False
     load_s: float | None = None
     peak_rss_mb: float | None = None
@@ -556,9 +551,8 @@ def benchmark_config(
     if cpu_threads:
         config["stt"]["cpu_threads"] = cpu_threads
     apply_selection(config, engine, model)
-    if engine == "whisper":
-        # compute_type auto: float16 on the GPU, int8 on the CPU.
-        config["stt"]["whisper"].update(device=device, compute_type="auto")
+    if engine == "transcribe_cpp" and device == "cpu":
+        config["stt"][engine]["device"] = "cpu"
     return apply_overrides(config, overrides or [])
 
 
@@ -634,8 +628,7 @@ def benchmark_model(
             transcriber.load_model()
             result.load_s = time.perf_counter() - t0
             ran_on = getattr(transcriber, "device", "cpu")
-            result.compute_type = getattr(transcriber, "compute_type", None)
-            if device in ("cuda", "vulkan") and ran_on != device:
+            if device == "vulkan" and ran_on != device:
                 reason = getattr(transcriber, "fallback_reason", None) or "unknown"
                 raise RuntimeError(f"fell back to the CPU ({reason})")
             idle = _settle_snapshot(sampler)
@@ -740,8 +733,6 @@ def _gpu_cell(c: ClipResult) -> str:
 
 
 def _device_label(r: ModelResult) -> str:
-    if r.compute_type and r.engine == "whisper":
-        return f"{r.device} {r.compute_type}"
     return r.device
 
 
@@ -890,7 +881,7 @@ def switch_soak(pair, n: int, clip: Clip, cpu_threads: int | None,
     result = SwitchSoakResult(tuple(pair), n)
     sampler = MemorySampler(snapshot)
     configs = [benchmark_config(engine, model,
-                                FIXED_DEVICE_ENGINES.get(engine, "cpu"),
+                                ENGINE_DEVICES[engine][0],
                                 cpu_threads)
                for engine, model in pair]
     try:
@@ -1215,23 +1206,10 @@ def app_idle_cpu(seconds: float, find=None, cpu=None, sleep=time.sleep):
 # --- CLI ------------------------------------------------------------------
 
 
-def gpu_status() -> tuple[bool, str]:
-    """(usable, why not) for ``--device cuda`` rows, which need an NVIDIA
-    GPU. Detection only reads sysfs and runs short probes; it imports no
-    GPU library."""
-    from verbal_code import gpu
-
-    report = gpu.detect()
-    if report.recommended_backend != "cuda":
-        return False, f"no usable GPU ({report.runtime_detail})"
-    return True, ""
-
-
 def _model_plan(
     engines_arg: str | None,
     models_arg: str | None,
-    devices: tuple[str, ...] = ("cpu",),
-    gpu_check=gpu_status,
+    devices: tuple[str, ...] | None = None,
 ):
     """[(engine, model, device)] to run, and ModelResults for what is skipped."""
     from verbal_code.transcriber import AVAILABLE_MODELS, installed_engines
@@ -1239,16 +1217,13 @@ def _model_plan(
     wanted = engines_arg.split(",") if engines_arg else list(AVAILABLE_MODELS)
     only_models = set(models_arg.split(",")) if models_arg else None
     installed = set(installed_engines())
-    gpu_ok, gpu_why = (gpu_check() if "cuda" in devices else (False, ""))
     plan, skipped = [], []
     for engine in wanted:
         if engine not in AVAILABLE_MODELS:
             skipped.append(ModelResult(engine, "-", error="unknown engine"))
             continue
-        engine_devices = [d for d in devices
-                          if d == "cpu" or engine in GPU_ENGINES]
-        if engine in FIXED_DEVICE_ENGINES:
-            engine_devices = [FIXED_DEVICE_ENGINES[engine]]
+        engine_devices = [d for d in ENGINE_DEVICES[engine]
+                          if d in (devices or ENGINE_DEVICES[engine][:1])]
         for model in AVAILABLE_MODELS[engine]:
             if only_models and model not in only_models:
                 continue
@@ -1256,9 +1231,6 @@ def _model_plan(
                 if engine not in installed:
                     skipped.append(ModelResult(engine, model, device=device,
                                                error="not installed"))
-                elif device == "cuda" and not gpu_ok:
-                    skipped.append(ModelResult(engine, model, device=device,
-                                               error=gpu_why))
                 else:
                     plan.append((engine, model, device))
     return plan, skipped
@@ -1335,9 +1307,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=3, help="timed runs per clip")
     parser.add_argument("--cpu-threads", type=int, help="override stt.cpu_threads")
     parser.add_argument(
-        "--device", type=_devices, default=("cpu",),
-        help="cpu, cuda, or cpu,cuda (default cpu). cuda runs Whisper on the "
-             "GPU (NVIDIA only); other engines are CPU-only",
+        "--device", type=_devices,
+        help="vulkan, cpu or vulkan,cpu (default: transcribe_cpp on the GPU, "
+             "parakeet on the CPU)",
     )
     parser.add_argument("--json", metavar="PATH", help="also write raw results here")
     parser.add_argument(
@@ -1462,10 +1434,6 @@ def main(argv: list[str] | None = None) -> int:
                 json.dump(dataclasses.asdict(soak), f, indent=2)
         return 0 if soak.passed() else 1
     plan, results = _model_plan(args.engines, args.models, args.device)
-    for r in results:
-        if r.device == "cuda" and r.error:
-            print(f"Skipping GPU rows: {r.error}")
-            break
 
     print(f"{os.cpu_count()} logical CPUs; clips: " + ", ".join(
         f"{c.name} ({c.seconds:.1f}s)" for c in clips

@@ -47,8 +47,8 @@ class TestListModels:
 class TestSetModel:
     def test_saves_selection_and_keeps_comments(self, tmp_path):
         path = tmp_path / "config.yaml"
-        path.write_text('stt:\n  engine: "whisper"  # keep me\n')
-        config: dict = {"stt": {"engine": "whisper"}}
+        path.write_text('stt:\n  engine: "parakeet"  # keep me\n')
+        config: dict = {"stt": {"engine": "parakeet"}}
 
         app._run_set_model(
             config, str(path), "parakeet", "nemo-parakeet-tdt_ctc-110m"

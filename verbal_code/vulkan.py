@@ -9,9 +9,8 @@ exactly that device, or reports "Vulkan device <uuid> not found".
 
 Listing devices needs the native library, which starts the Vulkan runtime.
 :func:`detect` therefore runs ``python -m verbal_code.tcpp_engine
---list-devices`` in a child process with a timeout. Like ``gpu.detect()``,
-it never raises, and every probe is injectable. Nothing here imports
-``transcribe_cpp``.
+--list-devices`` in a child process with a timeout. It never raises, and every
+probe is injectable. Nothing here imports ``transcribe_cpp``.
 
 :func:`choose` works on anything with the attributes of
 ``transcribe_cpp.BackendDevice`` (``kind``, ``device_type``,
@@ -23,20 +22,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from verbal_code import gpu
-
 DETECT_TIMEOUT_S = 15.0
 _PROBE_TIMEOUT_S = 5.0
 
-#: The installed-version stamp (same file as gpu.STAMP_FILE; tests point
-#: this one at a scratch path).
-STAMP_FILE = gpu.STAMP_FILE
+#: The installed-version stamp install.sh and update.sh write
+#: (scripts/install-lib.sh STAMP_FILE; tests point this at a scratch path).
+STAMP_FILE = os.path.expanduser("~/.local/share/verbal-code/installed-version")
 logger = logging.getLogger(__name__)
 #: Where free_vram reads the card's memory counters (tests point it away).
 SYSFS_ROOT = "/sys"
@@ -44,6 +42,9 @@ STAMP_KEY = "vulkan_device"
 
 #: Debian packages the engine needs: the loader and Mesa's drivers (RADV).
 REQUIRED_PACKAGES = ("libvulkan1", "mesa-vulkan-drivers")
+
+# Where Vulkan loaders find installable client drivers (ICDs).
+VULKAN_ICD_DIRS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
 
 _SOFTWARE_RENDERERS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader")
 
@@ -189,14 +190,25 @@ def missing_packages(run: Runner | None = None) -> list[str]:
             if "install ok installed" not in _dpkg_lines(p, "${Status}", run)]
 
 
+def driver_present(icd_dirs: tuple[str, ...] | None = None) -> bool:
+    """A Vulkan driver is installed (an ICD manifest exists). Reads files
+    only: whether it drives a usable GPU is known once a model loads."""
+    for directory in icd_dirs if icd_dirs is not None else VULKAN_ICD_DIRS:
+        try:
+            # lavapipe (lvp_icd) is Mesa's software rasterizer: the CPU.
+            if any(name.endswith(".json") and not name.startswith("lvp_icd")
+                   for name in os.listdir(directory)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def free_vram(pci_address: str | None,
               sysfs_root: str | None = None) -> int | None:
     """Free VRAM on the card at ``pci_address`` (``0000:12:00.0``) from the
-    amdgpu driver's sysfs counters, the same figures gpu.free_vram reads
-    for Whisper (MCC-241). It counts every process's use, Ollama's
+    amdgpu driver's sysfs counters (MCC-241). It counts every process's use, Ollama's
     included. None when the address is unknown or the card isn't amdgpu."""
-    import os
-
     if not pci_address:
         return None
     base = os.path.join(sysfs_root or SYSFS_ROOT, "bus/pci/devices", pci_address)
@@ -233,7 +245,6 @@ def set_stamp_field(name: str, value: str, stamp_file: str | None = None) -> boo
     """Write ``name=value`` into an existing stamp, replacing the line if
     there is one; atomic (a temp file, then rename). False when there is no
     stamp (a run from a source checkout) or it can't be written."""
-    import os
     import tempfile
 
     path = stamp_file or STAMP_FILE

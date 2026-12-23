@@ -22,12 +22,11 @@ from verbal_code.dictionary_corrector import DictionaryCorrector
 from verbal_code.injector import TextProcessor
 from verbal_code.transcriber import AVAILABLE_MODELS, create_transcriber
 
-ENGINES = ["parakeet", "whisper"]
+ENGINES = ["parakeet"]
 
 # The attribute(s) each engine's load_model fills and unload_model clears.
 _MODEL_ATTRS = {
     transcriber_module.ParakeetTranscriber: ("_model",),
-    transcriber_module.WhisperTranscriber: ("_model", "_batched"),
 }
 
 
@@ -89,7 +88,7 @@ def _is_loaded(transcriber) -> bool:
     return all(getattr(transcriber, attr) is not None for attr in attrs)
 
 
-def _make_switch_app(tmp_path, engine="whisper", streaming=True):
+def _make_switch_app(tmp_path, engine="parakeet", streaming=True):
     app = object.__new__(VerbalCode)
     app.config = {"stt": {"engine": engine, "streaming_enabled": streaming}}
     app._config_path = str(tmp_path / "config.yaml")
@@ -117,11 +116,11 @@ def _make_switch_app(tmp_path, engine="whisper", streaming=True):
 
 
 class TestHotSwapAcrossEngines:
-    def test_cycle_through_every_engine(self, tmp_path, events):
-        app = _make_switch_app(tmp_path)  # starts on whisper
-        for engine in ["parakeet", "whisper"]:
+    def test_cycle_through_models(self, tmp_path, events):
+        app = _make_switch_app(tmp_path)  # starts on the first model
+        engine = "parakeet"
+        for model in reversed(AVAILABLE_MODELS[engine]):
             previous = app.transcriber
-            model = AVAILABLE_MODELS[engine][-1]
             events.clear()
 
             app._switch_model(engine, model)
@@ -138,7 +137,7 @@ class TestHotSwapAcrossEngines:
             assert not any(
                 getattr(previous, attr) for attr in _MODEL_ATTRS[type(previous)]
             )
-            assert app._live_injection is False  # neither types live
+            assert app._live_injection is False
 
     def test_failed_load_unloads_partial_model_and_keeps_old(
         self, tmp_path, events, monkeypatch
@@ -154,7 +153,7 @@ class TestHotSwapAcrossEngines:
         monkeypatch.setattr(
             transcriber_module.ParakeetTranscriber, "load_model", failing_load
         )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][0])
+        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
 
         assert app.transcriber is old and _is_loaded(old)
         assert [kind for kind, _ in events] == ["unload"]
@@ -185,13 +184,13 @@ class TestHotSwapAcrossEngines:
             "load_model",
             load_during_dictation,
         )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][0])
+        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
 
         assert app.transcriber is old and _is_loaded(old)
         new = events[0][1]
         assert events == [("load", new), ("unload", new)]
         assert not _is_loaded(new)
-        assert app.config["stt"]["engine"] == "whisper"
+        assert app.config["stt"]["engine"] == "parakeet"
         assert not os.path.exists(app._config_path)
         assert app.tray.states[-1] == tray_state
         assert any("cancelled" in n for n in app.tray.notifications)
@@ -205,11 +204,11 @@ class TestHotSwapAcrossEngines:
             raise RuntimeError("driver error")
 
         monkeypatch.setattr(
-            transcriber_module.WhisperTranscriber, "unload_model", broken_unload
+            transcriber_module.ParakeetTranscriber, "unload_model", broken_unload
         )
-        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][0])
+        app._switch_model("parakeet", AVAILABLE_MODELS["parakeet"][1])
 
-        assert isinstance(app.transcriber, transcriber_module.ParakeetTranscriber)
+        assert app.transcriber.model_name == AVAILABLE_MODELS["parakeet"][1]
         assert app.tray.states[-1] == "idle"
 
 
