@@ -1,11 +1,11 @@
 # Phase 2 results: Gate 2 (MCC-261)
 
 **Decision: open. Recommended: stop here, and don't plan a Rust core.** Ryan
-decides after a working day of his own dictation on this build (MCC-261).
+decides after a working day of dictation on this build (MCC-261).
 
-Every target is met, with one reading to agree on: the latency target is met
-by the time the app needs after the recording ends (58 / 115 ms). Counted from
-the hotkey release, the 300 ms release tail comes on top (358 / 415 ms). See
+Every target is met. The latency target counts from the end of the recording
+(Ryan, 2026-12-23): 58 / 115 ms. The 300 ms release tail comes before that, so
+from the hotkey release it is 358 / 415 ms. See
 [The release tail](#the-release-tail).
 
 ## Targets
@@ -51,9 +51,9 @@ release, so it includes the tail:
 | 300 (default) | 358 ms | 415 ms |
 | 0 | 57 ms | 108 ms |
 
-**Recommendation:** apply the target to the time after the tail. The tail is
-recording time the user asked for, not slowness, and shortening it brings the
-clipped words back.
+**Decided (Ryan, 2026-12-23):** the target applies to the time after the tail.
+The tail is deliberate recording time, and shortening it brings the clipped
+words back.
 
 ## The whole effort
 
@@ -109,12 +109,12 @@ installs cleanly". It does, so four to six weeks of rewriting would buy about
 
 ## State of the Phase 2 issues
 
-| Issue | State on 2026-12-22 |
+| Issue | State on 2026-12-23 |
 |---|---|
 | MCC-252, MCC-255 | Merged |
 | MCC-253 vocabulary hints | PR #119 open; **not part of the build measured here** |
 | MCC-254 live-typing spike | PR #120 open |
-| MCC-257 remove ROCm | PR #122, waits for Ryan's confirmation |
+| MCC-257 remove ROCm | PR #122, removal confirmed by Ryan on 2026-12-23 |
 | MCC-258, MCC-259, MCC-256 | PRs #123, #124, #125 |
 | MCC-260 retire engines | PRs #126 to #131 |
 
