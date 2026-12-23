@@ -252,6 +252,7 @@ case "$MODEL_CHOICE" in
     7)
         if [ "$HAVE_TCPP" != false ]; then
             MODEL_ARGS=(--set-model transcribe_cpp parakeet-tdt-0.6b-v2)
+            info "To type while you speak, set stt.streaming_enabled: true in $CONFIG_DIR/config.yaml (uses Parakeet Unified, another 731 MB, under the NVIDIA Open Model License)"
         else
             warn "Invalid choice, keeping the current selection ($CURRENT_MODEL)"
         fi

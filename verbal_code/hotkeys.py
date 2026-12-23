@@ -1,7 +1,9 @@
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable
+from typing import Any
 
 from pynput.keyboard import Key, KeyCode, Listener
 
@@ -68,6 +70,11 @@ _SPECIAL_KEY_MAP: dict[str, Key] = {
 
 _PynputKey = Key | KeyCode | None
 
+#: How often the keyboard is read while text is typed with the hotkey held.
+_POLL_S = 0.03
+#: How long simulated keys may take to reach the listener after typing ends.
+_SETTLE_S = 0.15
+
 
 def _normalize_key(key: _PynputKey) -> Key | str | None:
     """Reduce a raw pynput key event to a canonical Key or lowercase string.
@@ -108,6 +115,7 @@ class HotkeyListener:
         key_lower = key.lower()
         # Modifier-only combos (e.g. ctrl+alt+super) use a modifier as the
         # trigger; it is matched by modifier name rather than normalized key.
+        self._trigger_name = key_lower
         self._trigger_is_modifier = key_lower in _MODIFIER_MAP
         self._trigger_key: Key | str = _SPECIAL_KEY_MAP.get(key_lower, key_lower)
         self._on_activate = on_activate
@@ -118,6 +126,10 @@ class HotkeyListener:
         self._active = False
         self._lock = threading.Lock()
         self._listener: Listener | None = None
+        # Not None while the app types with the hotkey possibly held: the
+        # combo then follows this keyboard, not the event stream.
+        self._keyboard: Any = None
+        self._follow_until: float | None = None  # None: until after_typing()
 
     @property
     def is_active(self) -> bool:
@@ -141,8 +153,72 @@ class HotkeyListener:
             return self._modifier_name(key) == self._trigger_key
         return _normalize_key(key) == self._trigger_key
 
+    # ── Typing while the hotkey is held (live typing, MCC-256) ──
+
+    def before_typing(self) -> bool:
+        """Call before typing text while the hotkey may be held. The typed
+        keys reach this listener like the user's own, so from now until
+        :meth:`after_typing` the combo is read from the real keyboards.
+        False when that isn't possible: then don't type until the release."""
+        try:
+            with self._lock:
+                self._follow_until = None
+                keyboard = self._keyboard
+            if keyboard is None:
+                from verbal_code.x11_keyboard import PhysicalKeyboard
+
+                keyboard = PhysicalKeyboard(
+                    [*self._required_modifiers, self._trigger_name])
+                with self._lock:
+                    self._keyboard = keyboard
+                threading.Thread(target=self._follow, args=(keyboard,),
+                                 daemon=True).start()
+            keyboard.release_for_typing()
+            return True
+        except Exception as exc:  # noqa: BLE001 — no live typing, not a crash
+            logger.warning("Can't type while the hotkey is held (%s: %s)",
+                           type(exc).__name__, exc)
+            self.after_typing()
+            return False
+
+    def after_typing(self) -> None:
+        """The dictation's last text is typed: go back to key events, once
+        the last simulated keys have come through."""
+        with self._lock:
+            self._follow_until = time.monotonic() + _SETTLE_S
+
+    def _follow(self, keyboard: Any) -> None:
+        """Report the combo's changes from ``keyboard`` instead of events."""
+        while True:
+            time.sleep(_POLL_S)
+            try:
+                held = keyboard.combo_held()
+            except Exception:  # noqa: BLE001 — no keyboard left: nothing is held
+                held = False
+            self._set_active(held)
+            with self._lock:
+                until = self._follow_until
+                if until is not None and time.monotonic() >= until:
+                    self._keyboard = None
+                    # Events count again. What is down now was seen above.
+                    self._pressed_modifiers = (set(self._required_modifiers)
+                                               if self._active else set())
+                    self._trigger_held = self._active
+                    break
+        keyboard.close()
+
+    def _set_active(self, held: bool) -> None:
+        with self._lock:
+            if held == self._active:
+                return
+            self._active = held
+        callback = self._on_activate if held else self._on_deactivate
+        threading.Thread(target=callback, daemon=True).start()
+
     def _on_press(self, key: _PynputKey) -> None:
         with self._lock:
+            if self._keyboard is not None:
+                return
             mod = self._modifier_name(key)
             if mod:
                 self._pressed_modifiers.add(mod)
@@ -156,6 +232,8 @@ class HotkeyListener:
 
     def _on_release(self, key: _PynputKey) -> None:
         with self._lock:
+            if self._keyboard is not None:
+                return
             was_active = self._active
 
             mod = self._modifier_name(key)

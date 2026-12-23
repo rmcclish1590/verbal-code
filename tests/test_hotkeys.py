@@ -1,4 +1,5 @@
 import threading
+import time
 
 from pynput.keyboard import Key, KeyCode
 
@@ -97,3 +98,115 @@ class TestModifierOnlyCombo:
         listener._on_press(Key.alt_l)
         listener._on_press(Key.space)
         assert activate.fired()
+
+
+class _FakeKeyboard:
+    """The user's real keyboard, as x11_keyboard reads it."""
+
+    made: list = []
+
+    def __init__(self, combo):
+        self.combo, self.down = combo, True
+        self.released = 0
+        self.closed = False
+        _FakeKeyboard.made.append(self)
+
+    def combo_held(self):
+        return self.down
+
+    def release_for_typing(self):
+        self.released += 1
+
+    def close(self):
+        self.closed = True
+
+
+class TestTypingWhileTheHotkeyIsHeld:
+    """MCC-256: xdotool's simulated keys reach the listener like real ones,
+    so live typing ended the recording at its first word."""
+
+    def _held(self, monkeypatch):
+        from verbal_code import x11_keyboard
+
+        monkeypatch.setattr(_FakeKeyboard, "made", [])
+        monkeypatch.setattr(x11_keyboard, "PhysicalKeyboard", _FakeKeyboard)
+        listener, activate, deactivate = _make_listener(["super", "alt"], "space")
+        for key in (Key.cmd_l, Key.alt_l, Key.space):
+            listener._on_press(key)
+        assert activate.fired()
+        return listener, activate, deactivate
+
+    @staticmethod
+    def _wait(condition):
+        deadline = time.monotonic() + 3
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert condition()
+
+    def test_simulated_keys_neither_end_nor_start_a_dictation(self, monkeypatch):
+        listener, activate, deactivate = self._held(monkeypatch)
+        assert listener.before_typing()
+        [keyboard] = _FakeKeyboard.made
+        assert keyboard.combo == ["super", "alt", "space"]
+        assert keyboard.released == 1
+        activate.event.clear()
+        for key in (Key.cmd_l, Key.alt_l, Key.space):  # typed text, xdotool
+            listener._on_release(key)
+        for key in (Key.space, Key.cmd_l, Key.alt_l):
+            listener._on_press(key)
+        time.sleep(0.1)
+        assert listener.is_active
+        assert not deactivate.event.is_set() and not activate.event.is_set()
+        keyboard.down = False  # the user lets go
+        assert deactivate.fired() and not listener.is_active
+        for key in (Key.space, Key.cmd_l, Key.alt_l):  # xdotool's last keys
+            listener._on_press(key)
+        assert not activate.event.is_set()
+        listener.after_typing()
+        self._wait(lambda: keyboard.closed)
+        # Back to key events, with nothing left over.
+        listener._on_press(Key.space)
+        assert not activate.event.is_set()
+        listener._on_press(Key.cmd_l)
+        listener._on_press(Key.alt_l)
+        assert activate.fired()
+
+    def test_a_new_press_before_the_typing_ends_is_seen(self, monkeypatch):
+        listener, activate, deactivate = self._held(monkeypatch)
+        listener.before_typing()
+        [keyboard] = _FakeKeyboard.made
+        activate.event.clear()
+        keyboard.down = False
+        assert deactivate.fired()
+        keyboard.down = True
+        assert activate.fired()
+        listener.after_typing()  # the first dictation's
+        assert listener.before_typing()  # the second one types already
+        time.sleep(0.3)
+        assert not keyboard.closed and len(_FakeKeyboard.made) == 1
+        listener.after_typing()
+        self._wait(lambda: keyboard.closed)
+        # Still held: its release is an ordinary event again.
+        deactivate.event.clear()
+        listener._on_release(Key.space)
+        assert deactivate.fired()
+
+    def test_no_way_to_tell_the_keys_apart(self, monkeypatch, caplog):
+        from verbal_code import x11_keyboard
+
+        listener, _, deactivate = self._held(monkeypatch)
+        monkeypatch.setattr(x11_keyboard, "PhysicalKeyboard",
+                            lambda combo: (_ for _ in ()).throw(RuntimeError("no")))
+        assert listener.before_typing() is False
+        listener._on_release(Key.space)  # events still count
+        assert deactivate.fired()
+
+
+def test_parse_keys_reads_the_key_class_only():
+    from verbal_code.x11_keyboard import parse_keys
+
+    keys = [0] * 32
+    keys[8], keys[16] = 0b10, 0b100000  # space (65), Super_L (133)
+    reply = [1, 4, 5, 0, 0, 36, 248, 0, *keys]  # buttons first
+    assert parse_keys(reply, 2) == {65, 133}
+    assert parse_keys([], 1) == set()

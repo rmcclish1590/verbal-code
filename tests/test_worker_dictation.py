@@ -68,8 +68,59 @@ def backends():
         memory_total=8 << 30, memory_free=0)]
 
 
+WORDS = "zebra crossing over there with some very tall trees beside them".split()
+
+
+def spoken(samples):
+    """The words in so much audio: one each half second."""
+    return " ".join(WORDS[i % len(WORDS)] for i in range(samples // 8000))
+
+
+class ParakeetBufferedStreamOptions:
+    def __init__(self, *, left_ms, chunk_ms, right_ms):
+        self.chunk = chunk_ms * 16
+
+
+class _Stream:
+    """Commits whole chunks only, so a commit can end inside a word."""
+
+    def __init__(self, family):
+        self.chunk, self.samples, self.committed = family.chunk, 0, ""
+
+    def feed(self, pcm):
+        if _knob("crash_stream") and self.samples > 16 * 1600:
+            os.kill(os.getpid(), 9)
+        delay = _knob("feed_delay")
+        if delay and pcm.any():
+            time.sleep(float(delay))
+        self.samples += len(pcm)
+        heard = max(0, self.samples // self.chunk - 1) * self.chunk
+        text = spoken(heard)
+        self.committed = text[:max(0, len(text) - 2)]
+
+    def finalize(self):
+        self.committed = spoken(self.samples)
+
+    def text(self):
+        return types.SimpleNamespace(committed=self.committed,
+                                     full=self.committed)
+
+    def reset(self):
+        _Session.busy = False
+
+
 class _Session:
+    busy = False
+
+    def stream(self, *, family):
+        if _Session.busy:
+            raise RuntimeError("Busy")
+        _Session.busy = True
+        return _Stream(family)
+
     def run(self, pcm):
+        if _Session.busy:
+            raise RuntimeError("Busy")
         if pcm.any():  # the engine's per-load warm-up is silence
             delay = _knob("run_delay")
             if delay:
@@ -92,6 +143,8 @@ class Model:
         if _knob("fail_load"):
             raise RuntimeError("fake load failure")
         self.device = device
+        self.capabilities = types.SimpleNamespace(
+            supports_streaming=bool(_knob("streams")))
 
     def session(self, n_threads):
         return _Session()
@@ -177,6 +230,7 @@ class _CpuParakeet:
 
     supports_live_streaming = False
     made: list[_CpuParakeet] = []
+    speaks_words = False  # the same words as the fake stream
     load_gate: threading.Event | None = None
 
     def __init__(self, model_name=CPU_MODEL, **kwargs):
@@ -190,6 +244,8 @@ class _CpuParakeet:
         self.loaded = True
 
     def transcribe_batch(self, audio):
+        if _CpuParakeet.speaks_words:
+            return _spoken(len(audio))
         return f"cpu {SECRET} heard {len(audio)} samples"
 
     def reset(self):
@@ -251,6 +307,7 @@ def rig(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(transcriber_module, "ParakeetTranscriber", _CpuParakeet)
     monkeypatch.setattr(_CpuParakeet, "made", [])
     monkeypatch.setattr(_CpuParakeet, "load_gate", None)
+    monkeypatch.setattr(_CpuParakeet, "speaks_words", False)
     caplog.set_level("DEBUG")
     rig = _Rig(ctl)
     try:
@@ -307,6 +364,8 @@ def _make_app(rig, engine="transcribe_cpp", idle_seconds=0, **tcpp) -> VerbalCod
     app._stream_thread = None
     app._stream_stop = threading.Event()
     app._stream_failure = None
+    app._live_text = None
+    app._live_blocked = False
     app._streaming_enabled = False
     app._live_injection = False
     app._trim_silence_enabled = True
@@ -596,3 +655,224 @@ def test_11_shutdown_with_a_worker_running_leaves_no_process(rig):
     app.stop()
     assert not _workers()
     assert app.injector.injected == [] and not app.capture.recording
+
+
+# ── Live typing (MCC-256) ──
+
+
+def _spoken(samples) -> str:
+    scope: dict = {}
+    source = FAKE_LIBRARY[FAKE_LIBRARY.index("WORDS ="):
+                          FAKE_LIBRARY.index("class ParakeetBuffered")]
+    exec(source, scope)
+    return scope["spoken"](samples)
+
+
+def _said(seconds) -> str:
+    text = _spoken(int(RATE * seconds))
+    return text[0].upper() + text[1:] + " "
+
+
+class _LiveMic(_FakeMic):
+    """Hands out ``next_audio`` in capture-sized chunks when told to."""
+
+    def __init__(self):
+        super().__init__()
+        self.available = 0  # samples "spoken" so far
+        self.read = 0
+
+    def start(self):
+        super().start()
+        self.read = 0
+
+    def say(self, seconds):
+        self.available = int(RATE * seconds)
+
+    def get_chunk(self, timeout=0.1):
+        if self.read >= self.available:
+            time.sleep(0.005)
+            return None
+        chunk = self.next_audio[self.read:min(self.read + 1024, self.available)]
+        self.read += len(chunk)
+        return chunk
+
+    def stop(self):
+        self.available = len(self.next_audio)
+        return super().stop()
+
+    def get_all_chunks(self):
+        rest = self.next_audio[self.read:]
+        self.read = len(self.next_audio)
+        return [rest[i:i + 1024] for i in range(0, len(rest), 1024)]
+
+
+class _Keys(_FakeHotkey):
+    """A listener that can tell typed keys from the user's, or can't."""
+
+    def __init__(self, can=True):
+        self.can, self.typing = can, False
+
+    def before_typing(self):
+        self.typing = self.can
+        return self.can
+
+    def after_typing(self):
+        self.typing = False
+
+
+def _live_app(rig, **kwargs) -> VerbalCode:
+    rig.set("streams")
+    _CpuParakeet.speaks_words = True
+    app = _make_app(rig, **kwargs)
+    app.config["stt"]["streaming_enabled"] = True
+    app.transcriber.unload_model()
+    app.transcriber = create_transcriber(app.config)
+    assert app.transcriber.model_name == "parakeet-unified-en-0.6b"
+    app._streaming_enabled = app._live_injection = True
+    app.transcriber.load_model()
+    app._refresh_device()
+    app.capture, app.hotkey = _LiveMic(), _Keys()
+    return app
+
+
+def _typed(app) -> str:
+    return "".join(app.injector.injected)
+
+
+def test_live_1_types_while_speaking_and_the_rest_on_release(rig):
+    app = _live_app(rig)
+    app.capture.next_audio = _speech(5.0)
+    app._on_hotkey_pressed()
+    app.capture.say(4.0)
+    assert _wait_for(lambda: "there" in _typed(app))
+    assert app._recording and app.hotkey.typing
+    assert _said(5.0).startswith(_typed(app))
+    app._on_hotkey_released()
+    assert _typed(app) == _said(5.0)
+    assert len(app.injector.injected) >= 3
+    assert not app.hotkey.typing and app.tray.states[-1] == "idle"
+    assert app.transcriber.device == "vulkan" and not app.tray.notifications
+    # A second dictation starts from nothing.
+    app.injector.injected.clear()
+    _dictate(app, 2.0)
+    assert _typed(app) == _said(2.0)
+
+
+def test_live_2_release_during_a_chunk(rig):
+    app = _live_app(rig)
+    rig.set("feed_delay", 0.05)
+    app.capture.next_audio = _speech(3.3)
+    app._on_hotkey_pressed()
+    app.capture.say(3.0)
+    time.sleep(0.3)  # feeds are still running
+    app._on_hotkey_released()
+    assert _typed(app) == _said(3.3)
+
+
+def test_live_3_worker_killed_mid_stream(rig):
+    app = _live_app(rig)
+    app.capture.next_audio = _speech(6.0)
+    app._on_hotkey_pressed()
+    app.capture.say(3.0)
+    assert _wait_for(lambda: "over" in _typed(app))
+    before = _typed(app)
+    rig.set("crash_stream")
+    app.capture.say(4.0)
+    assert _wait_for(lambda: app.transcriber.stream_lost)
+    assert not _CpuParakeet.made  # no model loads while the user speaks
+    rig.clear("crash_stream")
+    app._on_hotkey_released()
+    # What was typed stays, the CPU supplies the rest, nothing twice.
+    assert _typed(app) == _said(6.0) and _typed(app).startswith(before)
+    assert sum("running on the CPU" in n for n in app.tray.notifications) == 1
+    _settle_retry(app)  # then back to the GPU, and live again
+    assert app.transcriber.device == "vulkan"
+    app.injector.injected.clear()
+    _dictate(app, 2.5)
+    assert _typed(app) == _said(2.5) and not app.transcriber.stream_lost
+
+
+def test_live_4_from_released_loses_no_audio(rig):
+    app = _live_app(rig)
+    app._on_idle_timeout()
+    assert app._released and not _workers()
+    rig.set("load_delay", 0.4)
+    app.capture.next_audio = _speech(4.0)
+    app._on_hotkey_pressed()
+    app.capture.say(3.0)  # all of it before the model is there
+    assert _wait_for(lambda: "over" in _typed(app))
+    app._on_hotkey_released()
+    assert _typed(app) == _said(4.0) and app._dictation_reloaded
+
+
+def test_live_5_no_gpu_types_everything_on_release(rig):
+    rig.set("fail_load")
+    app = _live_app(rig)
+    assert app.transcriber.device == "cpu"
+    _dictate(app, 3.0)
+    assert app.injector.injected == [_said(3.0)]
+
+
+def test_live_6_gpu_required_fails_visibly_and_keeps_what_was_typed(rig):
+    app = _live_app(rig, gpu_required=True)
+    app.capture.next_audio = _speech(6.0)
+    app._on_hotkey_pressed()
+    app.capture.say(3.0)
+    assert _wait_for(lambda: "over" in _typed(app))
+    rig.set("crash_stream")
+    app.capture.say(5.0)
+    assert _wait_for(lambda: app.transcriber.stream_lost)
+    app._on_hotkey_released()
+    assert _said(6.0).startswith(_typed(app).strip())
+    assert app.tray.states[-1] == "error" and not _CpuParakeet.made
+    assert "GPU required" in app.tray.notifications[-1]
+
+
+def test_live_7_a_listener_that_cannot_tell_keys_apart_waits(rig, caplog):
+    """Wayland in hold mode: typing would press shortcuts."""
+    app = _live_app(rig)
+    app.hotkey = _Keys(can=False)
+    app.capture.next_audio = _speech(4.0)
+    app._on_hotkey_pressed()
+    app.capture.say(3.5)
+    assert _wait_for(lambda: app._live_blocked)
+    assert app.injector.injected == []
+    app._on_hotkey_released()
+    assert app.injector.injected == [_said(4.0)]
+    # Toggle mode holds no key, so it types there too.
+    app.injector.injected.clear()
+    app._hotkey_mode = "toggle"
+    app._on_hotkey_pressed()
+    app.capture.say(3.5)
+    assert _wait_for(lambda: "over" in _typed(app))
+    app._on_hotkey_pressed()
+    assert _typed(app) == _said(4.0)
+
+
+def test_live_8_a_failed_injection_is_typed_with_the_next_piece(rig):
+    app = _live_app(rig)
+    works, inject = [False], app.injector.inject
+
+    def flaky(text):
+        if not works[0]:
+            works[0] = True
+            raise RuntimeError("xdotool failed")
+        inject(text)
+
+    app.injector.inject = flaky
+    _dictate(app, 5.0)
+    assert _typed(app) == _said(5.0)
+
+
+def test_live_9_warm_up_waits_for_a_live_dictation(rig):
+    app = _live_app(rig)
+    app.capture.next_audio = _speech(4.0)
+    app._on_hotkey_pressed()
+    app.capture.say(3.0)
+    assert _wait_for(lambda: "over" in _typed(app))
+    warm = threading.Thread(target=app.transcriber.warm_shaders)
+    warm.start()
+    time.sleep(0.2)
+    app._on_hotkey_released()
+    warm.join(10)
+    assert _typed(app) == _said(4.0) and not app.transcriber.stream_lost

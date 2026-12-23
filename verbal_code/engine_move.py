@@ -15,7 +15,8 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-ENGINE, MODEL = "transcribe_cpp", "parakeet-tdt-0.6b-v2"
+ENGINE = "transcribe_cpp"
+MODEL, LIVE_MODEL = "parakeet-tdt-0.6b-v2", "parakeet-unified-en-0.6b"
 #: The stamp's record that the question was answered: "accepted"/"declined".
 STAMP_KEY = "engine_move"
 ASK_AGAIN = "verbal-code --migrate-engine"
@@ -33,6 +34,10 @@ _AGAINST = {
     "sherpa": ("sherpa Kroko uses about as much RAM, but typed 6.9% of words "
                "wrong, against 3.2%."),
 }
+#: With live typing on, for the engines that have it (the MCC-254 spike).
+_LIVE_GAIN = ("Your config has live typing on: it types while you speak, with the "
+              "Parakeet Unified model. 4.0% of words were wrong, against 7.6% "
+              "for sherpa Kroko.")
 
 
 def _unavailable(config: dict) -> str | None:
@@ -95,19 +100,20 @@ def offer(config: dict, config_path: str | None, *, update: bool,
     why = _unavailable(config)
     if why is not None:
         return say(f"Parakeet on the GPU can't be used here: {why}.")
-    if (config.get("stt") or {}).get("streaming_enabled"):
-        print("Parakeet on the GPU is available, but not offered: your config "
-              "has live typing on (stt.streaming_enabled), which it can't do yet.")
-        return 0
+    live = bool((config.get("stt") or {}).get("streaming_enabled"))
+    new_model = LIVE_MODEL if live else MODEL
     if not interactive:
         print(f"Parakeet on the GPU is available for this machine; to move to "
               f"it from {engine}, run {ASK_AGAIN} in a terminal.")
         return 0
 
     print(f"\nVerbal Code can now run Parakeet on your GPU instead of {engine} "
-          f"({model}).\n{_GAIN}\n{_AGAINST[engine]}")
-    download = ("" if gguf_models.is_downloaded(MODEL)
+          f"({model}).\n{_LIVE_GAIN if live else _GAIN + chr(10) + _AGAINST[engine]}")
+    download = ("" if gguf_models.is_downloaded(new_model)
                 else " It downloads a 730 MB model.")
+    licence = gguf_models.GGUF_MODELS[new_model].licence
+    if licence:
+        print(f"Using that model means accepting its licence: {licence}")
     try:
         answer = ask(f"Your other settings stay.{download} Move to it? [Y/n] ")
     except (EOFError, KeyboardInterrupt):
@@ -119,7 +125,7 @@ def offer(config: dict, config_path: str | None, *, update: bool,
         return 0
 
     try:
-        gguf_models.ensure_downloaded(MODEL)
+        gguf_models.ensure_downloaded(new_model)
         _apply(config_path, engine, model)
     except KeyboardInterrupt:
         print(f"\nInterrupted; your config still selects {engine}. "

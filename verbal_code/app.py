@@ -7,11 +7,14 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 import yaml
 
 from verbal_code import APP_NAME, __version__
+
+if TYPE_CHECKING:
+    from verbal_code.live_text import LiveText
 
 logger = logging.getLogger("verbal_code")
 
@@ -691,6 +694,8 @@ class _Stopped:
     live_tail: str = ""  # live engines: the flushed text, post-processed
     stream_failure: Exception | None = None  # the stream thread failed
     finalize_failure: Exception | None = None  # stream_finalize raised
+    live: LiveText | None = None  # engines that stream fragments (MCC-256)
+    stream_lost: bool = False  # the engine couldn't finish the stream
 
 
 class VerbalCode:
@@ -753,10 +758,9 @@ class VerbalCode:
         self._trim_silence_enabled: bool = vad_cfg.get("trim_silence", True)
         self._trim_threshold_db: float = vad_cfg.get("trim_threshold_db", -40.0)
 
-        # With the sherpa or vosk engine, streaming injects each utterance
-        # live as it finalises. Off by default: batch transcription on hotkey release
-        # covers normal dictation without the per-interval inference cost
-        # while recording.
+        # Live typing: transcribe_cpp types while the user speaks (MCC-256),
+        # sherpa and vosk after each pause. Off by default: batch
+        # transcription on hotkey release costs nothing while recording.
         self._streaming_enabled: bool = stt_cfg.get("streaming_enabled", False)
 
         self.capture = AudioCapture(
@@ -805,15 +809,16 @@ class VerbalCode:
         )
         self._tray_enabled: bool = tray_cfg.get("enabled", True)
         from verbal_code.transcriber import (
-            AVAILABLE_MODELS,
+            available_models,
             current_selection,
             installed_engines,
         )
 
+        models = available_models(config)
         model_menu = [
-            (engine, AVAILABLE_MODELS[engine])
+            (engine, models[engine])
             for engine in installed_engines()
-            if engine in AVAILABLE_MODELS
+            if engine in models
         ]
         self.tray = SystemTray(
             on_quit=self._on_tray_quit,
@@ -883,6 +888,11 @@ class VerbalCode:
         # Set by the streaming thread when the engine raised; reported by
         # _finish_live_dictation.
         self._stream_failure: Exception | None = None
+        # This dictation's text, for engines that stream fragments; None for
+        # those that stream whole utterances.
+        self._live_text: LiveText | None = None
+        # Typing isn't possible until the release (this dictation).
+        self._live_blocked = False
         # Live injection needs stream text the engine will never revise;
         # engines with revisable partials (Whisper) keep streaming log-only
         # and rely on batch transcription at release.
@@ -891,11 +901,9 @@ class VerbalCode:
         )
         if self._streaming_enabled and not self._live_injection:
             logger.info(
-                "stt.streaming_enabled is on, but the configured engine only "
-                "produces revisable partial results, so streaming is skipped "
-                "entirely; text is transcribed and injected in one batch on "
-                "hotkey release (use the sherpa or vosk engine for live "
-                "injection)."
+                "stt.streaming_enabled is on, but the configured engine can't "
+                "type while you speak (transcribe_cpp on a GPU, sherpa and "
+                "vosk can); text is typed in one batch on hotkey release."
             )
 
     def start(self) -> None:
@@ -1303,6 +1311,11 @@ class VerbalCode:
         # them instead (MCC-42).
         if self._live_injection:
             self._stream_failure = None
+            self._live_blocked = False
+            self._live_text = (
+                self._new_live_text()
+                if getattr(self.transcriber, "stream_yields_fragments", False)
+                else None)
             self._stream_stop.clear()
             self._stream_thread = threading.Thread(
                 target=self._streaming_loop, daemon=True
@@ -1366,8 +1379,70 @@ class VerbalCode:
                 logger.debug("[stream] %s", text)
             else:
                 logger.debug("[stream] %d chars", len(text))
-            if self._live_injection:
+            if self._live_text is not None:
+                self._type_live(self._live_text, text)
+            elif self._live_injection:
                 self._inject_stream_text(text)
+
+    def _new_live_text(self) -> LiveText:
+        """The text of one live dictation, put through the same passes as
+        :meth:`_postprocess`, minus its side effect (spelled terms)."""
+        import copy
+
+        from verbal_code.live_text import LiveText
+
+        corrector = (self.dictionary_corrector.for_one_dictation()
+                     if self._dictionary_enabled else None)
+        address = (self.address_normalizer.without_suggestions()
+                   if self.address_normalizer is not None else None)
+        address_phrases = address.trigger_phrases if address is not None else []
+
+        def correct(text: str) -> str:
+            if corrector is not None:
+                text = corrector.correct(text)
+            return address.normalize(text) if address is not None else text
+
+        phrases = [phrase for entry in self.dictionary_store.entries
+                   if corrector is not None and entry.enabled
+                   for phrase in (entry.term, *entry.variants)]
+        self.text_processor.reset()
+        return LiveText(correct, copy.deepcopy(self.text_processor), phrases,
+                        address_phrases)
+
+    def _type_live(self, live: LiveText, piece: str) -> None:
+        """Type what a committed piece makes certain. What can't be typed
+        now stays in ``live`` and comes with the next piece or the tail."""
+        text = live.add(piece)
+        if not text or self._live_blocked:
+            return
+        if not self._can_type_now():
+            self._live_blocked = True
+            logger.warning("Live typing isn't possible while this hotkey is "
+                           "held; the text is typed on release. Set "
+                           "hotkey.mode: toggle to see it while you speak.")
+            return
+        try:
+            self.injector.inject(text)
+        except Exception as exc:  # noqa: BLE001 — reported with the tail
+            logger.error("Live injection failed: %s", exc)
+            return
+        live.typed(text)
+
+    def _can_type_now(self) -> bool:
+        """Typing is safe although the hotkey may be held: the listener can
+        tell the typed keys from the user's (X11 only)."""
+        if self._hotkey_mode == "toggle":
+            return True
+        before_typing = getattr(self.hotkey, "before_typing", None)
+        return before_typing is not None and before_typing()
+
+    def _typing_done(self) -> None:
+        """Go back to following the hotkey's key events."""
+        if self._live_text is None or self._hotkey_mode == "toggle":
+            return
+        after_typing = getattr(self.hotkey, "after_typing", None)
+        if after_typing is not None:
+            after_typing()
 
     def _inject_stream_text(self, text: str) -> None:
         """Inject one finalised stream utterance into the focused window."""
@@ -1395,6 +1470,7 @@ class VerbalCode:
             stopped = self._stop_capture(self._release_tail_s if tail else 0.0)
             self._process_dictation(stopped, released_at)
         finally:
+            self._typing_done()
             with self._dictation_lock:
                 self._processing = False
         self._schedule_gpu_retry()
@@ -1459,6 +1535,14 @@ class VerbalCode:
             return
         try:
             tail = self.transcriber.stream_finalize()
+            if self._live_text is not None:
+                stopped.live = self._live_text
+                stopped.stream_lost = self.transcriber.stream_lost
+                if stopped.stream_lost:
+                    stopped.live.raw += tail
+                else:
+                    stopped.live_tail = stopped.live.finish(tail)
+                return
             # Post-processed here too: the next press resets the text
             # processor, whose capitalization carries across segments.
             stopped.live_tail = self._postprocess(tail) if tail.strip() else ""
@@ -1472,6 +1556,8 @@ class VerbalCode:
         inject), False on failure — the caller uses this for the latency log.
         """
         if stopped.stream_failure is not None:
+            if self._report_known_failure(stopped.stream_failure):
+                return False
             logger.error("Live transcription failed: %s", stopped.stream_failure)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify(APP_NAME, "Live transcription failed — check logs")
@@ -1480,10 +1566,41 @@ class VerbalCode:
             logger.error("Stream finalize failed: %s", stopped.finalize_failure)
             self.tray.set_state(self._TrayState.ERROR)
             return False
+        if stopped.live is not None:
+            return self._finish_live_text(stopped, stopped.live)
         if stopped.live_tail:
             return self._inject_text(stopped.live_tail)
         self.tray.set_state(self._TrayState.IDLE)
         return True
+
+    def _finish_live_text(self, stopped: _Stopped, live: LiveText) -> bool:
+        """Type the rest of a live dictation (MCC-256). When the GPU failed
+        on the way, the whole recording is transcribed again, on the CPU,
+        and only what follows the text already committed is typed."""
+        spoken = max(0.0, stopped.duration - stopped.tail_s)
+        if spoken < self.MIN_AUDIO_SECONDS:
+            logger.info("Audio too short (%.2fs), skipping transcription", spoken)
+            self.tray.set_state(self._TrayState.IDLE)
+            return True
+        tail, failed = stopped.live_tail, False
+        if stopped.stream_lost:
+            audio = self._trim_batch_audio(stopped.audio)
+            if audio is not None:
+                raw = self._transcribe(audio)
+                failed = raw is None
+                live.replace_rest(raw or "")
+            tail = live.finish()
+        logger.info("Transcribed %d chars live", len(live.raw))
+        if self.address_normalizer is not None:
+            # For its side effect: offering spelled terms (MCC-192).
+            self.address_normalizer.normalize(self._apply_dictionary(live.raw))
+        typed = self._inject_text(tail) if tail else True
+        if failed:
+            self.tray.set_state(self._TrayState.ERROR)
+            return False
+        if typed:
+            self.tray.set_state(self._TrayState.IDLE)
+        return typed
 
     def _end_recording(self, by_key: bool = True) -> bool:
         """At the release: mark the dictation as processing and show it.
@@ -1559,21 +1676,27 @@ class VerbalCode:
             return None
         return batch.audio
 
-    def _run_transcription(self, audio: object) -> str | None:
-        """Run batch transcription; return the processed text or None on failure."""
+    def _report_known_failure(self, exc: Exception) -> bool:
+        """Report a failure that has a message of its own; False: it doesn't."""
         from verbal_code.gguf_models import GgufVerificationError
         from verbal_code.transcriber import GpuRequiredError
 
+        if isinstance(exc, GpuRequiredError):
+            self._report_gpu_required(exc)
+        elif isinstance(exc, GgufVerificationError):
+            self._report_bad_model_file(exc)
+        else:
+            return False
+        return True
+
+    def _transcribe(self, audio: object) -> str | None:
+        """Batch transcription: the engine's own text, or None on failure."""
         self._wait_for_model()
         try:
-            raw = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
-        except GpuRequiredError as exc:
-            self._report_gpu_required(exc)
-            return None
-        except GgufVerificationError as exc:
-            self._report_bad_model_file(exc)
-            return None
+            raw: str = self.transcriber.transcribe_batch(audio)  # type: ignore[arg-type]
         except Exception as exc:
+            if self._report_known_failure(exc):
+                return None
             logger.error("Transcription failed: %s", exc)
             self.tray.set_state(self._TrayState.ERROR)
             self.tray.notify(
@@ -1583,6 +1706,13 @@ class VerbalCode:
 
         self._refresh_device()
         self._report_gpu_fallback()
+        return raw
+
+    def _run_transcription(self, audio: object) -> str | None:
+        """Run batch transcription; return the processed text or None on failure."""
+        raw = self._transcribe(audio)
+        if raw is None:
+            return None
         if not raw.strip():
             logger.info("No speech detected")
             self.tray.set_state(self._TrayState.IDLE)
@@ -1919,10 +2049,12 @@ def _run_set_model(
     from verbal_code.transcriber import (
         AVAILABLE_MODELS,
         apply_selection,
+        available_models,
         installed_engines,
     )
 
-    if engine not in installed_engines() or model not in AVAILABLE_MODELS[engine]:
+    known = AVAILABLE_MODELS.get(engine, []) + available_models(config).get(engine, [])
+    if engine not in installed_engines() or model not in known:
         print(f"Unknown model '{engine} {model}'. Choose one of:", file=sys.stderr)
         _run_list_models(file=sys.stderr)
         sys.exit(2)
@@ -1951,6 +2083,9 @@ def _run_download_model(config: dict) -> None:
         print(f"The {engine} model '{model}' is already downloaded.")
         return
     print(f"Downloading the {engine} model '{model}'...")
+    licence = getattr(transcriber, "model_licence", "")
+    if licence:
+        print(f"Using this model means accepting its licence: {licence}")
     retry = "Run `verbal-code --download-model` again to finish it."
     try:
         transcriber.download_model()

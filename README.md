@@ -99,8 +99,8 @@ the download fails, the config isn't changed.
 Your answer is remembered. To be asked again, run `verbal-code
 --migrate-engine`. To go back, choose the old model in the tray's Model menu.
 Without a terminal, the update only prints that the move is available. With
-live typing on (`stt.streaming_enabled: true`) it isn't offered, because the
-GPU engine can't type live yet.
+live typing on (`stt.streaming_enabled: true`) it stays on, and the model that
+types live is downloaded instead (see [Live typing](#live-typing)).
 
 ### After upgrading Linux Mint
 
@@ -157,7 +157,7 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 ```yaml
 stt:
   engine: "parakeet"   # or "sherpa", "whisper", "moonshine", "vosk", "transcribe_cpp"
-  streaming_enabled: false  # live injection while recording (see below)
+  streaming_enabled: false  # type while you speak (see Live typing below)
   cpu_threads: 6       # optional; default = one per physical CPU core
   whisper:
     model: "distil-small.en" # see table below
@@ -186,13 +186,47 @@ stt:
     gpu_required: false      # true = an error instead of the CPU fallback
 ```
 
-`streaming_enabled` runs incremental transcription while you hold the hotkey.
-With the **sherpa** or **vosk** engine, each utterance is injected live into the
-focused window as it finalises (a pause ends an utterance) — words appear while
-you speak, and releasing the hotkey just flushes the last utterance. Parakeet,
-Whisper, and Moonshine have no final-text streaming, so with those engines the
-setting has no effect and the text arrives in one batch on release. Off by
-default: streaming costs continuous inference during recording.
+#### Live typing
+
+`streaming_enabled: true` types while you speak. It is off by default, because
+it transcribes the whole time you are recording.
+
+- **transcribe_cpp** (recommended) types on the GPU, word by word, without
+  waiting for a pause. It loads another model for this, Parakeet Unified EN
+  0.6B, whatever `transcribe_cpp.model` says: the default Parakeet can't
+  stream. The 731 MB file is downloaded once. It is under the
+  [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
+  not CC-BY-4.0.
+- **sherpa** and **vosk** type each utterance after a pause, on the CPU.
+- **parakeet**, **whisper** and **moonshine** can't, so the setting has no
+  effect there.
+
+With transcribe_cpp the finished text is the same as if the dictation had been
+processed in one piece: commands, dictionary terms and addresses work, also
+when the engine hears them in parts. Text that is typed is never changed, so
+the last word or two wait until the next words show that they won't change.
+A few things wait longer: "new" (it could become "new line"), a row of digits,
+the start of a dictionary term, and everything between "begin address" and
+"finish address".
+
+Measured on an RX 9060 XT and a Ryzen 5 5600G, for a 15 s dictation:
+
+| | Live typing | Batch |
+|---|---|---|
+| Words wrong, as typed, personal set | 4.0% | 3.2% |
+| Spoken word to text on screen, median / worst | 1.2 / 1.9 s | on release |
+| of which the engine | 0.9 / 1.4 s | – |
+| Last text ready after the stream ends | 45–55 ms | 110 ms |
+| CPU time | 1.1 s (0.9 s worker, 0.2 s app) | 0.14 s |
+| GPU busy | 680 ms | 33 ms |
+| VRAM | 738 MiB | 707 MiB |
+
+If the GPU fails during a live dictation, what was typed stays, and the rest is
+transcribed on the CPU after you release the hotkey.
+
+**Hold mode and Wayland.** Typing while you hold the hotkey needs X11, where the
+app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
+"toggle"` to see text while you speak; in hold mode it is typed on release.
 
 **Whisper models** (accuracy vs speed):
 
@@ -216,7 +250,7 @@ default: streaming costs continuous inference during recording.
   Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
   The same model as the parakeet engine, about four times faster and with a
   seventh of the RAM (see [GPU acceleration](#gpu-acceleration)). Batch on
-  release. Needs a Vulkan GPU driver (Mesa's RADV on AMD). When the GPU
+  release, or [live typing](#live-typing). Needs a Vulkan GPU driver (Mesa's RADV on AMD). When the GPU
   can't be used (no device, a failed load, a failure in the middle of a
   dictation), it switches to the same Parakeet model on the CPU (the
   parakeet engine), retries the dictation there so no text is lost, shows
@@ -254,7 +288,14 @@ stt:
 ```
 
 ```yaml
-# Live streaming: each utterance is typed as soon as you pause.
+# Live typing on the GPU: words appear while you speak.
+stt:
+  engine: "transcribe_cpp"
+  streaming_enabled: true
+```
+
+```yaml
+# Live typing on the CPU: each utterance is typed as soon as you pause.
 stt:
   engine: "sherpa"
   streaming_enabled: true
@@ -756,7 +797,7 @@ second press in toggle mode) to the text being on screen, as one line:
 The latency covers everything after release: the release tail
 (`audio.release_tail_ms`, 300 ms by default), silence trimming, transcription,
 dictionary, address and punctuation processing, and typing or pasting the text. With a
-live-streaming engine (sherpa or vosk and `streaming_enabled: true`) most text
+live-streaming engine (transcribe_cpp, sherpa or vosk and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
 inject logs no latency line. A dictation that had to reload a released model

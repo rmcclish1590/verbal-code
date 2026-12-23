@@ -50,6 +50,10 @@ class GgufModel:
     filename: str
     size: int
     sha256: str
+    #: Can transcribe while audio arrives (live typing, MCC-256).
+    streams: bool = False
+    #: Shown before the download when the terms are more than attribution.
+    licence: str = ""
 
     @property
     def url(self) -> str:
@@ -68,6 +72,19 @@ GGUF_MODELS: dict[str, GgufModel] = {
         filename="parakeet-tdt-0.6b-v2-Q8_0.gguf",
         size=729_574_912,
         sha256="f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
+    ),
+    # Parakeet Unified EN 0.6B, Q8_0: live typing (docs/live-typing-spike.md,
+    # MCC-254). Loaded only when stt.streaming_enabled is on.
+    "parakeet-unified-en-0.6b": GgufModel(
+        repo="handy-computer/parakeet-unified-en-0.6b-gguf",
+        revision="843b1b175ace04f5a89d379c79e2518c0d065b25",
+        filename="parakeet-unified-en-0.6b-Q8_0.gguf",
+        size=731_357_568,
+        sha256="4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+        streams=True,
+        licence="NVIDIA Open Model License, "
+                "https://www.nvidia.com/en-us/agreements/enterprise-software/"
+                "nvidia-open-model-license/",
     ),
 }
 

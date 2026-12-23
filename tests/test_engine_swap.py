@@ -322,6 +322,8 @@ def _make_dictation_app(engine, audio):
     app._stream_thread = None
     app._stream_stop = threading.Event()
     app._stream_failure = None
+    app._live_text = None
+    app._live_blocked = False
     app._streaming_enabled = True
     app._live_injection = app.transcriber.supports_live_streaming
     app._trim_silence_enabled = True
