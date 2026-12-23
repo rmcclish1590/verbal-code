@@ -1,7 +1,6 @@
 import contextlib
 import gc
 import glob
-import json
 import logging
 import os
 import threading
@@ -16,7 +15,6 @@ logger = logging.getLogger("verbal_code")
 
 _DEFAULT_SAMPLE_RATE = 16000
 _STREAM_INTERVAL_SECONDS = 1.5
-_VOSK_PCM_CHUNK_SIZE = 4000
 # Parakeet's FastConformer attention is tuned for segments up to ~25-30s;
 # longer recordings are cut at quiet points into windows of at most this.
 _PARAKEET_CHUNK_SECONDS = 25
@@ -218,7 +216,6 @@ _HOST_PEAK_MIB: dict[tuple[str, str], int] = {
     ("sherpa", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"): 100,
     ("sherpa",
      "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"): 900,
-    ("vosk", "vosk-model-small-en-us-0.15"): 300,
 }
 _UNKNOWN_HOST_PEAK_MIB = 1500
 # transcribe_cpp on Vulkan (MCC-241), measured on the reference machine
@@ -798,123 +795,6 @@ class WhisperTranscriber(TranscriberBase):
             self._batched = None
             self._model = None
         self.reset()
-        gc.collect()
-
-
-class VoskTranscriber(TranscriberBase):
-    """Vosk-backed transcriber.  Lightweight; works offline without a GPU.
-
-    Vosk's streaming recognizer finalises an utterance whenever it detects a
-    pause; finalised text is never revised afterwards, so it can be injected
-    live as each utterance completes.
-    """
-
-    supports_live_streaming = True
-
-    def __init__(
-        self,
-        model_name: str = "vosk-model-small-en-us-0.15",
-        sample_rate: int = _DEFAULT_SAMPLE_RATE,
-    ):
-        self.model_name = model_name
-        self.sample_rate = sample_rate
-        self._model: Any = None
-        self._recognizer: Any = None
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def _to_pcm(audio: np.ndarray) -> bytes:
-        """Convert float32 audio to 16-bit PCM bytes expected by Vosk."""
-        return (
-            np.clip(audio * _PCM_MAX_AMPLITUDE, _PCM_MIN_AMPLITUDE, _PCM_MAX_AMPLITUDE)
-            .astype(np.int16)
-            .tobytes()
-        )
-
-    def load_model(self) -> None:
-        """Load the Vosk model, downloading it first if not cached locally."""
-        import vosk
-
-        vosk.SetLogLevel(-1)
-
-        model_dir = os.path.join(
-            os.path.expanduser("~/.cache/verbal-code/models"), self.model_name
-        )
-        logger.info("Loading Vosk model '%s'...", self.model_name)
-        t0 = time.monotonic()
-
-        if os.path.isdir(model_dir):
-            self._model = vosk.Model(model_path=model_dir)
-        else:
-            os.makedirs(os.path.dirname(model_dir), exist_ok=True)
-            logger.info("Model not found locally, downloading...")
-            self._model = vosk.Model(model_name=self.model_name)
-
-        logger.info("Vosk model loaded in %.2fs", time.monotonic() - t0)
-        self._new_recognizer()
-
-    def _new_recognizer(self) -> None:
-        import vosk
-
-        self._recognizer = vosk.KaldiRecognizer(self._model, self.sample_rate)
-        self._recognizer.SetWords(True)
-
-    def transcribe_batch(self, audio: np.ndarray) -> str:
-        """Feed the full audio to the Vosk recognizer and return the final text."""
-        if self._model is None:
-            self.load_model()
-
-        duration = len(audio) / self.sample_rate
-        logger.info("Transcribing %.2fs of audio (Vosk)...", duration)
-
-        t0 = time.monotonic()
-        pcm = self._to_pcm(audio)
-
-        with self._lock:
-            self._new_recognizer()
-            for i in range(0, len(pcm), _VOSK_PCM_CHUNK_SIZE):
-                self._recognizer.AcceptWaveform(pcm[i : i + _VOSK_PCM_CHUNK_SIZE])
-            result = json.loads(self._recognizer.FinalResult())
-
-        text: str = result.get("text", "")
-        logger.info("Vosk transcription done in %.2fs", time.monotonic() - t0)
-        return text
-
-    def transcribe_stream(self, chunk: np.ndarray) -> Generator[str]:
-        """Feed ``chunk`` to the recognizer; yield each utterance as it finalises."""
-        if self._model is None:
-            self.load_model()
-
-        pcm = self._to_pcm(np.asarray(chunk, dtype=np.float32))
-        with self._lock:
-            finalised = self._recognizer.AcceptWaveform(pcm)
-            text = (
-                json.loads(self._recognizer.Result()).get("text", "")
-                if finalised
-                else ""
-            )
-        if text:
-            yield text
-
-    def stream_finalize(self) -> str:
-        """Flush the utterance still open when the stream ended."""
-        if self._model is None:
-            return ""
-        with self._lock:
-            text: str = json.loads(self._recognizer.FinalResult()).get("text", "")
-            self._new_recognizer()
-        return text
-
-    def reset(self) -> None:
-        """Reset the Vosk recognizer state for a new dictation session."""
-        if self._model is not None:
-            self._new_recognizer()
-
-    def unload_model(self) -> None:
-        """Drop the Kaldi model and recognizer so their memory can be reclaimed."""
-        with self._lock:
-            self._recognizer = None
-            self._model = None
         gc.collect()
 
 
@@ -1769,7 +1649,6 @@ AVAILABLE_MODELS: dict[str, list[str]] = {
         "small.en",
         "large-v3-turbo",
     ],
-    "vosk": ["vosk-model-small-en-us-0.15"],
     # Parakeet TDT 0.6B v2 Q8_0 on a Vulkan GPU (MCC-231); the names are
     # gguf_models.GGUF_MODELS keys.
     "transcribe_cpp": ["parakeet-tdt-0.6b-v2"],
@@ -1779,7 +1658,6 @@ _ENGINE_PACKAGES: dict[str, str] = {
     "parakeet": "onnx_asr",
     "sherpa": "sherpa_onnx",
     "whisper": "faster_whisper",
-    "vosk": "vosk",
     "transcribe_cpp": "transcribe_cpp",
 }
 
@@ -1788,7 +1666,6 @@ _MODEL_CONFIG_KEYS: dict[str, tuple[str, str]] = {
     "parakeet": ("parakeet", "model"),
     "sherpa": ("sherpa", "model"),
     "whisper": ("whisper", "model"),
-    "vosk": ("vosk", "model_name"),
     "transcribe_cpp": ("transcribe_cpp", "model"),
 }
 
@@ -1910,8 +1787,6 @@ def create_transcriber(config: dict) -> TranscriberBase:
             model_name=model, cpu_threads=cpu_threads, sample_rate=sample_rate
         )
 
-    if engine == "vosk":
-        return VoskTranscriber(model_name=model, sample_rate=sample_rate)
 
 
     if engine == "transcribe_cpp":

@@ -50,8 +50,7 @@ install_missing_apt_packages
 
 # ── Python venv ──
 # A venv left on the Python an OS upgrade removed (MCC-217) is set aside
-# and rebuilt: its extras become the menu's default below, and a failed
-# install puts it back.
+# and rebuilt; a failed install puts it back.
 check_venv
 PREVIOUS_VENV="$VC_DATA_DIR/venv.previous"
 VENV_SET_ASIDE=false
@@ -68,12 +67,10 @@ restore_previous_venv() {
 case "$VENV_STATE" in
     healthy)
         info "Venv already exists at $VENV_DIR"
-        PREVIOUS_EXTRAS=$(detect_extras)
         "$PYTHON" -m pip install --upgrade pip --quiet
         ;;
     stale)
         warn "$VENV_STALE_NOTE Rebuilding it for Python $PY_VERSION."
-        PREVIOUS_EXTRAS=$(detect_extras)
         rm -rf "$PREVIOUS_VENV"
         mv "$VENV_DIR" "$PREVIOUS_VENV"
         VENV_SET_ASIDE=true
@@ -83,40 +80,11 @@ case "$VENV_STATE" in
         ok "Venv created"
         ;;
     *)
-        PREVIOUS_EXTRAS=""
         info "Creating Python venv at $VENV_DIR..."
         create_venv
         ok "Venv created"
         ;;
 esac
-
-# ── Optional STT engines ──
-# parakeet, sherpa and whisper are core dependencies in pyproject.toml and
-# are always installed; only vosk is an extra.
-echo ""
-info "Parakeet, sherpa-onnx and faster-whisper engines are always installed."
-info "Choose an optional extra engine:"
-echo "  1) none (recommended)"
-echo "  2) vosk (lightweight streaming, ~40MB, lower accuracy)"
-echo ""
-# Enter keeps the extras already installed.
-case "$PREVIOUS_EXTRAS" in
-    "[vosk]") EXTRAS_DEFAULT=2 ;;
-    *) EXTRAS_DEFAULT=1 ;;
-esac
-# `|| true`: with no terminal, EOF takes the default, as Enter does.
-read -rp "Enter choice [$EXTRAS_DEFAULT]: " STT_CHOICE || true
-STT_CHOICE="${STT_CHOICE:-$EXTRAS_DEFAULT}"
-
-case "$STT_CHOICE" in
-    1) EXTRAS="" ;;
-    2) EXTRAS="[vosk]" ;;
-    *)
-        warn "Invalid choice, installing no extra engines"
-        EXTRAS=""
-        ;;
-esac
-EXTRAS=$(installable_extras "$SCRIPT_DIR" "$EXTRAS")
 
 # Older installs pulled in torch (~2 GB) for Silero VAD; faster-whisper's
 # bundled ONNX VAD replaced it, so reclaim the space on upgrade.
@@ -130,12 +98,12 @@ fi
 # A failed build stops here, before anything is installed (MCC-132).
 # Re-running the installer upgrades an existing venv; ./update.sh does the
 # same with rollback and without the menus.
-build_package "$SCRIPT_DIR" "$EXTRAS"
+build_package "$SCRIPT_DIR"
 info "Installing verbal-code and its dependencies in editable mode..."
-deploy_package "$SCRIPT_DIR" "$EXTRAS"
+deploy_package "$SCRIPT_DIR"
 replace_rocm_ct2 \
     || fail "Could not replace the ROCm build of CTranslate2 with PyPI's (see above). Run ./install.sh again."
-ok "verbal-code package installed${EXTRAS:+ with extras $EXTRAS}"
+ok "verbal-code package installed"
 
 # ── GPU ──
 # Parakeet on Vulkan (MCC-231): two wheels, hash-checked; never fatal.
@@ -228,7 +196,7 @@ case "$MODEL_CHOICE" in
             && [ "$OTHER_CHOICE" -ge 1 ] && [ "$OTHER_CHOICE" -le ${#OTHER_MODELS[@]} ]; then
             read -r OTHER_ENGINE OTHER_MODEL <<< "${OTHER_MODELS[$((OTHER_CHOICE - 1))]}"
             MODEL_ARGS=(--set-model "$OTHER_ENGINE" "$OTHER_MODEL")
-            if [ "$OTHER_ENGINE" = sherpa ] || [ "$OTHER_ENGINE" = vosk ]; then
+            if [ "$OTHER_ENGINE" = sherpa ]; then
                 info "To type while you speak, set stt.streaming_enabled: true in $CONFIG_DIR/config.yaml"
             fi
         else

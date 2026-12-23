@@ -28,7 +28,7 @@ stt:
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true
   #
-  # Engines: "parakeet", "sherpa", "whisper", "vosk",
+  # Engines: "parakeet", "sherpa", "whisper",
   # "transcribe_cpp" (Parakeet on a Vulkan GPU). The installer writes its
   # choice here. With no engine set, the app uses "transcribe_cpp" when the
   # install recorded a Vulkan GPU, else "parakeet".
@@ -53,7 +53,7 @@ stt:
   # Type while you speak. transcribe_cpp types word by word on the GPU, about
   # a second behind you; it loads Parakeet Unified for this (another 731 MB
   # download, NVIDIA Open Model License) instead of transcribe_cpp.model.
-  # sherpa and vosk type each utterance after a pause. The other engines
+  # sherpa types each utterance after a pause. The other engines
   # can't, and type everything on release.
   # On Wayland this needs hotkey.mode: "toggle".
   # It transcribes for as long as you record.
@@ -115,8 +115,6 @@ stt:
     # ~57 MB. Or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
     # (~464 MB, more accurate).
     model: "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
-  vosk:
-    model_name: "vosk-model-small-en-us-0.15"
   # transcribe_cpp: Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   # Vulkan. English, punctuated and capitalised. Measured on an RX 9060 XT:
   # 57 / 119 ms on 3.8 / 15 s clips, ~140 MB of RAM and ~710 MiB of VRAM in
@@ -158,8 +156,7 @@ audio:
 
 vad:
   # Trim leading/trailing silence from the recording before batch
-  # transcription (energy-based, no extra dependencies). Whisper's built-in
-  # VAD filter would cope without it; Vosk benefits directly.
+  # transcription (energy-based, no extra dependencies).
   trim_silence: true
   # Frames with RMS energy below this (dBFS) count as silence: a recording
   # with no louder frame is skipped, and the start is cut 150 ms before the

@@ -216,7 +216,7 @@ if [ "$DICT_CHOICE" = purge ]; then
     fi
 fi
 
-# ── Remove cache (sherpa-onnx, vosk and GGUF models, icons) ──
+# ── Remove cache (sherpa-onnx and GGUF models, icons) ──
 # Mesa's shader caches (~/.cache/mesa_shader_cache*), which the install
 # warms (MCC-238), stays: every Vulkan program on the machine shares it.
 if [ -d "$CACHE_DIR" ]; then
@@ -225,6 +225,15 @@ if [ -d "$CACHE_DIR" ]; then
     REMOVED+=("cache")
 else
     SKIPPED+=("cache (not found)")
+fi
+
+# ── The Vosk model of older versions ──
+# Only the one Verbal Code offered: other apps use this folder too.
+VOSK_MODEL="$HOME/.cache/vosk/vosk-model-small-en-us-0.15"
+if [ -d "$VOSK_MODEL" ]; then
+    rm -rf "$VOSK_MODEL"
+    ok "Removed the Vosk model: $VOSK_MODEL"
+    REMOVED+=("vosk model")
 fi
 
 # ── Silero VAD model cache (legacy: older versions used torch/silero-vad) ──

@@ -26,7 +26,7 @@ class TestLoadConfig:
         cfg1 = tmp_path / "first.yaml"
         cfg1.write_text("stt:\n  engine: whisper\n")
         cfg2 = tmp_path / "second.yaml"
-        cfg2.write_text("stt:\n  engine: vosk\n")
+        cfg2.write_text("stt:\n  engine: sherpa\n")
         config = load_config(str(cfg1))
         assert config["stt"]["engine"] == "whisper"
 
@@ -57,7 +57,7 @@ class TestValidateConfig:
         with caplog.at_level("ERROR"), pytest.raises(SystemExit):
             validate_config(config)
         assert "stt.engine" in caplog.text
-        assert "'whisper', 'parakeet', 'sherpa', 'vosk'" in caplog.text
+        assert "'whisper', 'parakeet', 'sherpa', 'transcribe_cpp'" in caplog.text
         assert "wisper" in caplog.text
 
     def test_whisper_rejects_non_16k_sample_rate(self):

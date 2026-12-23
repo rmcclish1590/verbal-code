@@ -45,7 +45,7 @@ _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 # Engines create_transcriber() can actually build; anything else would
 # silently fall through to the whisper branch there.
 _KNOWN_STT_ENGINES = (
-    "whisper", "parakeet", "sherpa", "vosk", "transcribe_cpp",
+    "whisper", "parakeet", "sherpa", "transcribe_cpp",
 )
 
 # engine -> (importable module, pip package to suggest when it's missing)
@@ -53,7 +53,6 @@ _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
     "whisper": ("faster_whisper", "faster-whisper"),
     "parakeet": ("onnx_asr", "onnx-asr[cpu,hub]"),
     "sherpa": ("sherpa_onnx", "sherpa-onnx"),
-    "vosk": ("vosk", "vosk"),
     # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
     "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
 }
@@ -752,13 +751,12 @@ class VerbalCode:
         )
 
         # Energy-based trim of leading/trailing silence before batch
-        # transcription. Whisper's built-in vad_filter would cope without it,
-        # but Vosk receives the raw capture otherwise.
+        # transcription, for every engine alike.
         self._trim_silence_enabled: bool = vad_cfg.get("trim_silence", True)
         self._trim_threshold_db: float = vad_cfg.get("trim_threshold_db", -40.0)
 
         # Live typing: transcribe_cpp types while the user speaks (MCC-256),
-        # sherpa and vosk after each pause. Off by default: batch
+        # sherpa after each pause. Off by default: batch
         # transcription on hotkey release costs nothing while recording.
         self._streaming_enabled: bool = stt_cfg.get("streaming_enabled", False)
 
@@ -901,8 +899,8 @@ class VerbalCode:
         if self._streaming_enabled and not self._live_injection:
             logger.info(
                 "stt.streaming_enabled is on, but the configured engine can't "
-                "type while you speak (transcribe_cpp on a GPU, sherpa and "
-                "vosk can); text is typed in one batch on hotkey release."
+                "type while you speak (transcribe_cpp on a GPU and sherpa "
+                "can); text is typed in one batch on hotkey release."
             )
 
     def start(self) -> None:

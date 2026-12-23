@@ -166,20 +166,20 @@ class TestPlanAndReport:
         monkeypatch.setattr(
             transcriber_module, "installed_engines", lambda: ["parakeet"]
         )
-        plan, skipped = bench._model_plan("parakeet,vosk,bogus", None)
+        plan, skipped = bench._model_plan("parakeet,sherpa,bogus", None)
 
         assert plan == [
             ("parakeet", m, "cpu")
             for m in transcriber_module.AVAILABLE_MODELS["parakeet"]
         ]
         reasons = {(r.engine, r.error) for r in skipped}
-        assert ("vosk", "not installed") in reasons
+        assert ("sherpa", "not installed") in reasons
         assert ("bogus", "unknown engine") in reasons
 
     def test_table_shows_results_and_skips(self):
         ok = bench.ModelResult("parakeet", "v2", load_s=1.5, peak_rss_mb=900)
         ok.clips.append(bench.ClipResult("five.wav", 120.4, 0.024, "Hi.", 0.0))
-        skipped = bench.ModelResult("vosk", "small", error="not installed")
+        skipped = bench.ModelResult("sherpa", "small", error="not installed")
 
         table = bench.format_table([ok, skipped])
 
@@ -902,7 +902,7 @@ class TestMarkdown:
                               peak_vram_mb=905)
         r.clips = [bench.ClipResult("a", 51.2, 0.01, "x", 0.0, 0.07, 18),
                    bench.ClipResult("b", 103.4, 0.01, "y", 0.0, 0.17, 32)]
-        skipped = bench.ModelResult("vosk", "m", error="not installed")
+        skipped = bench.ModelResult("sherpa", "m", error="not installed")
         lines = bench.format_markdown([r, skipped]).splitlines()
         assert lines[0].startswith("| Engine / model | Device | Load s")
         assert lines[2] == ("| transcribe_cpp `parakeet-tdt-0.6b-v2` | vulkan | 0.5 "

@@ -22,14 +22,13 @@ from importlib import metadata
 logger = logging.getLogger("verbal_code")
 
 HF_HUB = "~/.cache/huggingface/hub"
-CACHE = "~/.cache/verbal-code"
 
 
 @dataclass(frozen=True)
 class Retired:
     name: str  # as the user knows it
     package: str  # its pip package
-    #: Models only this engine used: globs under HF_HUB, folders in CACHE.
+    #: Models only this engine used: globs under HF_HUB, and other folders.
     hf_models: tuple[str, ...] = ()
     cache_dirs: tuple[str, ...] = ()
 
@@ -37,6 +36,11 @@ class Retired:
 RETIRED: dict[str, Retired] = {
     "moonshine": Retired("Moonshine", "useful-moonshine-onnx",
                          hf_models=("models--UsefulSensors--moonshine*",)),
+    # The vosk package kept its downloads in a folder other apps use too:
+    # only the one model Verbal Code offered.
+    "vosk": Retired("Vosk", "vosk",
+                    cache_dirs=("~/.cache/vosk/vosk-model-small-en-us-0.15",
+                                "~/.cache/verbal-code/models")),
 }
 
 
@@ -133,7 +137,7 @@ def caches() -> list[tuple[str, list[str], int]]:
         models = sorted(d for g in old.hf_models
                         for d in glob.glob(os.path.join(hub, g)))
         own = [d for name in old.cache_dirs
-               if os.path.isdir(d := os.path.expanduser(os.path.join(CACHE, name)))]
+               if os.path.isdir(d := os.path.expanduser(name))]
         if models or own:
             size = hf_cache.size(models) + sum(
                 os.path.getsize(os.path.join(p, f))

@@ -33,7 +33,6 @@ dependencies = [
 include = ["verbal_code*"]
 
 [project.optional-dependencies]
-vosk = ["vosk>=0.3.45,<0.4"]
 # Parakeet on Vulkan (MCC-231). Not a core dependency: install.sh and
 # update.sh install these two wheels hash-checked
 # (python -m verbal_code.tcpp_wheels ensure), never through this extra.

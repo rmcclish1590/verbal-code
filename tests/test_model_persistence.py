@@ -133,11 +133,11 @@ class TestPersistenceRoundtrip:
         )
 
         app = _make_app(cfg_path, {})
-        app._switch_model("vosk", "vosk-model-small-en-us-0.15")
+        app._switch_model("whisper", "small.en")
 
         assert current_selection(load_config(None)) == (
-            "vosk",
-            "vosk-model-small-en-us-0.15",
+            "whisper",
+            "small.en",
         )
 
 

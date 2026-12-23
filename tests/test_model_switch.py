@@ -145,7 +145,7 @@ class TestModelSwitch:
     def test_switch_refused_while_recording(self, tmp_path, monkeypatch):
         app = _make_app(tmp_path, recording=True, monkeypatch=monkeypatch)
         old = app.transcriber
-        app._switch_model("vosk", "vosk-model-small-en-us-0.15")
+        app._switch_model("whisper", "small.en")
 
         assert app.transcriber is old
         assert any("Finish" in n for n in app.tray.notifications)

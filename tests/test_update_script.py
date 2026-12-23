@@ -46,11 +46,6 @@ if [ "${1:-}" = -m ] && [ "${2:-}" = pip ]; then
         install)
             if [[ " $* " == *" --dry-run "* ]]; then
                 [ "${FAKE_FAIL:-}" = resolve ] && exit 1
-                # An extra with no build for this Python (MCC-216).
-                if [ -n "${FAKE_UNRESOLVABLE:-}" ] \
-                    && [[ "$*" == *"[$FAKE_UNRESOLVABLE]"* ]]; then
-                    exit 1
-                fi
                 echo "Would install verbal-code-0.1.0"
                 exit 0
             fi
@@ -344,11 +339,9 @@ class Sandbox:
         return left + [k for k in ("gpu_backend", "ct2_wheel", "rocm_ld_path")
                        if k in stamp]
 
-    def make_stale(self, built: str = "3.1.5", dangling: bool = False,
-                   extras: tuple[str, ...] = ()) -> None:
+    def make_stale(self, built: str = "3.1.5", dangling: bool = False) -> None:
         """The venv as an OS upgrade leaves it (MCC-217): built for another
-        Python, its interpreter symlink possibly dangling, with the extras'
-        distributions under its old site-packages."""
+        Python, its interpreter symlink possibly dangling."""
         minor = ".".join(built.split(".")[:2])
         (self.venv / "pyvenv.cfg").write_text(
             f"home = /usr/bin\nversion = {built}\n")
@@ -357,8 +350,6 @@ class Sandbox:
             (self.venv / "bin/python").symlink_to(f"/nonexistent/python{minor}")
         site = self.venv / f"lib/python{minor}/site-packages"
         site.mkdir(parents=True)
-        for dist in extras:
-            (site / f"{dist}-1.0.dist-info").mkdir()
         (self.venv / "old-venv-marker").touch()
 
     def user_data(self) -> dict[str, str]:
@@ -487,23 +478,6 @@ def test_update_deploys_and_preserves_user_data(sandbox):
     assert os.access(sandbox.launcher, os.X_OK)
     assert f"commit={commit}" in sandbox.stamp.read_text()
     assert not sandbox.backup.exists()
-
-
-def test_update_keeps_installed_extras(sandbox):
-    sandbox.install()
-    result = sandbox.run(FAKE_INSTALLED="vosk")
-    assert result.returncode == 0, _output(result)
-    assert sandbox.real_installs() == [f"pip install --quiet -e {sandbox.repo}[vosk]"]
-
-
-def test_extra_without_a_build_for_this_python_is_skipped(sandbox):
-    sandbox.install()
-    result = sandbox.run(FAKE_INSTALLED="vosk", FAKE_UNRESOLVABLE="vosk")
-    assert result.returncode == 0, _output(result)
-    assert sandbox.real_installs() == [f"pip install --quiet -e {sandbox.repo}"]
-    lines = [line for line in _output(result).splitlines() if "vosk engine" in line]
-    assert len(lines) == 1
-    assert "Skipping the optional vosk engine" in lines[0]
 
 
 def test_failed_build_changes_nothing(sandbox):
@@ -827,8 +801,7 @@ def test_dry_run_ignores_unrelated_conflicts(sandbox):
 
 def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
     sandbox.install()
-    sandbox.make_stale(built="3.1.5", dangling=True,
-                       extras=("vosk",))
+    sandbox.make_stale(built="3.1.5", dangling=True)
     before = sandbox.user_data()
     commit = _git(sandbox.repo, "rev-parse", "--short", "HEAD")
 
@@ -842,8 +815,7 @@ def test_venv_with_a_dangling_interpreter_is_rebuilt(sandbox):
     assert "venv created" in sandbox.calls()
     assert not (sandbox.venv / "old-venv-marker").exists()
     assert f"version = {SYSTEM_MINOR}." in (sandbox.venv / "pyvenv.cfg").read_text()
-    # The extras read from the old site-packages are installed again.
-    assert f"pip install --quiet -e {sandbox.repo}[vosk]" in sandbox.calls()
+    assert f"pip install --quiet -e {sandbox.repo}" in sandbox.calls()
     stamp = sandbox.stamp.read_text()
     assert f"commit={commit}" in stamp
     assert sandbox.user_data() == before
@@ -885,12 +857,11 @@ def test_failed_rebuild_puts_the_previous_venv_back(sandbox):
 
 def test_dry_run_on_a_stale_venv_changes_nothing(sandbox):
     sandbox.install()
-    sandbox.make_stale(built="3.1.5", dangling=True, extras=("vosk",))
+    sandbox.make_stale(built="3.1.5", dangling=True)
     result = sandbox.run("--dry-run")
     out = _output(result)
     assert result.returncode == 0, out
     assert f"An update rebuilds it for Python {SYSTEM_MINOR}." in out
-    assert "Extras to reinstall: [vosk]" in out
     assert "venv created" not in sandbox.calls()
     assert (sandbox.venv / "old-venv-marker").exists()
 
@@ -919,20 +890,19 @@ def _install(sandbox, answers: str, **env: str) -> subprocess.CompletedProcess[s
     )
 
 
-def test_install_rebuilds_a_stale_venv_and_keeps_its_extras(sandbox):
+def test_install_rebuilds_a_stale_venv_and(sandbox):
     sandbox.install()
-    sandbox.make_stale(built="3.1.5", dangling=True, extras=("vosk",))
+    sandbox.make_stale(built="3.1.5", dangling=True)
     before = sandbox.user_data()
 
-    # Enter at both menus: the extras default is what was installed.
-    result = _install(sandbox, "\n\n")
+    result = _install(sandbox, "\n")
 
     out = _output(result)
     assert result.returncode == 0, out
     assert (
         "The existing install's Python 3.1 is gone"
     ) in out and f"Rebuilding it for Python {SYSTEM_MINOR}." in out
-    assert f"pip install --quiet -e {sandbox.repo}[vosk]" in sandbox.calls()
+    assert f"pip install --quiet -e {sandbox.repo}" in sandbox.calls()
     assert not (sandbox.venv / "old-venv-marker").exists()
     assert not (sandbox.venv.parent / "venv.previous").exists()
     assert sandbox.user_data() == before
@@ -941,7 +911,7 @@ def test_install_rebuilds_a_stale_venv_and_keeps_its_extras(sandbox):
 def test_failed_install_puts_the_stale_venv_back(sandbox):
     sandbox.install()
     sandbox.make_stale(built="3.1.5", dangling=True)
-    result = _install(sandbox, "\n\n", FAKE_FAIL="build")
+    result = _install(sandbox, "\n", FAKE_FAIL="build")
     out = _output(result)
     assert result.returncode != 0
     assert "the previous venv is back" in out
@@ -1141,7 +1111,7 @@ def test_dry_run_reports_the_transcribe_cpp_plan(sandbox):
 
 def test_install_sets_up_the_transcribe_cpp_wheels(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    result = _install(sandbox, "\n", FAKE_TCPP="install")
     out = _output(result)
     assert result.returncode == 0, out
     assert "transcribe.cpp 0.6.0 installed (SHA-256 verified)" in out
@@ -1149,7 +1119,7 @@ def test_install_sets_up_the_transcribe_cpp_wheels(sandbox):
 
 def test_install_keeps_going_when_a_transcribe_cpp_wheel_is_refused(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="fail")
+    result = _install(sandbox, "\n", FAKE_TCPP="fail")
     out = _output(result)
     assert result.returncode == 0, out
     assert "did not match its pinned SHA-256" in out
@@ -1167,7 +1137,7 @@ def _stamp(sandbox) -> str:
 
 def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install",
+    result = _install(sandbox, "\n", FAKE_TCPP="install",
                       FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
     out = _output(result)
     assert result.returncode == 0, out
@@ -1177,7 +1147,7 @@ def test_install_records_the_vulkan_device_and_offers_parakeet_on_it(sandbox):
 
 def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install",
+    result = _install(sandbox, "\n", FAKE_TCPP="install",
                       FAKE_VULKAN_LINE="vulkan_device=none "
                                        "missing=mesa-vulkan-drivers")
     out = _output(result)
@@ -1190,7 +1160,7 @@ def test_install_without_vulkan_packages_offers_the_cpu_fallback_only(sandbox):
 
 def test_install_without_a_vulkan_gpu_records_none(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    result = _install(sandbox, "\n", FAKE_TCPP="install")
     assert result.returncode == 0, _output(result)
     assert "vulkan_device=" not in _stamp(sandbox)
     assert "7) Parakeet" not in _output(result)
@@ -1206,7 +1176,7 @@ def _app_calls(sandbox) -> list[str]:
     return [c for c in sandbox.calls() if c.startswith("app ")]
 
 
-def _fresh(sandbox, answers: str = "\n\n", **env: str) -> str:
+def _fresh(sandbox, answers: str = "\n", **env: str) -> str:
     result = _install(sandbox, answers, FAKE_TCPP="install", **env)
     assert result.returncode == 0, _output(result)
     return _output(result)
@@ -1217,7 +1187,7 @@ def _recommended(out: str) -> list[str]:
             if "recommended" in ln and "~" in ln]
 
 
-@pytest.mark.parametrize("answers", ["\n\n", ""], ids=["enter", "no terminal"])
+@pytest.mark.parametrize("answers", ["\n", ""], ids=["enter", "no terminal"])
 def test_fresh_install_with_a_vulkan_gpu_defaults_to_parakeet_on_it(sandbox, answers):
     out = _fresh(sandbox, answers, FAKE_VULKAN_LINE=VULKAN_OK)
     assert _app_calls(sandbox) == [f"{SET_VULKAN} --download-model"]
@@ -1248,7 +1218,7 @@ def test_existing_install_keeps_its_selection(sandbox):
 
 
 def test_skipping_the_download_still_selects_the_default(sandbox):
-    _fresh(sandbox, "\n6\n", FAKE_VULKAN_LINE=VULKAN_OK)
+    _fresh(sandbox, "6\n", FAKE_VULKAN_LINE=VULKAN_OK)
     assert _app_calls(sandbox) == [SET_VULKAN]
 
 
@@ -1274,7 +1244,7 @@ def test_update_records_a_newly_found_device(sandbox):
 
 def test_install_warms_the_shaders_and_records_mesa(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install", FAKE_WARMUP="warm",
+    result = _install(sandbox, "\n", FAKE_TCPP="install", FAKE_WARMUP="warm",
                       FAKE_VULKAN_LINE=f"vulkan_device={RX_UUID} missing=none")
     out = _output(result)
     assert result.returncode == 0, out
@@ -1284,7 +1254,7 @@ def test_install_warms_the_shaders_and_records_mesa(sandbox):
 
 def test_install_without_a_gpu_skips_the_warm_up_with_a_note(sandbox):
     sandbox.install()
-    result = _install(sandbox, "\n\n", FAKE_TCPP="install")
+    result = _install(sandbox, "\n", FAKE_TCPP="install")
     out = _output(result)
     assert result.returncode == 0, out
     assert "Shader warm-up skipped: no Vulkan GPU found" in out

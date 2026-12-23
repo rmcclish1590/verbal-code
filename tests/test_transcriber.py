@@ -12,7 +12,6 @@ from verbal_code.transcriber import (
     ParakeetTranscriber,
     SherpaOnnxTranscriber,
     TranscriberBase,
-    VoskTranscriber,
     WhisperTranscriber,
     apply_selection,
     create_transcriber,
@@ -76,60 +75,6 @@ class TestStreamGating:
         assert t._model.calls == 1
 
 
-class _FakeKaldiRecognizer:
-    """Finalises an utterance every ``finalize_every`` chunks."""
-
-    def __init__(self, finalize_every: int = 2):
-        self.finalize_every = finalize_every
-        self.chunks = 0
-        self.utterances = 0
-        self.final_flushed = False
-
-    def AcceptWaveform(self, pcm: bytes) -> bool:
-        self.chunks += 1
-        return self.chunks % self.finalize_every == 0
-
-    def Result(self) -> str:
-        self.utterances += 1
-        return f'{{"text": "utterance {self.utterances}"}}'
-
-    def FinalResult(self) -> str:
-        self.final_flushed = True
-        return '{"text": "trailing words"}'
-
-    def SetWords(self, value: bool) -> None:
-        pass
-
-
-def _make_vosk() -> VoskTranscriber:
-    t = VoskTranscriber()
-    t._model = object()  # sentinel: skips load_model()
-    t._recognizer = _FakeKaldiRecognizer()
-    t._new_recognizer = lambda: None  # replaced recognizer needs no vosk import
-    return t
-
-
-class TestVoskStreaming:
-    def test_declares_live_streaming_support(self):
-        assert VoskTranscriber.supports_live_streaming is True
-        assert WhisperTranscriber.supports_live_streaming is False
-
-    def test_yields_only_finalised_utterances(self):
-        t = _make_vosk()
-        chunk = np.zeros(1024, dtype=np.float32)
-        texts = [text for _ in range(4) for text in t.transcribe_stream(chunk)]
-        assert texts == ["utterance 1", "utterance 2"]
-
-    def test_stream_finalize_flushes_open_utterance(self):
-        t = _make_vosk()
-        assert t.stream_finalize() == "trailing words"
-        assert t._recognizer.final_flushed
-
-    def test_stream_finalize_without_model_returns_empty(self):
-        t = VoskTranscriber()
-        assert t.stream_finalize() == ""
-
-
 class TestTranscriberBaseStreamingDefaults:
     class _Minimal(TranscriberBase):
         def load_model(self):
@@ -173,13 +118,8 @@ class TestModelSelectionHelpers:
         assert current_selection({"stt": {}})[0] == "parakeet"
 
     def test_current_selection_per_engine(self):
-        cfg = {
-            "stt": {
-                "engine": "vosk",
-                "vosk": {"model_name": "vosk-model-small-en-us-0.15"},
-            }
-        }
-        assert current_selection(cfg) == ("vosk", "vosk-model-small-en-us-0.15")
+        cfg = {"stt": {"engine": "sherpa", "sherpa": {"model": "m"}}}
+        assert current_selection(cfg) == ("sherpa", "m")
 
     def test_apply_selection_round_trips(self):
         cfg: dict = {}
@@ -251,8 +191,6 @@ class TestCreateTranscriber:
         assert create_transcriber({"stt": {"engine": engine}}).cpu_threads == 6
 
     def test_existing_engines_unchanged(self):
-        t = create_transcriber({"stt": {"engine": "vosk"}})
-        assert isinstance(t, VoskTranscriber) and t.supports_live_streaming
         t = create_transcriber(
             {"stt": {"engine": "whisper", "whisper": {"model": "small.en"}}})
         assert isinstance(t, WhisperTranscriber)
@@ -588,7 +526,6 @@ _LIVE_STREAMING_CONTRACT = {
     "parakeet": False,
     "sherpa": True,
     "whisper": False,
-    "vosk": True,
     "transcribe_cpp": False,
 }
 

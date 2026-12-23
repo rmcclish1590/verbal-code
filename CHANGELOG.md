@@ -538,6 +538,12 @@ below as MCC-NN).
   with one notice, and `./update.sh` uninstalls its packages and offers to
   delete its models. To keep using it, stay on the version before this change:
   `git checkout 3a04346 && ./install.sh`.
+- The Vosk engine, and with it the installer's first menu
+  ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)). It was the least
+  accurate engine, by its own description. Live typing runs on the GPU engine or
+  on sherpa. **If you pipe answers into `./install.sh`, drop the first one:** it
+  now asks only for the model. To keep Vosk: `git checkout 3a04346 &&
+  ./install.sh`.
 
 ### Fixed
 

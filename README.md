@@ -36,7 +36,7 @@ CI runs the test suite on Ubuntu 26.04, which Mint 27 is built on.
 
 The last version for Mint 22 is commit `5938b90`.
 
-The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines plus the optional vosk engine if you want it, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
+The installer handles everything: system packages, Python venv, the parakeet, sherpa and whisper engines, config file creation, and downloading the speech model so the first dictation doesn't wait on it. To upgrade later, use `./update.sh` (see [Updating](#updating)).
 
 The installer's model menu defaults to **Parakeet TDT 0.6B v2 on the GPU**
 when it finds a usable Vulkan GPU (English; ~730 MB download, ~180 MB of RAM
@@ -73,14 +73,13 @@ verbal-code
 ```
 
 Use `update.sh` to upgrade an existing install, `install.sh` for a first
-install or to change the optional engines, and `uninstall.sh` to remove
+install, and `uninstall.sh` to remove
 the app. The update builds the code and stops a running Verbal Code, then
 replaces only the application files: the venv's packages, the launcher,
 the desktop entry and the icon. Then it restarts the app. Your config,
 saved hotkeys and model, dictionary, logs and downloaded models are never
 touched, except for the engine move below if you accept it; the script checksums them before and after and confirms they're
-unchanged. An optional engine you already installed (vosk) is
-kept. If the build fails, nothing changes. If the deploy fails or is
+unchanged. If the build fails, nothing changes. If the deploy fails or is
 interrupted, the script restores the previous version from a temporary
 backup. The summary shows the old and new version and commit. It also
 lists any options in the repo's `config.yaml` that your config doesn't set
@@ -156,7 +155,7 @@ Any combination of `ctrl`, `alt`, `shift`, `super` plus a trigger key. Special k
 
 ```yaml
 stt:
-  engine: "parakeet"   # or "sherpa", "whisper", "vosk", "transcribe_cpp"
+  engine: "parakeet"   # or "sherpa", "whisper", "transcribe_cpp"
   streaming_enabled: false  # type while you speak (see Live typing below)
   cpu_threads: 6       # optional; default = one per physical CPU core
   whisper:
@@ -175,8 +174,6 @@ stt:
   sherpa:
     model: "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
     # or "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
-  vosk:
-    model_name: "vosk-model-small-en-us-0.15"
   transcribe_cpp:
     model: "parakeet-tdt-0.6b-v2"  # Parakeet on a Vulkan GPU
     n_threads: 2             # CPU threads per transcription (1-64)
@@ -195,7 +192,7 @@ it transcribes the whole time you are recording.
   stream. The 731 MB file is downloaded once. It is under the
   [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
   not CC-BY-4.0.
-- **sherpa** and **vosk** type each utterance after a pause, on the CPU.
+- **sherpa** types each utterance after a pause, on the CPU.
 - **parakeet** and **whisper** can't, so the setting has no
   effect there.
 
@@ -239,8 +236,6 @@ app can tell its own keystrokes from yours. On Wayland, set `hotkey.mode:
   pause. Models are downloaded from the sherpa-onnx GitHub releases and
   verified against a pinned SHA-256 before use. sherpa runs on the CPU only. When memory matters,
   use the Kroko model: at ~180 MB of RAM in use it is the lightest engine.
-- **vosk** — lightweight streaming recognizer; lowest resource use, lower
-  accuracy. Optional: pick it in the installer.
 - **transcribe_cpp** — Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   Vulkan, with [transcribe.cpp](https://pypi.org/project/transcribe-cpp/).
   The same model as the parakeet engine, about four times faster and with a
@@ -299,7 +294,7 @@ stt:
 ```
 
 transcribe_cpp uses the GPU through Vulkan, and Whisper can use an NVIDIA GPU.
-The parakeet, sherpa and Vosk engines always run on the CPU and in
+The parakeet and sherpa engines always run on the CPU and in
 system RAM. The tray's Model menu marks every model
 "(GPU)" or "(CPU)" to match. If you have a Vulkan GPU but an engine running on
 the CPU, `verbal-code --doctor` ends with the command to switch, and the tray
@@ -409,7 +404,7 @@ The transcribe_cpp engine runs Parakeet on any GPU with a Vulkan driver: AMD,
 NVIDIA or Intel. It is what `./install.sh` sets up and selects when it finds
 such a GPU. Whisper can use an NVIDIA GPU, and nothing else: on an AMD GPU it
 runs on the CPU (see [below](#whisper-on-the-gpu)). The parakeet (onnx),
-sherpa-onnx and Vosk engines run on the CPU. Without a usable GPU
+sherpa-onnx engines run on the CPU. Without a usable GPU
 everything works on the CPU.
 
 **Parakeet on Vulkan** (`stt.engine: transcribe_cpp`, MCC-231). Measured
@@ -528,7 +523,7 @@ audio:
 ```
 
 The whisper engine requires 16 kHz input (faster-whisper does not resample raw
-audio); the app refuses to start with another rate. Vosk accepts other rates.
+audio); the app refuses to start with another rate.
 
 `release_tail_ms` keeps the microphone recording for a moment after you
 release the hotkey (or press it again in toggle mode). Most people let go
@@ -614,8 +609,7 @@ vad:
 
 Before batch transcription, leading and trailing silence is trimmed with a
 lightweight energy-based detector (no extra dependencies). Whisper additionally
-segments speech internally with faster-whisper's built-in Silero VAD; the trim
-mainly helps Vosk, which otherwise receives the raw capture. A
+segments speech internally with faster-whisper's built-in Silero VAD. A
 recording with no frame louder than `trim_threshold_db` skips transcription
 entirely, and the start is cut 150 ms before the first such frame. Raise the
 threshold towards `-30` in noisy environments, or lower it towards `-50` if
@@ -792,7 +786,7 @@ second press in toggle mode) to the text being on screen, as one line:
 The latency covers everything after release: the release tail
 (`audio.release_tail_ms`, 300 ms by default), silence trimming, transcription,
 dictionary, address and punctuation processing, and typing or pasting the text. With a
-live-streaming engine (transcribe_cpp, sherpa or vosk and `streaming_enabled: true`) most text
+live-streaming engine (transcribe_cpp or sherpa and `streaming_enabled: true`) most text
 is already typed while you speak, so it measures only the final flush. A
 cycle that is skipped (audio too short, no speech) or fails to transcribe or
 inject logs no latency line. A dictation that had to reload a released model
@@ -928,7 +922,7 @@ verbal-code/
     ├── hotkeys.py       # Global hotkey listener (pynput)
     ├── injector.py      # Text injection (xdotool/clipboard/ydotool)
     ├── address_itn.py   # Spoken email/URL to written form (inverse text normalization)
-    ├── transcriber.py   # STT engines (faster-whisper, parakeet, sherpa-onnx, vosk)
+    ├── transcriber.py   # STT engines (faster-whisper, parakeet, sherpa-onnx)
     ├── sherpa_models.py # sherpa-onnx model download + checksum verification
     └── tray.py          # System tray indicator (GTK3, Ayatana/AppIndicator)
 ```
@@ -992,7 +986,7 @@ is given explicitly.
 
 A `a.txt` next to `a.wav` (or `--reference "..."`) adds a WER column. For batch
 engines latency is the transcription on release; for live engines (sherpa,
-vosk) it is the final flush on release, and RTF covers all streaming compute.
+or transcribe_cpp with live typing) it is the final flush on release, and RTF covers all streaming compute.
 Each model runs in its own process, so memory is per model and an engine that
 isn't installed or fails to load is listed as skipped. Models download on
 first use.
@@ -1202,7 +1196,7 @@ On X11, check that `xdotool` is installed (`which xdotool`). On Wayland, check t
 The evdev listener needs read access to `/dev/input`. Add your user to the `input` group (`sudo usermod -aG input $USER`), log out and back in. The log says which listener is in use at startup.
 
 **"Model not found" error:**
-The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet), `~/.cache/verbal-code/sherpa-onnx/` (sherpa), or `~/.cache/verbal-code/models/` (Vosk).
+The installer downloads the selected model; if that was skipped or failed, the first run downloads it (Parakeet ~660 MB with the default config). Ensure you have internet access, or fetch it ahead of time with `verbal-code --download-model`. Models cache in `~/.cache/huggingface/` (Whisper, Parakeet), or `~/.cache/verbal-code/sherpa-onnx/` (sherpa).
 
 **High latency:**
 Switch to a smaller model (`tiny` or `base`). With a GPU, switch to Parakeet on Vulkan (`transcribe_cpp`; see [GPU acceleration](#gpu-acceleration)).
@@ -1214,7 +1208,7 @@ pynput needs access to `/dev/input/` devices. Add your user to the `input` group
 Run `verbal-code --list-devices` to see available inputs. Set `audio.device` in config to your mic's device index.
 
 **STT engine not installed:**
-If the app says an engine's package isn't installed, run the installer again (it upgrades the existing venv). Parakeet, sherpa and whisper are always installed; vosk is an optional extras — choose them in the installer, or install manually from the repo: `~/.local/share/verbal-code/venv/bin/pip install -e '.[moonshine,vosk]'`
+If the app says an engine's package isn't installed, run the installer again (it upgrades the existing venv). All engines are always installed.
 
 **`Python.h: No such file or directory` / "Failed building wheel for evdev" during install:**
 `pynput` pulls in `evdev`, which compiles from source on Python versions without a prebuilt wheel and needs the Python development headers. Install them and re-run the installer: `sudo apt install python3-dev gcc` (`install.sh` does this automatically).
