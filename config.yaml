@@ -28,7 +28,7 @@ stt:
   #     sherpa.model: "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
   #     streaming_enabled: true
   #
-  # Engines: "parakeet", "sherpa", "whisper", "moonshine", "vosk",
+  # Engines: "parakeet", "sherpa", "whisper", "vosk",
   # "transcribe_cpp" (Parakeet on a Vulkan GPU). The installer writes its
   # choice here. With no engine set, the app uses "transcribe_cpp" when the
   # install recorded a Vulkan GPU, else "parakeet".
@@ -117,9 +117,6 @@ stt:
     model: "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06"
   vosk:
     model_name: "vosk-model-small-en-us-0.15"
-  # Moonshine: fast English-only ASR (onnxruntime, no torch). Good on weak CPUs.
-  moonshine:
-    model: "moonshine/base"  # or "moonshine/tiny" (faster, less accurate)
   # transcribe_cpp: Parakeet TDT 0.6B v2 (Q8_0 GGUF) on the GPU through
   # Vulkan. English, punctuated and capitalised. Measured on an RX 9060 XT:
   # 57 / 119 ms on 3.8 / 15 s clips, ~140 MB of RAM and ~710 MiB of VRAM in
@@ -162,7 +159,7 @@ audio:
 vad:
   # Trim leading/trailing silence from the recording before batch
   # transcription (energy-based, no extra dependencies). Whisper's built-in
-  # VAD filter would cope without it; Vosk and Moonshine benefit directly.
+  # VAD filter would cope without it; Vosk benefits directly.
   trim_silence: true
   # Frames with RMS energy below this (dBFS) count as silence: a recording
   # with no louder frame is skipped, and the start is cut 150 ms before the

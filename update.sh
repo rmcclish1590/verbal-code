@@ -320,6 +320,8 @@ fi
 # The one change to the user's config an update can make, and only on a yes
 # (MCC-255). After the check above, which proves the update itself made none.
 offer_engine_move
+settle_retired_engine
+offer_unused_models
 
 # New options in the repo's config template that the user's config doesn't
 # set. The code supplies their defaults, so this is information, not a fix:

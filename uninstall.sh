@@ -268,12 +268,19 @@ if [ "$HF_FOUND" = true ]; then
         read -rp "Remove model cache? [y/N] " REMOVE_HF || REMOVE_HF=""
     fi
     if [[ "${REMOVE_HF,,}" == "y" ]]; then
+        # Not rm -rf: the data can be in a store all models share (MCC-260).
+        HF_DIRS=()
         for m in "${HF_MODELS[@]}"; do
             if [ -d "$m" ]; then
-                rm -rf "$m"
-                ok "Removed $(basename "$m")"
+                HF_DIRS+=("$m")
             fi
         done
+        if FREED=$("$(system_python3)" -I "$SCRIPT_DIR/verbal_code/hf_cache.py" \
+            remove "${HF_DIRS[@]}"); then
+            ok "Removed ${#HF_DIRS[@]} downloaded models ($FREED)"
+        else
+            warn "Could not remove every downloaded model (see above)"
+        fi
         REMOVED+=("whisper/moonshine/parakeet models")
     else
         SKIPPED+=("whisper/moonshine/parakeet models (kept)")

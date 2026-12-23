@@ -32,7 +32,7 @@ prompts in ``scripts/dictation_prompts.json`` and records each from the
 configured microphone; ``--set-dir DIR`` scores engines on those recordings,
 on raw engine output and after Verbal Code's own text processing.
 
-Batch engines (parakeet, whisper, moonshine) are timed on ``transcribe_batch``
+Batch engines (parakeet, whisper) are timed on ``transcribe_batch``
 — the work done after hotkey release.  Live engines (sherpa, vosk) are fed
 the clip in capture-sized chunks like a real dictation; ``latency`` is then
 the ``stream_finalize`` flush at release and ``RTF`` covers all streaming

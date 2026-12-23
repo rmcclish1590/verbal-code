@@ -531,8 +531,19 @@ below as MCC-NN).
   to opt back in to full transcript logging. A configured log file is also
   restricted to owner-only permissions (0600) (MCC-38).
 
+### Removed
+
+- The Moonshine engine ([MCC-260](https://linear.app/mcclish-products/issue/MCC-260)).
+  Parakeet replaces it. A config that selects it moves to the default engine,
+  with one notice, and `./update.sh` uninstalls its packages and offers to
+  delete its models. To keep using it, stay on the version before this change:
+  `git checkout 3a04346 && ./install.sh`.
+
 ### Fixed
 
+- `./uninstall.sh` really frees the space of the Hugging Face models it deletes
+  (MCC-260). Newer versions of the download library keep the data in a store
+  that all models share, so deleting a model's folder left its data behind.
 - Text typed while the hotkey is held no longer ends the recording
   ([MCC-256](https://linear.app/mcclish-products/issue/MCC-256)). xdotool's
   simulated keys looked like letting go of the hotkey. While live text is typed,

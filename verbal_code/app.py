@@ -45,7 +45,7 @@ _KNOWN_MODIFIERS = {"ctrl", "alt", "shift", "super", "meta"}
 # Engines create_transcriber() can actually build; anything else would
 # silently fall through to the whisper branch there.
 _KNOWN_STT_ENGINES = (
-    "whisper", "parakeet", "sherpa", "moonshine", "vosk", "transcribe_cpp",
+    "whisper", "parakeet", "sherpa", "vosk", "transcribe_cpp",
 )
 
 # engine -> (importable module, pip package to suggest when it's missing)
@@ -53,7 +53,6 @@ _STT_ENGINE_PACKAGES: dict[str, tuple[str, str]] = {
     "whisper": ("faster_whisper", "faster-whisper"),
     "parakeet": ("onnx_asr", "onnx-asr[cpu,hub]"),
     "sherpa": ("sherpa_onnx", "sherpa-onnx"),
-    "moonshine": ("moonshine_onnx", "useful-moonshine-onnx"),
     "vosk": ("vosk", "vosk"),
     # Installed hash-checked by install.sh/update.sh (verbal_code.tcpp_wheels).
     "transcribe_cpp": ("transcribe_cpp", "transcribe-cpp"),
@@ -754,7 +753,7 @@ class VerbalCode:
 
         # Energy-based trim of leading/trailing silence before batch
         # transcription. Whisper's built-in vad_filter would cope without it,
-        # but Vosk and Moonshine receive the raw capture otherwise.
+        # but Vosk receives the raw capture otherwise.
         self._trim_silence_enabled: bool = vad_cfg.get("trim_silence", True)
         self._trim_threshold_db: float = vad_cfg.get("trim_threshold_db", -40.0)
 
@@ -2179,6 +2178,7 @@ def main() -> None:
     # heap, where freed model memory gets stuck (MCC-206, MCC-211: Parakeet
     # uses ~30% less RAM). An exported MALLOC_MMAP_THRESHOLD_ wins.
     from verbal_code.memstats import pin_mmap_threshold
+    from verbal_code.retired import replace_engine
 
     pin_mmap_threshold()
     setup_logging(config)
@@ -2202,6 +2202,12 @@ def main() -> None:
         _run_list_models()
         sys.exit(0)
 
+    config_path = resolve_config_path(args.config)
+    diagnostic = (args.test_audio or args.test_transcribe or args.test_inject
+                  or args.set_model or args.download_model)
+    # Only the app itself writes the change down, so it is the one to say it.
+    notice = replace_engine(config, None if diagnostic else config_path)
+
     # Validate before the remaining diagnostic modes so a missing STT package
     # produces the friendly install hint instead of a raw traceback.
     validate_config(config)
@@ -2222,11 +2228,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
-    config_path = resolve_config_path(args.config)
-
     try:
         app = VerbalCode(config, config_path=config_path)
         app.start()
+        if notice:
+            app.tray.notify(APP_NAME, notice)
     except Exception as exc:
         logger.error("Failed to start: %s", exc)
         sys.exit(1)
