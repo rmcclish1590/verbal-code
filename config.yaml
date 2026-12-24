@@ -123,6 +123,11 @@ dictionary:
   # but risks correcting words that were already right; raise if you see
   # false corrections.
   fuzzy_threshold: 0.82
+  # Also correct a name written with another spelling of the same sound:
+  # "Caden" becomes "Kaeden" when that is your term. It applies to terms
+  # with "Match by sound" ticked in the Dictionary window (names, by
+  # default). false turns it off for all of them.
+  match_by_sound: true
   # Defaults to ~/.config/verbal-code/dictionary.json when unset.
   path: null
 

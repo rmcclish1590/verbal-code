@@ -9,6 +9,9 @@ for candidates (MCC-56 was deferred). The one source of candidates is a term
 the user spelled out in an address (MCC-192): it is listed with a "spelled"
 source and stays disabled until the user ticks Enabled. The Address column
 marks domain/address terms, which match more loosely next to an address.
+"By sound" shows which terms also match words that sound like them; the
+add/edit dialog has the option and shows examples of what it catches
+(MCC-262).
 Renaming a term isn't supported (the term is the store's identity/key);
 editing changes variants and the enabled flag.
 """
@@ -17,7 +20,7 @@ import contextlib
 import logging
 from typing import Any
 
-from verbal_code import APP_NAME
+from verbal_code import APP_NAME, sounds
 from verbal_code.dictionary import DictionaryEntry, DictionaryStore
 
 logger = logging.getLogger("verbal_code")
@@ -56,6 +59,20 @@ def _filter_entries(
     ]
 
 
+def _sound_hint(term: str, enabled: bool) -> str:
+    """What matching ``term`` by sound does, for the add/edit dialog."""
+    term = term.strip()
+    if not term or not enabled:
+        return ""
+    if not sounds.term_key(term):
+        return "Only a single word with at least two consonant sounds\n" \
+               "can be matched by sound."
+    examples = sounds.examples(term)
+    if not examples:
+        return "Words that sound the same and are spelled much alike."
+    return f"For example: {', '.join(examples)}"
+
+
 class DictionaryEditorWindow:
     """GTK3 window listing dictionary entries with add/edit/delete/enable
     controls and a search box."""
@@ -81,7 +98,7 @@ class DictionaryEditorWindow:
         self._search_entry.connect("search-changed", self._on_search_changed)
         vbox.pack_start(self._search_entry, False, False, 0)
 
-        self._list_store = gtk.ListStore(str, str, str, bool, bool)
+        self._list_store = gtk.ListStore(str, str, str, bool, bool, bool)
         self._tree = gtk.TreeView(model=self._list_store)
         self._tree.set_headers_clickable(True)
 
@@ -108,6 +125,12 @@ class DictionaryEditorWindow:
         )
         address_col.set_sort_column_id(4)
         self._tree.append_column(address_col)
+
+        sound_col = gtk.TreeViewColumn(
+            "By sound", gtk.CellRendererToggle(), active=5
+        )
+        sound_col.set_sort_column_id(5)
+        self._tree.append_column(sound_col)
 
         scroller = gtk.ScrolledWindow()
         scroller.set_policy(gtk.PolicyType.NEVER, gtk.PolicyType.AUTOMATIC)
@@ -152,6 +175,7 @@ class DictionaryEditorWindow:
                     _source_label(entry),
                     entry.enabled,
                     entry.address,
+                    entry.by_sound and bool(sounds.term_key(entry.term)),
                 ]
             )
 
@@ -248,6 +272,38 @@ class DictionaryEditorWindow:
         address_check.set_active(entry.address if entry is not None else False)
         grid.attach(address_check, 1, 3, 1, 1)
 
+        sound_check = gtk.CheckButton(label="Match by sound")
+        sound_check.set_tooltip_text(
+            "Also corrects words that sound like the term but are spelled "
+            "differently. Ordinary English words are never changed."
+        )
+        sound_check.set_active(entry.by_sound if entry is not None else False)
+        grid.attach(sound_check, 1, 4, 1, 1)
+        sound_hint = gtk.Label(xalign=0)
+        grid.attach(sound_hint, 1, 5, 1, 1)
+        # A new term's box follows how it is written, until the user clicks it.
+        follow = {"on": entry is None}
+
+        def show_hint(*_args: Any) -> None:
+            sound_hint.set_text(
+                _sound_hint(term_entry.get_text(), sound_check.get_active()))
+
+        def on_term_changed(_widget: Any) -> None:
+            if follow["on"]:
+                sound_check.set_active(
+                    sounds.by_default(term_entry.get_text().strip()))
+            show_hint()
+
+        def on_sound_toggled(_widget: Any) -> None:
+            if sound_check.get_active() != sounds.by_default(
+                    term_entry.get_text().strip()):
+                follow["on"] = False
+            show_hint()
+
+        term_entry.connect("changed", on_term_changed)
+        sound_check.connect("toggled", on_sound_toggled)
+        show_hint()
+
         dialog.show_all()
         response = dialog.run()
         if response == gtk.ResponseType.OK:
@@ -257,6 +313,7 @@ class DictionaryEditorWindow:
                 _parse_variants(variants_entry.get_text()),
                 enabled_check.get_active(),
                 address_check.get_active(),
+                sound_check.get_active(),
             )
         dialog.destroy()
         self._refresh()
@@ -268,17 +325,20 @@ class DictionaryEditorWindow:
         variants: list[str],
         enabled: bool,
         address: bool = False,
+        sound: bool | None = None,
     ) -> None:
         if not term:
             return
         try:
             if existing is None:
                 self._store.add(
-                    term, variants=variants, enabled=enabled, address=address
+                    term, variants=variants, enabled=enabled, address=address,
+                    sound=sound,
                 )
             else:
                 self._store.update(
-                    existing.term, variants=variants, enabled=enabled, address=address
+                    existing.term, variants=variants, enabled=enabled,
+                    address=address, sound=sound,
                 )
         except (ValueError, KeyError) as exc:
             logger.error("Dictionary entry save failed: %s", exc)
