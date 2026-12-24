@@ -1079,7 +1079,8 @@ class TextPipeline:
             self._corrector = DictionaryCorrector(
                 DictionaryStore(dictionary.get("path") or default_dictionary_path()),
                 fuzzy_threshold=dictionary.get("fuzzy_threshold",
-                                               DEFAULT_FUZZY_THRESHOLD))
+                                               DEFAULT_FUZZY_THRESHOLD),
+                match_by_sound=dictionary.get("match_by_sound", True))
         self._address = _create_address_normalizer(config, on_spelled=None)
         self._punctuation = (config.get("injection") or {}).get(
             "punctuation_commands", True)

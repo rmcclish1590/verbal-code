@@ -32,6 +32,13 @@ below as MCC-NN).
   spoken and no added latency up to 500 terms. An edit in the dictionary
   window counts from the next dictation. Live typing doesn't use the hints.
   `stt.transcribe_cpp.vocabulary_hints: false` turns it off.
+- Dictionary names are matched by sound
+  ([MCC-262](https://linear.app/mcclish-products/issue/MCC-262)): with
+  "Kaeden" in the dictionary, "Caden", "Cayden" and "Caiden" are typed
+  "Kaeden", and "Caden's" is "Kaeden's". It is on for terms written as names
+  (one word with a capital, not an abbreviation). The Dictionary window shows
+  it per term, with examples, and can switch it. `dictionary.match_by_sound:
+  false` turns it off as a whole.
 - Say "bullet point" to start a bulleted line
   ([MCC-250](https://linear.app/mcclish-products/issue/MCC-250)). "here is the
   plan bullet point buy milk bullet point call Sam" types the plan and two
@@ -574,6 +581,11 @@ below as MCC-NN).
 
 ### Fixed
 
+- The dictionary keeps the ending of a name: "Kaeden's" and "Kaedens" were
+  typed "Kaeden" ([MCC-262](https://linear.app/mcclish-products/issue/MCC-262)).
+- The dictionary's fuzzy matching no longer changes ordinary English words
+  that are spelled much like a term. Correcting a long dictation against 500
+  terms takes about 3 ms instead of 530 (MCC-262).
 - `./uninstall.sh` really frees the space of the Hugging Face models it deletes
   (MCC-260). Newer versions of the download library keep the data in a store
   that all models share, so deleting a model's folder left its data behind.

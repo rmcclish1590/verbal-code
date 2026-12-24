@@ -18,6 +18,9 @@ dependencies = [
 [tool.setuptools.packages.find]
 include = ["verbal_code*"]
 
+[tool.setuptools.package-data]
+verbal_code = ["common_words.txt", "names_in_s.txt", "WORD_LISTS_LICENSE"]
+
 [project.optional-dependencies]
 # Parakeet on Vulkan (MCC-231). Not a core dependency: install.sh and
 # update.sh install these two wheels hash-checked

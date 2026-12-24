@@ -104,7 +104,8 @@ class TestThreshold:
     def test_custom_threshold_is_respected(self, tmp_path):
         store = _store(tmp_path)
         store.add("Anthropic")
-        strict = DictionaryCorrector(store, fuzzy_threshold=0.99)
+        strict = DictionaryCorrector(
+            store, fuzzy_threshold=0.99, match_by_sound=False)
 
         assert strict.correct("we work at anthropik") == "we work at anthropik"
 

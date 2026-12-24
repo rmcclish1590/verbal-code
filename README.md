@@ -498,6 +498,7 @@ last words now reach the text in 78–85% of the recordings instead of 10–15%
 dictionary:
   enabled: true
   fuzzy_threshold: 0.82  # 0-1; lower catches more mishearings, higher is stricter
+  match_by_sound: true   # names also match other spellings of the same sound
   path: null             # defaults to ~/.config/verbal-code/dictionary.json
 ```
 
@@ -519,6 +520,29 @@ from 3.48% to 3.37%, and no term was inserted where none was spoken. Latency
 is the same with 10, 100 and 500 terms (54–56 ms on the 3.8 s clip).
 `stt.transcribe_cpp.vocabulary_hints: false` turns the hints off. Live typing
 doesn't use them; there the correction alone applies.
+
+**Matching by sound (MCC-262).** A speech model writes the usual spelling of a
+name, and "Caden" is too far from "Kaeden" for the fuzzy matching. The hints
+can't help either, because they only act once the model has started to write
+the term, and the first letter already differs. So terms marked **Match by
+sound** also match a word that sounds the same and is spelled at least 60%
+alike: "Caden", "Cayden" and "Caiden" become "Kaeden", and "Caden's" becomes
+"Kaeden's". "Aiden", "Hayden" and "Karen" stay.
+
+Two guards keep it from changing words that were right:
+
+- **Ordinary English words are never changed** for looking or sounding like a
+  term. The app has a list of 39,000 (from SCOWL). Without it, "cloud" would
+  become "Claude". The guard covers the fuzzy matching too. To have such a word
+  changed anyway, list it as a variant.
+- **Only names are matched by sound**, unless you choose otherwise: a new or
+  existing term has it on when it is one word with a capital letter, and off
+  when it is lowercase or an abbreviation ("GPU"). The Dictionary window shows
+  it in the **By sound** column. The add and edit dialog switches it per term
+  and shows examples of what the term will catch.
+
+Other people's names aren't protected. If you know both a Kaeden and a Caden,
+turn it off for that term.
 
 Manage entries from the tray menu (**Dictionary...**): search, add, edit,
 enable/disable, and delete terms. Auto-learned entries (none exist yet —

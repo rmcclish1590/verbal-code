@@ -33,6 +33,7 @@ WRITTEN = [
     "the new thing and a full day, mark my words",
     "ask lee at treo dot com about the verbal code release",
     "we met the road runner team and road runners new line",
+    "I told Caden to call. Caden's phone, not the Cadens. Cade and cadence stay",
 ]
 
 
@@ -42,6 +43,7 @@ def store(tmp_path):
     store.add("Liatrio", variants=["lee at treo"], address=True)
     store.add("Verbal-Code", variants=["verbal code"])
     store.add("RoadRunner Team", variants=["road runner team"])
+    store.add("Kaeden")
     return store
 
 

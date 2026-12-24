@@ -20,6 +20,8 @@ import threading
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 
+from verbal_code import sounds
+
 logger = logging.getLogger("verbal_code")
 
 _write_lock = threading.Lock()
@@ -47,6 +49,9 @@ class DictionaryEntry:
     trio"), and it is written lowercase and unspaced there (MCC-192).
     Entries with ``source == "spelled"`` are candidates the app recorded
     when a term was spelled out in an address. They start disabled.
+
+    ``sound``: also match words that sound like the term (MCC-262). None
+    means the default for how the term is written, :attr:`by_sound`.
     """
 
     term: str
@@ -56,12 +61,22 @@ class DictionaryEntry:
     created_at: str = ""
     updated_at: str = ""
     address: bool = False
+    sound: bool | None = None
+
+    @property
+    def by_sound(self) -> bool:
+        return sounds.by_default(self.term) if self.sound is None else self.sound
 
     def matches(self, text: str) -> bool:
         lowered = text.lower()
         if lowered == self.term.lower():
             return True
         return any(lowered == variant.lower() for variant in self.variants)
+
+
+def _chosen_sound(term: str, sound: bool | None) -> bool | None:
+    """None while it is the default: the file says only what the user chose."""
+    return None if sound == sounds.by_default(term) else sound
 
 
 class DictionaryStore:
@@ -144,6 +159,7 @@ class DictionaryStore:
         source: str = "manual",
         enabled: bool = True,
         address: bool = False,
+        sound: bool | None = None,
     ) -> DictionaryEntry:
         key = term.lower()
         with _write_lock:
@@ -163,6 +179,7 @@ class DictionaryStore:
                 created_at=now,
                 updated_at=now,
                 address=address,
+                sound=_chosen_sound(term, sound),
             )
             self._entries[key] = entry
             self._save()
@@ -175,6 +192,7 @@ class DictionaryStore:
         variants: list[str] | None = None,
         enabled: bool | None = None,
         address: bool | None = None,
+        sound: bool | None = None,
     ) -> DictionaryEntry:
         key = term.lower()
         with _write_lock:
@@ -187,6 +205,8 @@ class DictionaryStore:
                 entry.enabled = enabled
             if address is not None:
                 entry.address = address
+            if sound is not None:
+                entry.sound = _chosen_sound(entry.term, sound)
             entry.updated_at = _now()
             self._save()
             return entry

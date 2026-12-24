@@ -180,6 +180,7 @@ def validate_config(config: dict) -> None:
         logger.error("hotkey.mode must be 'hold' or 'toggle', got %r", mode)
         sys.exit(1)
     _assert_address_config(config)
+    _assert_dictionary_config(config)
     _assert_injection_options(config)
 
 
@@ -202,6 +203,14 @@ def _assert_injection_options(config: dict) -> None:
 
 _ADDRESS_BOOL_KEYS = ("enabled", "explicit", "inferred", "suggest_spelled_terms")
 _ADDRESS_LIST_KEYS = ("begin_phrases", "end_phrases", "extra_tlds")
+
+
+def _assert_dictionary_config(config: dict) -> None:
+    by_sound = (config.get("dictionary") or {}).get("match_by_sound", True)
+    if not isinstance(by_sound, bool):
+        logger.error("dictionary.match_by_sound must be true or false, got %r",
+                     by_sound)
+        sys.exit(1)
 
 
 def _assert_address_config(config: dict) -> None:
@@ -606,6 +615,7 @@ class VerbalCode:
             fuzzy_threshold=dictionary_cfg.get(
                 "fuzzy_threshold", DEFAULT_FUZZY_THRESHOLD
             ),
+            match_by_sound=dictionary_cfg.get("match_by_sound", True),
         )
         self.address_normalizer = _create_address_normalizer(
             config,

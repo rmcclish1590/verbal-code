@@ -285,3 +285,12 @@ class TestTemplatePresets:
         config["stt"]["streaming_enabled"] = True
         config["stt"]["cpu_threads"] = 6
         validate_config(config)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_match_by_sound_must_be_a_boolean(value):
+    config = load_config(None)
+    validate_config(config)
+    config["dictionary"] = {"match_by_sound": value}
+    with pytest.raises(SystemExit):
+        validate_config(config)
